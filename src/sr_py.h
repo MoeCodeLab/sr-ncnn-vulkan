@@ -334,5 +334,5 @@ static struct PyModuleDef sr_vulkan_module = {
 
 static bool IsInit = false;
 static bool IsInitSet = false;
-static const char* Version = "2.2.1";
+static const char* Version = "2.3.0";
 #endif 

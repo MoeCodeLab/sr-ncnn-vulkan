@@ -10,104 +10,10 @@ logging.basicConfig(level=logging.DEBUG)
 
 IsMacosBuildUniversal2 = False
 
-long_description = \
-"""
-# sr-vulkan
-- This is modified [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan), [realsr-ncnn-vulkan](https://github.com/nihui/realsr-ncnn-vulkan) [realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan) [xinntao/Real-ESRGAN-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/), Export pyd and so files to Python
-- Support Linux, Windows, MacOs
-- Support import JPG, PNG, BMP, GIF, WEBP, Animated WEBP, APNG, JPEG XL
-- Support export JPG, PNG, BMP, WEBP, Animated WEBP, APNG, JPEG XL
-- Support vulkan gpu and cpu
-
-# Install
-```shell
-pip install sr-vulkan -v
-```
-
-# Install Model
-```shell
-pip install sr-vulkan-model-waifu2x
-pip install sr-vulkan-model-realcugan
-pip install sr-vulkan-model-realesrgan
-pip install sr-vulkan-model-realsr
-```
-
-# Use
-see test/demo_*
-
-```shell
-from sr_vulkan import sr_vulkan as sr
-
-# init
-sts = sr.init()
-print("init, code:{}".format(str(sts)))
-isCpuModel = False
-if sts < 0:
-    # cpu model
-    isCpuModel = True
-    
-gpuList = sr.getGpuInfo()
-print(gpuList)
-sts = sr.initSet(gpuId=0)
-print("init set, code:{}".format(str(sts)))
-
-# Model List:
-#    MODEL_WAIFU2X_CUNET_UP1X_DENOISE0X",
-#    MODEL_WAIFU2X_CUNET_UP1X_DENOISE1X",
-#    MODEL_WAIFU2X_CUNET_UP1X_DENOISE2X",
-#    MODEL_WAIFU2X_CUNET_UP1X_DENOISE3X",
-#    MODEL_WAIFU2X_CUNET_UP2X",
-#    MODEL_WAIFU2X_CUNET_UP2X_DENOISE0X",
-#    MODEL_WAIFU2X_CUNET_UP2X_DENOISE1X",
-#    MODEL_WAIFU2X_CUNET_UP2X_DENOISE2X",
-#    MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X",
-#    MODEL_WAIFU2X_ANIME_UP2X"
-#    MODEL_WAIFU2X_ANIME_UP2X_DENOISE0X",
-#    MODEL_WAIFU2X_ANIME_UP2X_DENOISE1X",
-#    MODEL_WAIFU2X_ANIME_UP2X_DENOISE2X",
-#    MODEL_WAIFU2X_ANIME_UP2X_DENOISE3X",
-#    MODEL_WAIFU2X_PHOTO_UP2X",
-#    MODEL_WAIFU2X_PHOTO_UP2X_DENOISE0X",
-#    MODEL_WAIFU2X_PHOTO_UP2X_DENOISE1X",
-#    MODEL_WAIFU2X_PHOTO_UP2X_DENOISE2X",
-#    MODEL_WAIFU2X_PHOTO_UP2X_DENOISE3X",
-#    
-#    "MODEL_REALCUGAN_PRO_UP2X",
-#    "MODEL_REALCUGAN_PRO_UP2X_CONSERVATIVE",
-#    "MODEL_REALCUGAN_PRO_UP2X_DENOISE3X",
-#    "MODEL_REALCUGAN_PRO_UP3X",
-#    "MODEL_REALCUGAN_PRO_UP3X_CONSERVATIVE",
-#    "MODEL_REALCUGAN_PRO_UP3X_DENOISE3X",
-#    "MODEL_REALCUGAN_SE_UP2X",
-#    "MODEL_REALCUGAN_SE_UP2X_CONSERVATIVE",
-#    "MODEL_REALCUGAN_SE_UP2X_DENOISE1X",
-#    "MODEL_REALCUGAN_SE_UP2X_DENOISE2X",
-#    "MODEL_REALCUGAN_SE_UP2X_DENOISE3X",
-#    "MODEL_REALCUGAN_SE_UP3X",
-#    "MODEL_REALCUGAN_SE_UP3X_CONSERVATIVE",
-#    "MODEL_REALCUGAN_SE_UP3X_DENOISE3X",
-#    "MODEL_REALCUGAN_SE_UP4X",
-#    "MODEL_REALCUGAN_SE_UP4X_CONSERVATIVE",
-#    "MODEL_REALCUGAN_SE_UP4X_DENOISE3X",
-#    
-#    "MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X",
-#    "MODEL_REALESRGAN_ANIMAVIDEOV3_UP3X",
-#    "MODEL_REALESRGAN_ANIMAVIDEOV3_UP4X",
-#    "MODEL_REALESRGAN_X4PLUS_UP4X",
-#    "MODEL_REALESRGAN_X4PLUSANIME_UP4X"
-#    "MODEL_REALSR_DF2K_UP4X"
-    
-    
-# add picture ...
-# sr.add(data=imgData, modelIndex=sr.MODEL_ANIME_STYLE_ART_RGB_NOISE0, backId=0, scale=2.5)
-# sr.add(data=imgData, modelIndex=sr.MODEL_ANIME_STYLE_ART_RGB_NOISE0, backId=0, format="webp", width=1000, high=1000)
-
-# load picture...
-# newData, format, backId, tick = sr.load(0)
-```
-
-"""
-Version = "2.2.1"
+this_directory = os.path.abspath(os.path.dirname(__file__))
+with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
+    long_description = f.read()
+Version = "2.3.0"
 
 Plat = sys.platform
 

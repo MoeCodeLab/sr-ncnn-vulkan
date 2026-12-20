@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 
@@ -146,6 +147,30 @@ class ReportTests(unittest.TestCase):
         parser = _Links()
         parser.feed((self.root / "report.html").read_text(encoding="utf-8"))
         self.assertEqual(parser.links, [])
+
+    def test_atomic_write_retries_and_falls_back_on_permission_error(self):
+        target = self.root / "report.html"
+        real_replace = _report.os.replace
+        calls = {"count": 0}
+
+        def flaky_replace(src, dst):
+            calls["count"] += 1
+            if calls["count"] < 3:
+                raise PermissionError("locked")
+            return real_replace(src, dst)
+
+        with patch.object(_report.os, "replace", side_effect=flaky_replace), \
+                patch.object(_report.time, "sleep"):
+            _report._atomic_write(target, "retried")
+        self.assertEqual(calls["count"], 3)
+        self.assertEqual(target.read_text(encoding="utf-8"), "retried")
+        self.assertFalse(list(self.root.glob("*.tmp")))
+
+        with patch.object(_report.os, "replace", side_effect=PermissionError("always locked")), \
+                patch.object(_report.time, "sleep"):
+            _report._atomic_write(target, "fallback")
+        self.assertEqual(target.read_text(encoding="utf-8"), "fallback")
+        self.assertFalse(list(self.root.glob("*.tmp")))
 
 
 if __name__ == "__main__":

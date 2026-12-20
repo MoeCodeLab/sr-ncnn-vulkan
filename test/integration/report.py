@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from urllib.parse import quote
 
 
@@ -35,10 +36,28 @@ def _atomic_write(path, text):
         ) as stream:
             temporary = Path(stream.name)
             stream.write(text)
-        os.replace(temporary, path)
+        for attempt in range(10):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    break
+                time.sleep(0.05 * (attempt + 1))
+        # On Windows, antivirus/indexers/viewers may hold a handle without FILE_SHARE_DELETE;
+        # fall back to an in-place write if atomic replace remains blocked.
+        with open(path, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
     finally:
         if temporary is not None and temporary.exists():
-            temporary.unlink()
+            for attempt in range(5):
+                try:
+                    temporary.unlink()
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        break
+                    time.sleep(0.05 * (attempt + 1))
 
 
 def _case_files(root, result):

@@ -94,6 +94,67 @@ class RunnerTests(unittest.TestCase):
     def test_model_paths(self):
         self.assertEqual(run_tests.model_files('/models', 'MODEL_REALSR_DF2K_UP4X_TTA')[0],
                          Path('/models/realsr/REALSR_DF2K_UP4X.param'))
+        model_list = [
+            dict(name='REALSR_DF2K_UP4X', modelDir='realsr/models-DF2K', fileName='x4'),
+            dict(name='WAIFU2X_CUNET_UP2X_DENOISE3X', modelDir='waifu2x/models-cunet', fileName='noise3_scale2.0x_model'),
+            dict(name='MANGAJANAI_AUTO_UP2X', modelDir='janai', fileName=''),
+        ]
+        self.assertEqual(
+            run_tests.model_files('/models', 'MODEL_REALSR_DF2K_UP4X_TTA', model_list),
+            [Path('/models/realsr/models-DF2K/x4.param'), Path('/models/realsr/models-DF2K/x4.bin')],
+        )
+        self.assertEqual(
+            run_tests.model_files('/models', 'MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X', model_list),
+            [Path('/models/waifu2x/models-cunet/noise3_scale2.0x_model.param'),
+             Path('/models/waifu2x/models-cunet/noise3_scale2.0x_model.bin')],
+        )
+        self.assertEqual(run_tests.model_files('/models', 'MODEL_MANGAJANAI_AUTO_UP2X', model_list), [])
+
+    def test_worker_calls_set_model_path_before_init_set(self):
+        import io
+        import json
+        import sys
+        import fixtures
+        image = fixtures.pattern()
+        scaled = image.resize((image.width * 2, image.height * 2))
+        in_buf = io.BytesIO()
+        out_buf = io.BytesIO()
+        image.save(in_buf, format='PNG')
+        scaled.save(out_buf, format='PNG')
+        calls = []
+        fake = SimpleNamespace(
+            __file__='fake_sr_vulkan.pyd',
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            getModelList=lambda: [
+                dict(name='WAIFU2X_CUNET_UP2X_DENOISE3X', modelDir='waifu2x/models-cunet', fileName='noise3_scale2.0x_model')
+            ],
+            init=lambda: (calls.append(('init',)) or 0),
+            getGpuInfo=lambda: [],
+            setModelPath=lambda path: (calls.append(('setModelPath', path)) or 0),
+            initSet=lambda gpu, threads=0: (calls.append(('initSet', gpu, threads)) or 0),
+            add=lambda data, model, back_id, scale=2, format='': 1,
+            load=lambda block: (out_buf.getvalue(), 'png', 123, 0.01),
+            stop=lambda: (calls.append(('stop',)) or 0),
+            getLastError=lambda: '',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_root = root / 'models'
+            model_dir = models_root / 'waifu2x' / 'models-cunet'
+            model_dir.mkdir(parents=True)
+            (model_dir / 'noise3_scale2.0x_model.param').write_text('p', encoding='utf-8')
+            (model_dir / 'noise3_scale2.0x_model.bin').write_bytes(b'b')
+            case_dir = root / 'case'
+            case_dir.mkdir()
+            (case_dir / 'input.png').write_bytes(in_buf.getvalue())
+            image.save(case_dir / 'reference.png')
+            (case_dir / 'prepared.json').write_text(json.dumps(dict(input='input.png', references=['reference.png'])))
+            case = dict(suite='formats', format='png', model='MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X')
+            with patch.dict(sys.modules, {'sr_vulkan': SimpleNamespace(sr_vulkan=fake)}), \
+                    patch('run_tests.time.sleep'):
+                run_tests.worker(case, options(models=str(models_root)), case_dir)
+        self.assertEqual([c[0] for c in calls], ['init', 'setModelPath', 'initSet', 'stop'])
+        self.assertEqual(calls[1][1], str(models_root))
 
     def test_timeout_and_crash(self):
         case = run_tests.make_cases('formats', [])[0]
@@ -150,12 +211,40 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(seen), 16)
         self.assertEqual(set(seen), {c['name'] for c in cases})
 
-    def test_jobs_one_and_other_groups_are_sequential(self):
+    def test_jobs_one_is_sequential(self):
         cases = run_tests.make_cases('formats', []) + run_tests.make_cases('models', ['MODEL_A', 'MODEL_B'])
         seen = []
         with patch('run_tests.execute_case', side_effect=lambda c, o, r: dict(name=c['name'])):
             run_tests.schedule(cases, options(jobs=1), Path('.'), lambda r: seen.append(r['name']))
         self.assertEqual(seen, [c['name'] for c in cases])
+
+    def test_non_model_suites_run_in_parallel(self):
+        cases = run_tests.make_cases('formats', [])
+        barrier = threading.Barrier(len(cases))
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        seen = []
+        main_thread = threading.get_ident()
+
+        def fake(case, opts, root):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            barrier.wait(timeout=5)
+            with lock:
+                active -= 1
+            return dict(name=case['name'], status='passed')
+
+        def update(result):
+            self.assertEqual(threading.get_ident(), main_thread)
+            seen.append(result['name'])
+
+        with patch('run_tests.execute_case', side_effect=fake):
+            run_tests.schedule(cases, options(jobs=len(cases)), Path('.'), update)
+        self.assertEqual(peak, len(cases))
+        self.assertEqual(set(seen), {c['name'] for c in cases})
 
 
 if __name__ == '__main__':

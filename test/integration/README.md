@@ -31,7 +31,7 @@ python -B integration/run_tests.py --suite models --jobs 8 --timeout 600
 python -B integration/run_tests.py --suite all --jobs 8 --timeout 600
 ```
 
-省略 `--models` 时使用扩展的默认模型包路径。`--source <图片>` 可替换默认 `0.jpg`。任一目录参数均转成绝对路径，不依赖脚本中修改cwd。不要在整个 `test/` 下全局收集旧脚本：旧样本生成器存在import时读写图片的行为。
+省略 `--models` 时自动检测仓库根目录 `../models`（或 `test/models`）并调用 `setModelPath()`；若均不存在则回退到扩展默认目录。`--source <图片>` 可替换默认 `0.jpg`。任一目录参数均转成绝对路径，不依赖脚本中修改cwd。不要在整个 `test/` 下全局收集旧脚本：旧样本生成器存在import时读写图片的行为。
 
 ## convert格式互转
 

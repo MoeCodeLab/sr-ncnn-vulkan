@@ -958,6 +958,11 @@ static void ensure_builtin_models_registered_locked()
         {"NMKD_SIAX_UP4X", "NMKD", SrEngine::RealESRGAN, 4, -1, 10, "4x_NMKD-Siax_200k-fp16"},
         {"NMKD_SUPERSCALE_SP_UP4X", "NMKD", SrEngine::RealESRGAN, 4, -1, 10, "4x_NMKD-Superscale-SP_178000_G-fp16"},
 
+        // Modern CNN (RCAN / RealPLKSR)
+        {"ANIMESHARP_V4_RCAN_UP2X", "other/Anime", SrEngine::RealESRGAN, 2, -1, 10, "2x-AnimeSharpV4_RCAN-fp16"},
+        {"ULTRASHARP_V2_LITE_UP4X", "other/Photo", SrEngine::RealESRGAN, 4, -1, 10, "4x-UltraSharpV2_Lite-fp16"},
+        {"NOMOS2_REALPLKSR_DYSAMPLE_UP4X", "nomos", SrEngine::RealESRGAN, 4, -1, 10, "4xNomos2_realplksr_dysample_fp16"},
+
     };
 
     const size_t count = sizeof(BuiltinModels) / sizeof(BuiltinModels[0]);

@@ -18,8 +18,25 @@ FORMATS = ('png', 'jpg', 'webp', 'bmp', 'apng', 'jxl')
 BASE_MODEL = 'MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X'
 
 
-def model_files(root, name):
+def default_models_dir():
+    here = Path(__file__).resolve()
+    for candidate in (here.parent.parent.parent / 'models', here.parent.parent / 'models'):
+        if candidate.is_dir():
+            return str(candidate)
+    return None
+
+
+def model_files(root, name, model_list=None):
     base = name.removeprefix('MODEL_').removesuffix('_TTA')
+    if model_list is not None:
+        for entry in model_list:
+            if entry.get('name') == base:
+                file_name = entry.get('fileName') or ''
+                if not file_name:
+                    return []
+                model_dir = entry.get('modelDir') or ''
+                folder = Path(root) / model_dir if model_dir else Path(root)
+                return [folder / (file_name + ext) for ext in ('.param', '.bin')]
     return [Path(root) / base.split('_', 1)[0].lower() / (base + ext) for ext in ('.param', '.bin')]
 
 
@@ -47,7 +64,11 @@ def make_cases(suite, names):
                     cases.append(dict(name='orientation_{}_{}_{}'.format(fmt, orientation, 'on' if auto else 'off'),
                                       suite='orientation', format=fmt, orientation=orientation, auto=auto, model=BASE_MODEL))
     if suite in ('all', 'models'):
-        cases += [dict(name='model_' + name, suite='models', format='png', model=name) for name in names]
+        for name in names:
+            case = dict(name='model_' + name, suite='models', format='png', model=name)
+            if name.startswith('MODEL_MANGAJANAI_'):
+                case['variant'] = 'gray8'
+            cases.append(case)
     return cases
 
 
@@ -83,7 +104,8 @@ def worker(case, options, directory):
         (directory / 'worker.json').write_text(json.dumps(details, indent=2), encoding='utf-8')
         return
     if options.models:
-        missing = [str(p) for p in model_files(options.models, case['model']) if not p.is_file()]
+        model_list = sr.getModelList() if hasattr(sr, 'getModelList') else None
+        missing = [str(p) for p in model_files(options.models, case['model'], model_list) if not p.is_file()]
         assert not missing, 'Missing model files: ' + ', '.join(missing)
     if case.get('auto') is False:
         assert hasattr(sr, 'setAutoTransform'), 'Loaded extension has no setAutoTransform: ' + sr.__file__
@@ -99,7 +121,7 @@ def worker(case, options, directory):
             assert status >= 0 and infos and 0 <= options.gpu < len(infos), 'Requested GPU unavailable'
         if options.models:
             assert sr.setModelPath(options.models) == 0
-        threads = options.threads or (1 if case['suite'] == 'models' else min(4, os.cpu_count() or 1))
+        threads = options.threads or (1 if options.jobs > 1 else min(4, os.cpu_count() or 1))
         code = sr.initSet(-1, threads) if device == 'cpu' else sr.initSet(options.gpu)
         assert code == 0, 'initSet failed: {} {}'.format(code, sr.getLastError())
         if case['suite'] == 'orientation' and hasattr(sr, 'setAutoTransform'):
@@ -142,7 +164,7 @@ def worker(case, options, directory):
     finally:
         if initialized:
             sr.stop()
-            time.sleep(5)  # Native stop is asynchronous; bounded by parent timeout.
+            time.sleep(1)  # Native stop is asynchronous; bounded by parent timeout.
 
 
 def execute_case(case, options, root):
@@ -152,7 +174,7 @@ def execute_case(case, options, root):
     start = time.monotonic()
     command = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', json.dumps(case),
                '--device', options.device, '--threads', str(options.threads), '--gpu', str(options.gpu),
-               '--output', str(directory)]
+               '--jobs', str(options.jobs), '--output', str(directory)]
     if options.models:
         command += ['--models', options.models]
     try:
@@ -176,13 +198,13 @@ def execute_case(case, options, root):
 
 
 def schedule(cases, options, root, update):
-    """Only model cases overlap; callbacks/report writes always run on main thread."""
-    for case in cases:
-        if case['suite'] != 'models':
+    """Run cases in parallel up to options.jobs; callbacks/report writes stay on main thread."""
+    if options.jobs <= 1:
+        for case in cases:
             update(execute_case(case, options, root))
-    models = [case for case in cases if case['suite'] == 'models']
+        return
     with ThreadPoolExecutor(max_workers=options.jobs) as pool:
-        futures = [pool.submit(execute_case, case, options, root) for case in models]
+        futures = [pool.submit(execute_case, case, options, root) for case in cases]
         for future in as_completed(futures):
             update(future.result())
 
@@ -194,10 +216,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--suite', choices=('all', 'convert', 'formats', 'bitdepth', 'orientation', 'models'), default='all')
     parser.add_argument('--source', default=str(Path(__file__).resolve().parent.parent / '0.jpg'))
-    parser.add_argument('--models')
+    parser.add_argument('--models', help='Model root directory (defaults to auto-detected repo/test models/)')
     parser.add_argument('--device', choices=('auto', 'cpu', 'gpu'), default='auto')
-    parser.add_argument('--threads', type=int, default=0, help='0: models use 1 CPU thread, others up to 4')
-    parser.add_argument('--jobs', type=int, default=8, help='Maximum simultaneous native model processes')
+    parser.add_argument('--threads', type=int, default=0, help='0: 1 CPU thread when jobs>1, else up to 4')
+    parser.add_argument('--jobs', type=int, default=8, help='Maximum simultaneous worker processes across all suites')
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--timeout', type=float, default=300)
     parser.add_argument('--output', help='New or empty persistent results directory')
@@ -207,6 +229,8 @@ def main():
         parser.error('jobs/timeout must be positive; threads must be nonnegative')
     if options.models:
         options.models = str(Path(options.models).resolve())
+    elif not options.worker:
+        options.models = default_models_dir()
     if options.worker:
         try:
             worker(json.loads(options.worker), options, Path(options.output))
@@ -262,13 +286,19 @@ def main():
         environment['has_auto_transform'] = hasattr(sr, 'setAutoTransform')
         by_name = {entry['name']: entry for entry in results}
 
+        last_report = time.monotonic()
+
         def update(result):
+            nonlocal last_report
             entry = by_name[result['name']]
             metadata = dict(entry.get('metadata', {}))
             metadata.update(result.pop('metadata', {}))
             entry.update(result, metadata=metadata)
             print('{} {} {:.2f}s'.format(entry['status'], entry['name'], entry['seconds']), flush=True)
-            write_reports(root, environment, results)
+            now = time.monotonic()
+            if now - last_report >= 2.0:
+                write_reports(root, environment, results)
+                last_report = now
 
         schedule(runnable, options, root, update)
     except Exception:
