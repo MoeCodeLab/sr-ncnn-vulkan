@@ -66,6 +66,8 @@ public:
     int tileSize = 0;
     int webp_quality = 100;
     bool auto_transfom = true;
+    int bitDepth = 8;
+    std::vector<uint8_t> iccProfile;
 
     double decode_tick = 0;
     double proc_tick = 0;
@@ -136,6 +138,7 @@ public:
         }
         this->clear_in_image();
         this->clear_out_image();
+        this->iccProfile.clear();
     }
 };
 

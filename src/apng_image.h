@@ -34,6 +34,9 @@ struct apng_decode_buffers
     unsigned char* p_temp;
     png_bytepp rows_image;
     png_bytepp rows_frame;
+    int bit_depth;
+    unsigned char* icc_data;
+    size_t icc_len;
 };
 
 static void apng_silent_error_fn(png_structp png_ptr, png_const_charp error_msg)
@@ -137,26 +140,61 @@ void BlendOver(unsigned char** rows_dst, unsigned char** rows_src, unsigned int 
     }
 }
 
+void BlendOver16(unsigned char** rows_dst, unsigned char** rows_src, unsigned int x, unsigned int y, unsigned int w, unsigned int h)
+{
+    for (unsigned int j = 0; j < h; j++)
+    {
+        const uint16_t* sp = reinterpret_cast<const uint16_t*>(rows_src[j]);
+        uint16_t* dp = reinterpret_cast<uint16_t*>(rows_dst[j + y]) + static_cast<size_t>(x) * 4;
+
+        for (unsigned int i = 0; i < w; i++, sp += 4, dp += 4)
+        {
+            if (sp[3] == 65535)
+            {
+                std::memcpy(dp, sp, 8);
+            }
+            else if (sp[3] != 0)
+            {
+                if (dp[3] != 0)
+                {
+                    uint64_t u = static_cast<uint64_t>(sp[3]) * 65535u;
+                    uint64_t v = static_cast<uint64_t>(65535u - sp[3]) * static_cast<uint64_t>(dp[3]);
+                    uint64_t al = u + v;
+                    dp[0] = static_cast<uint16_t>((static_cast<uint64_t>(sp[0]) * u + static_cast<uint64_t>(dp[0]) * v) / al);
+                    dp[1] = static_cast<uint16_t>((static_cast<uint64_t>(sp[1]) * u + static_cast<uint64_t>(dp[1]) * v) / al);
+                    dp[2] = static_cast<uint16_t>((static_cast<uint64_t>(sp[2]) * u + static_cast<uint64_t>(dp[2]) * v) / al);
+                    dp[3] = static_cast<uint16_t>(al / 65535u);
+                }
+                else
+                {
+                    std::memcpy(dp, sp, 8);
+                }
+            }
+        }
+    }
+}
+
 typedef bool (*apng_push_frame_fn)(void* user_ctx, unsigned int width, unsigned int height,
-                                   unsigned int channels, size_t row_size,
+                                   unsigned int channels, int bit_depth, size_t row_size,
                                    const unsigned char* p_image, unsigned char* const* rows_image,
                                    int duration_ms);
 
 static bool apng_push_frame_cb(void* user_ctx, unsigned int width, unsigned int height,
-                               unsigned int channels, size_t row_size,
+                               unsigned int channels, int bit_depth, size_t row_size,
                                const unsigned char* p_image, unsigned char* const* rows_image,
                                int duration_ms)
 {
     Task* v = static_cast<Task*>(user_ctx);
+    size_t bytes_per_pixel = static_cast<size_t>(channels) * ((bit_depth == 16) ? 2u : 1u);
     ncnn::Mat* inimage = new ncnn::Mat();
-    inimage->create(static_cast<int>(width), static_cast<int>(height), static_cast<size_t>(channels), static_cast<int>(channels));
+    inimage->create(static_cast<int>(width), static_cast<int>(height), bytes_per_pixel, static_cast<int>(channels));
     if (inimage->empty())
     {
         delete inimage;
         return false;
     }
 
-    size_t dst_row = static_cast<size_t>(width) * channels;
+    size_t dst_row = static_cast<size_t>(width) * bytes_per_pixel;
     if (row_size == dst_row)
     {
         std::memcpy(inimage->data, p_image, static_cast<size_t>(height) * row_size);
@@ -207,10 +245,23 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
         if (nFrameCount <= 1u + first)
             goto End;
 
+        png_byte src_bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+        bool is16 = (src_bit_depth == 16);
+        bufs->bit_depth = is16 ? 16 : 8;
+        size_t bytes_per_pixel = is16 ? 8u : 4u;
+
         png_set_expand(png_ptr);
-        png_set_strip_16(png_ptr);
+        if (is16)
+        {
+            if (sr_is_little_endian())
+                png_set_swap(png_ptr);
+        }
+        else
+        {
+            png_set_strip_16(png_ptr);
+        }
         png_set_gray_to_rgb(png_ptr);
-        png_set_add_alpha(png_ptr, 0xff, PNG_FILLER_AFTER);
+        png_set_add_alpha(png_ptr, is16 ? 0xffffu : 0xffu, PNG_FILLER_AFTER);
         png_set_interlace_handling(png_ptr);
         png_read_update_info(png_ptr, info_ptr);
 
@@ -222,7 +273,7 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
         if (m_nWidth == 0 || m_nHeight == 0 || m_nChannels != 4 || m_nRowSize == 0 ||
             m_nWidth > static_cast<unsigned int>(INT_MAX) ||
             m_nHeight > static_cast<unsigned int>(INT_MAX) ||
-            m_nRowSize < static_cast<size_t>(m_nWidth) * 4 ||
+            m_nRowSize < static_cast<size_t>(m_nWidth) * bytes_per_pixel ||
             static_cast<size_t>(m_nHeight) > SIZE_MAX / m_nRowSize)
         {
             goto End;
@@ -288,19 +339,22 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
 
             if (bop == PNG_BLEND_OP_OVER)
             {
-                BlendOver(bufs->rows_image, bufs->rows_frame, x0, y0, w0, h0);
+                if (is16)
+                    BlendOver16(bufs->rows_image, bufs->rows_frame, x0, y0, w0, h0);
+                else
+                    BlendOver(bufs->rows_image, bufs->rows_frame, x0, y0, w0, h0);
             }
             else
             {
                 for (unsigned int j = 0; j < h0; j++)
-                    std::memcpy(bufs->rows_image[j + y0] + static_cast<size_t>(x0) * 4, bufs->rows_frame[j], static_cast<size_t>(w0) * 4);
+                    std::memcpy(bufs->rows_image[j + y0] + static_cast<size_t>(x0) * bytes_per_pixel, bufs->rows_frame[j], static_cast<size_t>(w0) * bytes_per_pixel);
             }
 
             // APNG spec: delay_den == 0 means 100
             int den = (delay_den == 0) ? 100 : static_cast<int>(delay_den);
             int duration_ms = static_cast<int>((static_cast<int64_t>(delay_num) * 1000) / den);
 
-            if (!push_frame(user_ctx, m_nWidth, m_nHeight, m_nChannels, m_nRowSize, bufs->p_image, bufs->rows_image, duration_ms))
+            if (!push_frame(user_ctx, m_nWidth, m_nHeight, m_nChannels, bufs->bit_depth, m_nRowSize, bufs->p_image, bufs->rows_image, duration_ms))
                 goto End;
 
             if (dop == PNG_DISPOSE_OP_PREVIOUS)
@@ -310,11 +364,30 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
             else if (dop == PNG_DISPOSE_OP_BACKGROUND)
             {
                 for (unsigned int j = 0; j < h0; j++)
-                    std::memset(bufs->rows_image[j + y0] + static_cast<size_t>(x0) * 4, 0, static_cast<size_t>(w0) * 4);
+                    std::memset(bufs->rows_image[j + y0] + static_cast<size_t>(x0) * bytes_per_pixel, 0, static_cast<size_t>(w0) * bytes_per_pixel);
             }
         }
 
         png_read_end(png_ptr, info_ptr);
+#ifdef PNG_iCCP_SUPPORTED
+        {
+            png_charp icc_name = NULL;
+            int icc_comp_type = 0;
+            png_bytep icc_profile = NULL;
+            png_uint_32 icc_len = 0;
+            if (png_get_iCCP(png_ptr, info_ptr, &icc_name, &icc_comp_type, &icc_profile, &icc_len) == PNG_INFO_iCCP &&
+                sr_is_valid_rgb_icc(icc_profile, static_cast<size_t>(icc_len)))
+            {
+                unsigned char* icc_copy = static_cast<unsigned char*>(malloc(static_cast<size_t>(icc_len)));
+                if (icc_copy)
+                {
+                    std::memcpy(icc_copy, icc_profile, static_cast<size_t>(icc_len));
+                    bufs->icc_data = icc_copy;
+                    bufs->icc_len = static_cast<size_t>(icc_len);
+                }
+            }
+        }
+#endif
         ok = true;
     }
 
@@ -339,7 +412,7 @@ bool load_apng(Task& v)
         return false;
 
     apng_read_context read_ctx = { raw_data, static_cast<size_t>(v.fileSize), 8 };
-    apng_decode_buffers bufs = { NULL, NULL, NULL, NULL, NULL };
+    apng_decode_buffers bufs = { NULL, NULL, NULL, NULL, NULL, 8, NULL, 0 };
 
     bool ok = apng_decode_core(&read_ctx, &bufs, &apng_push_frame_cb, &v);
 
@@ -351,17 +424,25 @@ bool load_apng(Task& v)
 
     if (!ok || v.inImage.empty())
     {
+        if (bufs.icc_data) free(bufs.icc_data);
         v.clear_in_image();
         v.inFrame.clear();
         return false;
     }
 
+    if (bufs.icc_data && bufs.icc_len > 0)
+    {
+        v.iccProfile.assign(bufs.icc_data, bufs.icc_data + bufs.icc_len);
+        free(bufs.icc_data);
+    }
+    v.bitDepth = bufs.bit_depth;
     if (v.save_format.length() == 0) v.save_format = "apng";
     v.load_format = "apng";
     return true;
 }
 
-SR_NOINLINE static bool apng_encode_core(Task* v, int xres, int yres, int bpp,
+SR_NOINLINE static bool apng_encode_core(Task* v, int xres, int yres, int channels, int bit_depth,
+                                         const uint8_t* icc_data, size_t icc_len,
                                          const unsigned char* const* frame_ptrs,
                                          const int* durations, unsigned int frame_count,
                                          png_bytep* row_pointers)
@@ -383,16 +464,30 @@ SR_NOINLINE static bool apng_encode_core(Task* v, int xres, int yres, int bpp,
 
     png_set_write_fn(png_ptr, static_cast<void*>(v), &apng_write_fn, NULL);
 
-    png_set_IHDR(png_ptr, info_ptr, static_cast<png_uint_32>(xres), static_cast<png_uint_32>(yres), 8,
-                 (bpp == 4) ? PNG_COLOR_TYPE_RGB_ALPHA : PNG_COLOR_TYPE_RGB,
+    png_set_IHDR(png_ptr, info_ptr, static_cast<png_uint_32>(xres), static_cast<png_uint_32>(yres), bit_depth,
+                 (channels == 4) ? PNG_COLOR_TYPE_RGB_ALPHA : PNG_COLOR_TYPE_RGB,
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+
+#ifdef PNG_iCCP_SUPPORTED
+    if (sr_is_valid_rgb_icc(icc_data, icc_len))
+    {
+        png_set_iCCP(png_ptr, info_ptr, "ICC Profile", 0, icc_data, static_cast<png_uint_32>(icc_len));
+    }
+#else
+    (void)icc_data;
+    (void)icc_len;
+#endif
 
     png_set_acTL(png_ptr, info_ptr, frame_count, 0);
     png_set_first_frame_is_hidden(png_ptr, info_ptr, 0);
     png_write_info(png_ptr, info_ptr);
 
+    if (bit_depth == 16 && sr_is_little_endian())
+        png_set_swap(png_ptr);
+
     {
-        size_t row_stride = static_cast<size_t>(xres) * static_cast<size_t>(bpp);
+        size_t bytes_per_pixel = static_cast<size_t>(channels) * ((bit_depth == 16) ? 2u : 1u);
+        size_t row_stride = static_cast<size_t>(xres) * bytes_per_pixel;
         for (unsigned int idx = 0; idx < frame_count; ++idx)
         {
             int duration_ms = durations[idx];
@@ -442,14 +537,19 @@ bool apng_save(Task& v)
 
     ncnn::Mat* first_ptr = *v.outImage.begin();
     if (!first_ptr || first_ptr->empty() || first_ptr->w <= 0 || first_ptr->h <= 0 ||
-        (first_ptr->elemsize != 3 && first_ptr->elemsize != 4))
+        (first_ptr->elempack != 3 && first_ptr->elempack != 4))
     {
         return false;
     }
 
     int xres = first_ptr->w;
     int yres = first_ptr->h;
-    int bpp = static_cast<int>(first_ptr->elemsize);
+    int channels = first_ptr->elempack;
+    bool is16 = sr_is_16bit_mat(*first_ptr);
+    int bit_depth = is16 ? 16 : 8;
+    size_t bpp = is16 ? (static_cast<size_t>(channels) * 2u) : static_cast<size_t>(channels);
+    if (first_ptr->elemsize != bpp)
+        return false;
 
     std::vector<const unsigned char*> frame_ptrs;
     std::vector<int> durations;
@@ -460,7 +560,8 @@ bool apng_save(Task& v)
     std::list<int>::iterator j = v.inFrame.begin();
     for (; i != v.outImage.end(); ++i)
     {
-        if (!*i || (*i)->empty() || (*i)->w != xres || (*i)->h != yres || static_cast<int>((*i)->elemsize) != bpp)
+        if (!*i || (*i)->empty() || (*i)->w != xres || (*i)->h != yres ||
+            (*i)->elempack != channels || (*i)->elemsize != bpp)
             return false;
         frame_ptrs.push_back(static_cast<const unsigned char*>((*i)->data));
         int dur = 100;
@@ -478,14 +579,18 @@ bool apng_save(Task& v)
     v.outSize = 0;
     v.allOutSize = 0;
 
-    size_t init_cap = std::min<size_t>(static_cast<size_t>(xres) * static_cast<size_t>(yres) * static_cast<size_t>(bpp), 4 * 1024 * 1024);
+    size_t init_cap = std::min<size_t>(static_cast<size_t>(xres) * static_cast<size_t>(yres) * bpp, 4 * 1024 * 1024);
     if (init_cap < 4096) init_cap = 4096;
     v.out = malloc(init_cap);
     if (!v.out)
         return false;
     v.allOutSize = static_cast<int>(init_cap);
 
-    bool ok = apng_encode_core(&v, xres, yres, bpp,
+    const uint8_t* icc_data = v.iccProfile.empty() ? NULL : v.iccProfile.data();
+    size_t icc_len = v.iccProfile.size();
+
+    bool ok = apng_encode_core(&v, xres, yres, channels, bit_depth,
+                               icc_data, icc_len,
                                frame_ptrs.data(), durations.data(),
                                static_cast<unsigned int>(frame_ptrs.size()),
                                row_pointers.data());

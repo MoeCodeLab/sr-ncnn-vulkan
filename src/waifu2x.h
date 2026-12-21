@@ -27,6 +27,10 @@ private:
     ncnn::Pipeline* waifu2x_postproc;
     ncnn::Pipeline* waifu2x_preproc_tta;
     ncnn::Pipeline* waifu2x_postproc_tta;
+    ncnn::Pipeline* waifu2x_preproc_f32;
+    ncnn::Pipeline* waifu2x_postproc_f32;
+    ncnn::Pipeline* waifu2x_preproc_tta_f32;
+    ncnn::Pipeline* waifu2x_postproc_tta_f32;
     ncnn::Layer* bicubic_2x;
 };
 

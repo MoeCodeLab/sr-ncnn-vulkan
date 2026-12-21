@@ -370,7 +370,7 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
         }
         int toW = inimage.w * pow(waifu2x->scale, scale_run_count);
         int toH = inimage.h * pow(waifu2x->scale, scale_run_count);
-        ncnn::Mat* outimage = new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, (int)inimage.elemsize);
+        ncnn::Mat* outimage = new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, inimage.elempack);
 
         for (int i = 0; i < scale_run_count; i++)
         {
@@ -383,7 +383,7 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
             }
             else
             {
-                ncnn::Mat tmpimage(inimage.w * waifu2x->scale, inimage.h * waifu2x->scale, (size_t)inimage.elemsize, (int)inimage.elemsize);
+                ncnn::Mat tmpimage(inimage.w * waifu2x->scale, inimage.h * waifu2x->scale, (size_t)inimage.elemsize, inimage.elempack);
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
                     ltp->thread_id, v.callBack, i + 1, frame, inimage.h, tmpimage.h, inimage.w, tmpimage.w);
                 waifu2x->process(inimage, tmpimage, v.tileSize, tta_mode);
@@ -736,7 +736,9 @@ static bool sr_is_grayscale_image(const Task& v)
     if (w <= 0 || h <= 0 || (c != 3 && c != 4) || !img.data)
         return false;
 
-    const unsigned char* data = static_cast<const unsigned char*>(img.data);
+    const bool is16 = sr_is_16bit_mat(img);
+    const unsigned char* data8 = static_cast<const unsigned char*>(img.data);
+    const uint16_t* data16 = static_cast<const uint16_t*>(img.data);
     const size_t totalPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
     const size_t step = (totalPixels > 65536) ? (totalPixels / 65536) : 1;
 
@@ -746,13 +748,26 @@ static bool sr_is_grayscale_image(const Task& v)
 
     for (size_t idx = 0; idx < totalPixels; idx += step)
     {
-        const unsigned char* px = data + idx * static_cast<size_t>(c);
-        if (c == 4 && px[3] < 16)
-            continue;
+        int r, g, b;
+        if (is16)
+        {
+            const uint16_t* px = data16 + idx * static_cast<size_t>(c);
+            if (c == 4 && (px[3] >> 8) < 16)
+                continue;
+            r = px[0] >> 8;
+            g = px[1] >> 8;
+            b = px[2] >> 8;
+        }
+        else
+        {
+            const unsigned char* px = data8 + idx * static_cast<size_t>(c);
+            if (c == 4 && px[3] < 16)
+                continue;
+            r = px[0];
+            g = px[1];
+            b = px[2];
+        }
         ++validPixels;
-        int r = px[0];
-        int g = px[1];
-        int b = px[2];
         int maxv = std::max(r, std::max(g, b));
         int minv = std::min(r, std::min(g, b));
         int diff = maxv - minv;

@@ -34,6 +34,10 @@ private:
     ncnn::Pipeline* realsr_postproc;
     ncnn::Pipeline* realsr_preproc_tta;
     ncnn::Pipeline* realsr_postproc_tta;
+    ncnn::Pipeline* realsr_preproc_f32;
+    ncnn::Pipeline* realsr_postproc_f32;
+    ncnn::Pipeline* realsr_preproc_tta_f32;
+    ncnn::Pipeline* realsr_postproc_tta_f32;
     ncnn::Layer* bicubic_4x;
 };
 

@@ -55,6 +55,8 @@ struct jpeg_decode_out
     int width;
     int height;
     int orientation;
+    unsigned char* icc_data;
+    size_t icc_len;
 };
 
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or inlined destructors.
@@ -82,6 +84,7 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
     {
         jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
     }
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);
 
     jpeg_mem_src(&cinfo, buffer, static_cast<unsigned long>(len));
 
@@ -101,6 +104,23 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
                 orientation = get_exif_orientation(m->data, m->data_length);
                 if (orientation != 1)
                     break;
+            }
+        }
+    }
+
+    {
+        JOCTET* icc_buf = NULL;
+        unsigned int icc_size = 0;
+        if (jpeg_read_icc_profile(&cinfo, &icc_buf, &icc_size) && icc_buf != NULL)
+        {
+            if (sr_is_valid_rgb_icc(icc_buf, static_cast<size_t>(icc_size)))
+            {
+                out->icc_data = icc_buf;
+                out->icc_len = static_cast<size_t>(icc_size);
+            }
+            else
+            {
+                free(icc_buf);
             }
         }
     }
@@ -145,6 +165,7 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
 }
 
 SR_NOINLINE static bool jpeg_compress_core(int w, int h, int c, const unsigned char* pixeldata,
+                                           const uint8_t* icc_data, size_t icc_len,
                                            unsigned char** outbuf, unsigned long* outlen)
 {
     struct jpeg_compress_struct cinfo;
@@ -194,6 +215,11 @@ SR_NOINLINE static bool jpeg_compress_core(int w, int h, int c, const unsigned c
 
     jpeg_start_compress(&cinfo, TRUE);
 
+    if (sr_is_valid_rgb_icc(icc_data, icc_len))
+    {
+        jpeg_write_icc_profile(&cinfo, icc_data, static_cast<unsigned int>(icc_len));
+    }
+
     size_t row_stride = static_cast<size_t>(w) * static_cast<size_t>(c);
     for (int y = 0; y < h; y++)
     {
@@ -234,14 +260,18 @@ unsigned char* jpeg_load_memery(const unsigned char* buffer, int len, int* w, in
         return NULL;
 
     unsigned char* pixeldata = NULL;
-    jpeg_decode_out out = { 0, 0, 1 };
+    jpeg_decode_out out = { 0, 0, 1, NULL, 0 };
 
     if (!jpeg_decompress_core(buffer, len, auto_transfom, &jpeg_alloc_malloc_cb, &pixeldata, &out))
     {
+        if (out.icc_data)
+            free(out.icc_data);
         if (pixeldata)
             free(pixeldata);
         return NULL;
     }
+    if (out.icc_data)
+        free(out.icc_data);
 
     int width = out.width;
     int height = out.height;
@@ -270,7 +300,10 @@ int jpeg_save_memery(Task& v, int w, int h, int c, const unsigned char* pixeldat
     unsigned char* outbuf = NULL;
     unsigned long outlen = 0;
 
-    if (!jpeg_compress_core(w, h, c, pixeldata, &outbuf, &outlen))
+    const uint8_t* icc_data = v.iccProfile.empty() ? NULL : v.iccProfile.data();
+    size_t icc_len = v.iccProfile.size();
+
+    if (!jpeg_compress_core(w, h, c, pixeldata, icc_data, icc_len, &outbuf, &outlen))
     {
         if (outbuf)
             free(outbuf);
@@ -295,11 +328,13 @@ bool load_jpeg(Task& v)
         return false;
 
     ncnn::Mat* mat = nullptr;
-    jpeg_decode_out out = { 0, 0, 1 };
+    jpeg_decode_out out = { 0, 0, 1, NULL, 0 };
 
     if (!jpeg_decompress_core(static_cast<const unsigned char*>(v.fileDate), v.fileSize,
                               v.auto_transfom, &jpeg_alloc_mat_cb, &mat, &out))
     {
+        if (out.icc_data)
+            free(out.icc_data);
         if (mat)
             delete mat;
         return false;
@@ -319,6 +354,8 @@ bool load_jpeg(Task& v)
                 free(rotated);
                 delete rotated_mat;
                 delete mat;
+                if (out.icc_data)
+                    free(out.icc_data);
                 return false;
             }
             std::memcpy(rotated_mat->data, rotated, static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3);
@@ -327,6 +364,13 @@ bool load_jpeg(Task& v)
             mat = rotated_mat;
         }
     }
+
+    if (out.icc_data && out.icc_len > 0)
+    {
+        v.iccProfile.assign(out.icc_data, out.icc_data + out.icc_len);
+        free(out.icc_data);
+    }
+    v.bitDepth = 8;
 
     v.inImage.push_back(mat);
     v.inFrame.push_back(100);

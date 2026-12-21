@@ -29,6 +29,48 @@ static inline bool webp_init_config(WebPConfig& config, int webp_quality)
     return WebPValidateConfig(&config) != 0;
 }
 
+static inline void webp_extract_icc(WebPDemuxer* demux, uint32_t flags, Task& v)
+{
+    if (!demux || !(flags & ICCP_FLAG))
+        return;
+    WebPChunkIterator chunk_iter;
+    if (WebPDemuxGetChunk(demux, "ICCP", 1, &chunk_iter))
+    {
+        if (sr_is_valid_rgb_icc(chunk_iter.chunk.bytes, chunk_iter.chunk.size))
+        {
+            v.iccProfile.assign(chunk_iter.chunk.bytes, chunk_iter.chunk.bytes + chunk_iter.chunk.size);
+        }
+        WebPDemuxReleaseChunkIterator(&chunk_iter);
+    }
+}
+
+static inline void webp_attach_icc(uint8_t** data, size_t* size, const std::vector<uint8_t>& icc)
+{
+    if (!data || !*data || !size || *size == 0 || icc.empty() || !sr_is_valid_rgb_icc(icc.data(), icc.size()))
+        return;
+    WebPData bitstream = { *data, *size };
+    WebPMux* mux = WebPMuxCreate(&bitstream, 0);
+    if (!mux)
+        return;
+    WebPData icc_chunk = { icc.data(), icc.size() };
+    WebPData assembled;
+    WebPDataInit(&assembled);
+    if (WebPMuxSetChunk(mux, "ICCP", &icc_chunk, 0) == WEBP_MUX_OK &&
+        WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK &&
+        assembled.bytes != nullptr && assembled.size > 0 &&
+        assembled.size <= static_cast<size_t>(INT_MAX))
+    {
+        WebPFree(*data);
+        *data = const_cast<uint8_t*>(assembled.bytes);
+        *size = assembled.size;
+    }
+    else
+    {
+        WebPDataClear(&assembled);
+    }
+    WebPMuxDelete(mux);
+}
+
 static bool load_webp_ani_impl(Task& v, bool has_alpha)
 {
     bool ok = false;
@@ -143,6 +185,7 @@ bool load_webp_ani(Task& v)
         return false;
 
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
+    webp_extract_icc(demux, flags, v);
     WebPDemuxDelete(demux);
     return load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0);
 }
@@ -158,6 +201,7 @@ bool load_webp(Task& v)
         return false;
 
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
+    webp_extract_icc(demux, flags, v);
     if (flags & ANIMATION_FLAG)
     {
         bool has_alpha = (flags & ALPHA_FLAG) != 0;
@@ -408,8 +452,13 @@ bool webp_save_ani(Task& v)
     if (!WebPAnimEncoderAssemble(enc, &outputData))
         goto End;
 
-    v.out = (void*)outputData.bytes;
-    v.outSize = static_cast<int>(outputData.size);
+    {
+        uint8_t* out_bytes = const_cast<uint8_t*>(outputData.bytes);
+        size_t out_size = outputData.size;
+        webp_attach_icc(&out_bytes, &out_size, v.iccProfile);
+        v.out = (void*)out_bytes;
+        v.outSize = static_cast<int>(out_size);
+    }
     ok = true;
 
 End:
@@ -436,6 +485,8 @@ bool webp_save(Task& v)
     size_t length = webp_encode(outimage, v.toW, v.toH, v.webp_quality, &output);
     if (length == 0 || !output)
         return false;
+
+    webp_attach_icc(&output, &length, v.iccProfile);
 
     v.out = (void*)output;
     v.outSize = static_cast<int>(length);

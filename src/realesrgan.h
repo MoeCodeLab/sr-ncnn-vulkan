@@ -31,6 +31,10 @@ private:
     ncnn::Pipeline* realesrgan_postproc;
     ncnn::Pipeline* realesrgan_preproc_tta;
     ncnn::Pipeline* realesrgan_postproc_tta;
+    ncnn::Pipeline* realesrgan_preproc_f32;
+    ncnn::Pipeline* realesrgan_postproc_f32;
+    ncnn::Pipeline* realesrgan_preproc_tta_f32;
+    ncnn::Pipeline* realesrgan_postproc_tta_f32;
     ncnn::Layer* bicubic_2x;
     ncnn::Layer* bicubic_3x;
     ncnn::Layer* bicubic_4x;

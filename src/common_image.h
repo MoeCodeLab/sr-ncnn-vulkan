@@ -112,9 +112,26 @@ static int get_exif_orientation(const uint8_t* rawExifData, size_t len)
     return parse_tiff_exif_orientation(rawExifData, len);
 }
 
+static inline bool sr_is_little_endian()
+{
+    const uint16_t v = 1;
+    return *reinterpret_cast<const uint8_t*>(&v) == 1;
+}
+
+static inline bool sr_is_valid_rgb_icc(const uint8_t* data, size_t len)
+{
+    if (!data || len < 128 || len > 16u * 1024u * 1024u)
+        return false;
+    if (std::memcmp(data + 36, "acsp", 4) != 0)
+        return false;
+    if (std::memcmp(data + 16, "RGB ", 4) != 0)
+        return false;
+    return true;
+}
+
 template <typename MapFunc>
 static void copy_transformed_pixels(const uint8_t* src, uint8_t* dst,
-    int w, int h, int nw, int channels,
+    int w, int h, int nw, int bytesPerPixel,
     MapFunc map_coord)
 {
     for (int y = 0; y < h; ++y)
@@ -124,16 +141,16 @@ static void copy_transformed_pixels(const uint8_t* src, uint8_t* dst,
             int nx = 0;
             int ny = 0;
             map_coord(x, y, nx, ny);
-            std::memcpy(dst + (static_cast<size_t>(ny) * static_cast<size_t>(nw) + static_cast<size_t>(nx)) * static_cast<size_t>(channels),
-                src + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * static_cast<size_t>(channels),
-                static_cast<size_t>(channels));
+            std::memcpy(dst + (static_cast<size_t>(ny) * static_cast<size_t>(nw) + static_cast<size_t>(nx)) * static_cast<size_t>(bytesPerPixel),
+                src + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * static_cast<size_t>(bytesPerPixel),
+                static_cast<size_t>(bytesPerPixel));
         }
     }
 }
 
-static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int channels, int orientation)
+static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int bytesPerPixel, int orientation)
 {
-    if (!src || w <= 0 || h <= 0 || channels <= 0)
+    if (!src || w <= 0 || h <= 0 || bytesPerPixel <= 0)
         return nullptr;
 
     if (orientation <= 1 || orientation > 8)
@@ -143,7 +160,7 @@ static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int channe
     int nw = swapWH ? h : w;
     int nh = swapWH ? w : h;
 
-    size_t rowBytes = static_cast<size_t>(nw) * static_cast<size_t>(channels);
+    size_t rowBytes = static_cast<size_t>(nw) * static_cast<size_t>(bytesPerPixel);
     if (rowBytes == 0 || static_cast<size_t>(nh) > SIZE_MAX / rowBytes)
         return nullptr;
 
@@ -155,7 +172,7 @@ static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int channe
     // Fast path for vertical flip (4): row-wise memcpy
     if (orientation == 4)
     {
-        size_t srcRowBytes = static_cast<size_t>(w) * static_cast<size_t>(channels);
+        size_t srcRowBytes = static_cast<size_t>(w) * static_cast<size_t>(bytesPerPixel);
         for (int y = 0; y < h; ++y)
         {
             std::memcpy(dst + static_cast<size_t>(h - 1 - y) * srcRowBytes,
@@ -168,27 +185,27 @@ static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int channe
     switch (orientation)
     {
     case 2:
-        copy_transformed_pixels(src, dst, w, h, nw, channels,
+        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
             [w](int x, int y, int& nx, int& ny) { nx = w - 1 - x; ny = y; });
         break;
     case 3:
-        copy_transformed_pixels(src, dst, w, h, nw, channels,
+        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
             [w, h](int x, int y, int& nx, int& ny) { nx = w - 1 - x; ny = h - 1 - y; });
         break;
     case 5:
-        copy_transformed_pixels(src, dst, w, h, nw, channels,
+        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
             [](int x, int y, int& nx, int& ny) { nx = y; ny = x; });
         break;
     case 6:
-        copy_transformed_pixels(src, dst, w, h, nw, channels,
+        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
             [h](int x, int y, int& nx, int& ny) { nx = h - 1 - y; ny = x; });
         break;
     case 7:
-        copy_transformed_pixels(src, dst, w, h, nw, channels,
+        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
             [w, h](int x, int y, int& nx, int& ny) { nx = h - 1 - y; ny = w - 1 - x; });
         break;
     case 8:
-        copy_transformed_pixels(src, dst, w, h, nw, channels,
+        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
             [w](int x, int y, int& nx, int& ny) { nx = y; ny = w - 1 - x; });
         break;
     }

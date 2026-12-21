@@ -67,9 +67,22 @@ private:
     ncnn::Pipeline* realcugan_preproc_tta;
     ncnn::Pipeline* realcugan_postproc_tta;
     ncnn::Pipeline* realcugan_4x_postproc_tta;
+    ncnn::Pipeline* realcugan_preproc_f32;
+    ncnn::Pipeline* realcugan_postproc_f32;
+    ncnn::Pipeline* realcugan_4x_postproc_f32;
+    ncnn::Pipeline* realcugan_preproc_tta_f32;
+    ncnn::Pipeline* realcugan_postproc_tta_f32;
+    ncnn::Pipeline* realcugan_4x_postproc_tta_f32;
     ncnn::Layer* bicubic_2x;
     ncnn::Layer* bicubic_3x;
     ncnn::Layer* bicubic_4x;
+
+    const ncnn::Pipeline* get_preproc(bool use_int8_io) const { return (use_int8_io || !realcugan_preproc_f32) ? realcugan_preproc : realcugan_preproc_f32; }
+    const ncnn::Pipeline* get_postproc(bool use_int8_io) const { return (use_int8_io || !realcugan_postproc_f32) ? realcugan_postproc : realcugan_postproc_f32; }
+    const ncnn::Pipeline* get_4x_postproc(bool use_int8_io) const { return (use_int8_io || !realcugan_4x_postproc_f32) ? realcugan_4x_postproc : realcugan_4x_postproc_f32; }
+    const ncnn::Pipeline* get_preproc_tta(bool use_int8_io) const { return (use_int8_io || !realcugan_preproc_tta_f32) ? realcugan_preproc_tta : realcugan_preproc_tta_f32; }
+    const ncnn::Pipeline* get_postproc_tta(bool use_int8_io) const { return (use_int8_io || !realcugan_postproc_tta_f32) ? realcugan_postproc_tta : realcugan_postproc_tta_f32; }
+    const ncnn::Pipeline* get_4x_postproc_tta(bool use_int8_io) const { return (use_int8_io || !realcugan_4x_postproc_tta_f32) ? realcugan_4x_postproc_tta : realcugan_4x_postproc_tta_f32; }
 };
 
 #endif // REALCUGAN_H

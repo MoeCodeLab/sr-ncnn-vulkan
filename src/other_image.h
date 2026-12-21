@@ -47,7 +47,8 @@ static void check_to_resize(Task& v)
                 continue;
             }
             int alpha_channel = (inimage->elempack == 4) ? 3 : STBIR_ALPHA_CHANNEL_NONE;
-            stbir_resize(inimage->data, inimage->w, inimage->h, 0, new_mat->data, (int)v.toW, (int)v.toH, 0, STBIR_TYPE_UINT8, inimage->elempack, alpha_channel, 0,
+            stbir_datatype dtype = sr_is_16bit_mat(*inimage) ? STBIR_TYPE_UINT16 : STBIR_TYPE_UINT8;
+            stbir_resize(inimage->data, inimage->w, inimage->h, 0, new_mat->data, (int)v.toW, (int)v.toH, 0, dtype, inimage->elempack, alpha_channel, 0,
                 STBIR_EDGE_CLAMP, STBIR_EDGE_CLAMP,
                 STBIR_FILTER_BOX, STBIR_FILTER_BOX,
                 STBIR_COLORSPACE_SRGB, nullptr
@@ -58,6 +59,37 @@ static void check_to_resize(Task& v)
             *it = new_mat;
         }
     }
+}
+
+static bool ensure_8bit_outimage(Task& v)
+{
+    for (std::list<ncnn::Mat*>::iterator it = v.outImage.begin(); it != v.outImage.end(); ++it)
+    {
+        ncnn::Mat* src_mat = *it;
+        if (!src_mat || src_mat->empty() || !sr_is_16bit_mat(*src_mat))
+            continue;
+
+        int channels = src_mat->elempack;
+        ncnn::Mat* dst_mat = new ncnn::Mat();
+        dst_mat->create(src_mat->w, src_mat->h, static_cast<size_t>(channels), channels);
+        if (dst_mat->empty())
+        {
+            delete dst_mat;
+            return false;
+        }
+
+        const uint16_t* src = static_cast<const uint16_t*>(src_mat->data);
+        uint8_t* dst = static_cast<uint8_t*>(dst_mat->data);
+        size_t total = static_cast<size_t>(src_mat->w) * static_cast<size_t>(src_mat->h) * static_cast<size_t>(channels);
+        for (size_t i = 0; i < total; ++i)
+            dst[i] = sr_u16_to_u8(src[i]);
+
+        src_mat->release();
+        delete src_mat;
+        *it = dst_mat;
+    }
+    v.bitDepth = 8;
+    return true;
 }
 
 bool bmp_save(Task &v)
@@ -84,6 +116,8 @@ bool png_save(Task& v)
     if (v.outImage.empty() || !v.outImage.front() || v.outImage.front()->empty())
         return false;
     ncnn::Mat& outimage = *v.outImage.front();
+    if (sr_is_16bit_mat(outimage))
+        return png_save_memery(v, outimage.w, outimage.h, outimage.elempack, (const unsigned char*)outimage.data, 16) != 0;
     return spng_save_memery(v, outimage.w, outimage.h, outimage.elempack, (const unsigned char*)outimage.data) != 0;
 }
 
@@ -101,6 +135,8 @@ bool to_save(Task &v)
     if (!v.save_format.compare("bmp"))
     {
         check_to_resize(v);
+        if (!ensure_8bit_outimage(v))
+            return false;
         return bmp_save(v);
     }
     else if (!v.save_format.compare("png"))
@@ -111,11 +147,15 @@ bool to_save(Task &v)
     else if (!v.save_format.compare("jpg") || !v.save_format.compare("jpeg"))
     {
         check_to_resize(v);
+        if (!ensure_8bit_outimage(v))
+            return false;
         return jpg_save(v);
     }
     else if (!v.save_format.compare("webp"))
     {
         check_to_resize(v);
+        if (!ensure_8bit_outimage(v))
+            return false;
         if (v.outImage.size() <= 1)
             return webp_save(v);
         else

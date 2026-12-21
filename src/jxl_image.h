@@ -8,6 +8,7 @@
 #include <climits>
 #include <jxl/decode.h>
 #include <jxl/encode.h>
+#include <jxl/cms.h>
 
 bool load_jxl(Task& v)
 {
@@ -24,7 +25,11 @@ bool load_jxl(Task& v)
     if (!dec)
         return false;
 
-    const int events = JXL_DEC_BASIC_INFO | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE;
+    const JxlCmsInterface* cms = JxlGetDefaultCms();
+    if (cms)
+        JxlDecoderSetCms(dec, *cms);
+
+    const int events = JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE;
     if (JxlDecoderSubscribeEvents(dec, events) != JXL_DEC_SUCCESS)
     {
         JxlDecoderDestroy(dec);
@@ -55,6 +60,8 @@ bool load_jxl(Task& v)
     JxlFrameHeader frame_header;
     size_t frame_buffer_size = 0;
     size_t channels = 3;
+    size_t bytes_per_sample = 1;
+    bool is16 = false;
     int duration_ms = 100;
     bool has_basic_info = false;
     bool is_animation = false;
@@ -87,16 +94,55 @@ bool load_jxl(Task& v)
 
             is_animation = (info.have_animation == JXL_TRUE);
             channels = (info.alpha_bits > 0) ? 4 : 3;
+            is16 = (info.bits_per_sample > 8);
+            bytes_per_sample = is16 ? 2u : 1u;
             format.num_channels = static_cast<uint32_t>(channels);
+            format.data_type = is16 ? JXL_TYPE_UINT16 : JXL_TYPE_UINT8;
 
             if (JxlDecoderImageOutBufferSize(dec, &format, &frame_buffer_size) != JXL_DEC_SUCCESS)
                 break;
 
-            size_t expected_size = static_cast<size_t>(info.xsize) * static_cast<size_t>(info.ysize) * channels;
+            size_t expected_size = static_cast<size_t>(info.xsize) * static_cast<size_t>(info.ysize) * channels * bytes_per_sample;
             if (frame_buffer_size == 0 || frame_buffer_size > expected_size)
                 break;
 
             has_basic_info = true;
+        }
+        else if (status == JXL_DEC_COLOR_ENCODING)
+        {
+            if (has_basic_info && info.num_color_channels == 3)
+            {
+                bool is_plain_srgb = false;
+                JxlColorEncoding ce;
+                if (JxlDecoderGetColorAsEncodedProfile(dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, &ce) == JXL_DEC_SUCCESS)
+                {
+                    if (ce.color_space == JXL_COLOR_SPACE_RGB &&
+                        ce.white_point == JXL_WHITE_POINT_D65 &&
+                        ce.primaries == JXL_PRIMARIES_SRGB &&
+                        ce.transfer_function == JXL_TRANSFER_FUNCTION_SRGB)
+                    {
+                        is_plain_srgb = true;
+                    }
+                }
+                if (!is_plain_srgb)
+                {
+                    size_t icc_size = 0;
+                    if (JxlDecoderGetICCProfileSize(dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, &icc_size) == JXL_DEC_SUCCESS &&
+                        icc_size >= 128 && icc_size <= 16u * 1024u * 1024u)
+                    {
+                        std::vector<uint8_t> icc(icc_size);
+                        if (JxlDecoderGetColorAsICCProfile(dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, icc.data(), icc_size) == JXL_DEC_SUCCESS &&
+                            sr_is_valid_rgb_icc(icc.data(), icc.size()))
+                        {
+                            if (info.uses_original_profile == JXL_TRUE ||
+                                JxlDecoderSetOutputColorProfile(dec, NULL, icc.data(), icc.size()) == JXL_DEC_SUCCESS)
+                            {
+                                v.iccProfile.swap(icc);
+                            }
+                        }
+                    }
+                }
+            }
         }
         else if (status == JXL_DEC_FRAME)
         {
@@ -132,7 +178,7 @@ bool load_jxl(Task& v)
             }
 
             current_frame = new ncnn::Mat();
-            current_frame->create(static_cast<int>(info.xsize), static_cast<int>(info.ysize), channels, static_cast<int>(channels));
+            current_frame->create(static_cast<int>(info.xsize), static_cast<int>(info.ysize), channels * bytes_per_sample, static_cast<int>(channels));
             if (current_frame->empty())
             {
                 delete current_frame;
@@ -173,6 +219,7 @@ bool load_jxl(Task& v)
 
     if (success && !v.inImage.empty())
     {
+        v.bitDepth = is16 ? 16 : 8;
         if (v.save_format.length() == 0) v.save_format = "jxl";
         v.load_format = "jxl";
         return true;
@@ -193,7 +240,7 @@ bool jxl_save(Task& v)
 
     ncnn::Mat* first_ptr = *v.outImage.begin();
     if (!first_ptr || first_ptr->empty() || first_ptr->w <= 0 || first_ptr->h <= 0 ||
-        (first_ptr->elemsize != 3 && first_ptr->elemsize != 4))
+        (first_ptr->elempack != 3 && first_ptr->elempack != 4))
     {
         v.err = "invalid outimage";
         return false;
@@ -201,11 +248,19 @@ bool jxl_save(Task& v)
 
     const int width = first_ptr->w;
     const int height = first_ptr->h;
-    const size_t channels = first_ptr->elemsize;
+    const size_t channels = static_cast<size_t>(first_ptr->elempack);
+    const bool is16 = sr_is_16bit_mat(*first_ptr);
+    const size_t bytes_per_pixel = is16 ? (channels * 2u) : channels;
+    if (first_ptr->elemsize != bytes_per_pixel)
+    {
+        v.err = "invalid outimage";
+        return false;
+    }
 
     for (std::list<ncnn::Mat*>::iterator it = v.outImage.begin(); it != v.outImage.end(); ++it)
     {
-        if (!*it || (*it)->empty() || (*it)->w != width || (*it)->h != height || (*it)->elemsize != channels)
+        if (!*it || (*it)->empty() || (*it)->w != width || (*it)->h != height ||
+            static_cast<size_t>((*it)->elempack) != channels || (*it)->elemsize != bytes_per_pixel)
         {
             v.err = "inconsistent jxl frame dimensions";
             return false;
@@ -224,10 +279,10 @@ bool jxl_save(Task& v)
     JxlEncoderInitBasicInfo(&basic_info);
     basic_info.xsize = static_cast<uint32_t>(width);
     basic_info.ysize = static_cast<uint32_t>(height);
-    basic_info.bits_per_sample = 8;
+    basic_info.bits_per_sample = is16 ? 16u : 8u;
     basic_info.uses_original_profile = JXL_FALSE;
     basic_info.num_color_channels = 3;
-    basic_info.alpha_bits = (channels == 4) ? 8 : 0;
+    basic_info.alpha_bits = (channels == 4) ? (is16 ? 16u : 8u) : 0u;
     basic_info.num_extra_channels = (channels == 4) ? 1 : 0;
     if (is_animation)
     {
@@ -249,13 +304,22 @@ bool jxl_save(Task& v)
         return false;
     }
 
-    JxlColorEncoding color_encoding;
-    JxlColorEncodingSetToSRGB(&color_encoding, JXL_FALSE);
-    if (JxlEncoderSetColorEncoding(enc, &color_encoding) != JXL_ENC_SUCCESS)
+    bool icc_set = false;
+    if (!v.iccProfile.empty() && sr_is_valid_rgb_icc(v.iccProfile.data(), v.iccProfile.size()))
     {
-        v.err = "jxl set ColorEncoding error!";
-        JxlEncoderDestroy(enc);
-        return false;
+        if (JxlEncoderSetICCProfile(enc, v.iccProfile.data(), v.iccProfile.size()) == JXL_ENC_SUCCESS)
+            icc_set = true;
+    }
+    if (!icc_set)
+    {
+        JxlColorEncoding color_encoding;
+        JxlColorEncodingSetToSRGB(&color_encoding, JXL_FALSE);
+        if (JxlEncoderSetColorEncoding(enc, &color_encoding) != JXL_ENC_SUCCESS)
+        {
+            v.err = "jxl set ColorEncoding error!";
+            JxlEncoderDestroy(enc);
+            return false;
+        }
     }
 
     JxlEncoderFrameSettings* frame_settings = JxlEncoderFrameSettingsCreate(enc, NULL);
@@ -276,11 +340,11 @@ bool jxl_save(Task& v)
 
     JxlPixelFormat pixel_format = {
         static_cast<uint32_t>(channels),
-        JXL_TYPE_UINT8,
+        is16 ? JXL_TYPE_UINT16 : JXL_TYPE_UINT8,
         JXL_NATIVE_ENDIAN,
         0
     };
-    const size_t frame_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * channels;
+    const size_t frame_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * bytes_per_pixel;
 
     std::list<ncnn::Mat*>::iterator i = v.outImage.begin();
     std::list<int>::iterator j = v.inFrame.begin();

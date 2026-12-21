@@ -64,7 +64,7 @@ static void png_silent_warning_fn(png_structp png_ptr, png_const_charp warning_m
     (void)warning_msg;
 }
 
-typedef unsigned char* (*png_alloc_fn)(void* ctx, int width, int height, int channels);
+typedef unsigned char* (*png_alloc_fn)(void* ctx, int width, int height, int channels, int bit_depth);
 
 struct png_decode_state
 {
@@ -72,11 +72,15 @@ struct png_decode_state
     int width;
     int height;
     int channels;
+    int bit_depth;
     int orientation;
+    unsigned char* icc_data;
+    size_t icc_len;
 };
 
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or leaks buffers.
 SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len, bool auto_transfom,
+                                        bool preserve_16,
                                         png_alloc_fn alloc_fn, void* alloc_ctx,
                                         png_decode_state* state)
 {
@@ -117,9 +121,11 @@ SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len,
     png_byte color_type = png_get_color_type(png_ptr, info_ptr);
     png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
 
-    // always output RGB(A) 8bit
-    if (bit_depth == 16)
+    int out_bit_depth = (preserve_16 && bit_depth == 16) ? 16 : 8;
+    if (bit_depth == 16 && out_bit_depth == 8)
         png_set_strip_16(png_ptr);
+    else if (out_bit_depth == 16 && sr_is_little_endian())
+        png_set_swap(png_ptr);
 
     if (color_type == PNG_COLOR_TYPE_PALETTE)
         png_set_palette_to_rgb(png_ptr);
@@ -143,14 +149,15 @@ SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len,
     png_read_update_info(png_ptr, info_ptr);
 
     int channels = has_alpha ? 4 : 3;
-    size_t row_stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    size_t bytes_per_sample = (out_bit_depth == 16) ? 2u : 1u;
+    size_t row_stride = static_cast<size_t>(width) * static_cast<size_t>(channels) * bytes_per_sample;
     if (static_cast<size_t>(height) > SIZE_MAX / row_stride)
     {
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
         return false;
     }
 
-    unsigned char* pixeldata = alloc_fn(alloc_ctx, width, height, channels);
+    unsigned char* pixeldata = alloc_fn(alloc_ctx, width, height, channels, out_bit_depth);
     if (!pixeldata)
     {
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
@@ -186,28 +193,51 @@ SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len,
     (void)auto_transfom;
 #endif
 
+#ifdef PNG_iCCP_SUPPORTED
+    {
+        png_charp icc_name = NULL;
+        int icc_comp_type = 0;
+        png_bytep icc_profile = NULL;
+        png_uint_32 icc_len = 0;
+        if (png_get_iCCP(png_ptr, info_ptr, &icc_name, &icc_comp_type, &icc_profile, &icc_len) == PNG_INFO_iCCP &&
+            sr_is_valid_rgb_icc(icc_profile, static_cast<size_t>(icc_len)))
+        {
+            unsigned char* icc_copy = static_cast<unsigned char*>(malloc(static_cast<size_t>(icc_len)));
+            if (icc_copy)
+            {
+                std::memcpy(icc_copy, icc_profile, static_cast<size_t>(icc_len));
+                state->icc_data = icc_copy;
+                state->icc_len = static_cast<size_t>(icc_len);
+            }
+        }
+    }
+#endif
+
     png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
 
     state->width = width;
     state->height = height;
     state->channels = channels;
+    state->bit_depth = out_bit_depth;
     state->orientation = orientation;
     return true;
 }
 
-static unsigned char* png_alloc_malloc_cb(void* ctx, int width, int height, int channels)
+static unsigned char* png_alloc_malloc_cb(void* ctx, int width, int height, int channels, int bit_depth)
 {
     unsigned char** slot = static_cast<unsigned char**>(ctx);
-    size_t buf_size = static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+    size_t bytes_per_sample = (bit_depth == 16) ? 2u : 1u;
+    size_t buf_size = static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels) * bytes_per_sample;
     *slot = static_cast<unsigned char*>(malloc(buf_size));
     return *slot;
 }
 
-static unsigned char* png_alloc_mat_cb(void* ctx, int width, int height, int channels)
+static unsigned char* png_alloc_mat_cb(void* ctx, int width, int height, int channels, int bit_depth)
 {
     ncnn::Mat** slot = static_cast<ncnn::Mat**>(ctx);
     ncnn::Mat* mat = new ncnn::Mat();
-    mat->create(width, height, static_cast<size_t>(channels), channels);
+    size_t elemsize = static_cast<size_t>(channels) * ((bit_depth == 16) ? 2u : 1u);
+    mat->create(width, height, elemsize, channels);
     if (mat->empty())
     {
         delete mat;
@@ -223,11 +253,13 @@ unsigned char* png_load_memery(const unsigned char* buffer, int len, int* w, int
         return NULL;
 
     unsigned char* pixeldata = NULL;
-    png_decode_state state = { NULL, 0, 0, 0, 1 };
+    png_decode_state state = { NULL, 0, 0, 0, 8, 1, NULL, 0 };
 
-    bool ok = png_decode_core(buffer, static_cast<size_t>(len), false, &png_alloc_malloc_cb, &pixeldata, &state);
+    bool ok = png_decode_core(buffer, static_cast<size_t>(len), false, false, &png_alloc_malloc_cb, &pixeldata, &state);
     if (state.row_pointers)
         free(state.row_pointers);
+    if (state.icc_data)
+        free(state.icc_data);
 
     if (!ok)
     {
@@ -242,7 +274,10 @@ unsigned char* png_load_memery(const unsigned char* buffer, int len, int* w, int
     return pixeldata;
 }
 
-SR_NOINLINE static bool png_encode_core(Task* v, int w, int h, int c, const unsigned char* pixeldata, png_bytep* row_pointers)
+SR_NOINLINE static bool png_encode_core(Task* v, int w, int h, int c, int bit_depth,
+                                        const unsigned char* pixeldata,
+                                        const uint8_t* icc_data, size_t icc_len,
+                                        png_bytep* row_pointers)
 {
     png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, &png_silent_error_fn, &png_silent_warning_fn);
     if (!png_ptr)
@@ -263,13 +298,26 @@ SR_NOINLINE static bool png_encode_core(Task* v, int w, int h, int c, const unsi
 
     png_set_write_fn(png_ptr, static_cast<void*>(v), &apng_write_fn, NULL);
 
-    png_set_IHDR(png_ptr, info_ptr, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h), 8,
+    png_set_IHDR(png_ptr, info_ptr, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h), bit_depth,
                  c == 3 ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGBA,
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 
+#ifdef PNG_iCCP_SUPPORTED
+    if (sr_is_valid_rgb_icc(icc_data, icc_len))
+    {
+        png_set_iCCP(png_ptr, info_ptr, "ICC Profile", 0, icc_data, static_cast<png_uint_32>(icc_len));
+    }
+#else
+    (void)icc_data;
+    (void)icc_len;
+#endif
+
     png_write_info(png_ptr, info_ptr);
 
-    size_t row_stride = static_cast<size_t>(w) * static_cast<size_t>(c);
+    if (bit_depth == 16 && sr_is_little_endian())
+        png_set_swap(png_ptr);
+
+    size_t row_stride = static_cast<size_t>(w) * static_cast<size_t>(c) * ((bit_depth == 16) ? 2u : 1u);
     for (int i = 0; i < h; i++)
         row_pointers[i] = const_cast<png_bytep>(pixeldata + static_cast<size_t>(i) * row_stride);
 
@@ -279,17 +327,20 @@ SR_NOINLINE static bool png_encode_core(Task* v, int w, int h, int c, const unsi
     return true;
 }
 
-int png_save_memery(Task& v, int w, int h, int c, const unsigned char* pixeldata)
+int png_save_memery(Task& v, int w, int h, int c, const unsigned char* pixeldata, int bit_depth = 8)
 {
-    if (!pixeldata || w <= 0 || h <= 0 || (c != 3 && c != 4))
+    if (!pixeldata || w <= 0 || h <= 0 || (c != 3 && c != 4) || (bit_depth != 8 && bit_depth != 16))
         return 0;
 
     v.out = NULL;
     v.outSize = 0;
     v.allOutSize = 0;
 
+    const uint8_t* icc_data = v.iccProfile.empty() ? NULL : v.iccProfile.data();
+    size_t icc_len = v.iccProfile.size();
+
     std::vector<png_bytep> row_pointers(static_cast<size_t>(h));
-    bool ok = png_encode_core(&v, w, h, c, pixeldata, row_pointers.data());
+    bool ok = png_encode_core(&v, w, h, c, bit_depth, pixeldata, icc_data, icc_len, row_pointers.data());
     if (!ok)
     {
         if (v.out)
@@ -308,44 +359,55 @@ bool load_png(Task& v)
         return false;
 
     ncnn::Mat* mat = nullptr;
-    png_decode_state state = { NULL, 0, 0, 0, 1 };
+    png_decode_state state = { NULL, 0, 0, 0, 8, 1, NULL, 0 };
 
     bool ok = png_decode_core(static_cast<const unsigned char*>(v.fileDate), static_cast<size_t>(v.fileSize),
-                              v.auto_transfom, &png_alloc_mat_cb, &mat, &state);
+                              v.auto_transfom, true, &png_alloc_mat_cb, &mat, &state);
     if (state.row_pointers)
         free(state.row_pointers);
 
     if (!ok || !mat)
     {
+        if (state.icc_data)
+            free(state.icc_data);
         if (mat)
             delete mat;
         return false;
     }
 
+    size_t bytes_per_pixel = static_cast<size_t>(state.channels) * ((state.bit_depth == 16) ? 2u : 1u);
     if (state.orientation != 1)
     {
         int out_w = state.width;
         int out_h = state.height;
-        uint8_t* rotated = apply_orientation(static_cast<const uint8_t*>(mat->data), out_w, out_h, state.channels, state.orientation);
+        uint8_t* rotated = apply_orientation(static_cast<const uint8_t*>(mat->data), out_w, out_h, static_cast<int>(bytes_per_pixel), state.orientation);
         if (rotated != nullptr)
         {
             ncnn::Mat* rotated_mat = new ncnn::Mat();
-            rotated_mat->create(out_w, out_h, static_cast<size_t>(state.channels), state.channels);
+            rotated_mat->create(out_w, out_h, bytes_per_pixel, state.channels);
             if (rotated_mat->empty())
             {
                 free(rotated);
                 delete rotated_mat;
                 delete mat;
+                if (state.icc_data)
+                    free(state.icc_data);
                 return false;
             }
             std::memcpy(rotated_mat->data, rotated,
-                        static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * static_cast<size_t>(state.channels));
+                        static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * bytes_per_pixel);
             free(rotated);
             delete mat;
             mat = rotated_mat;
         }
     }
 
+    if (state.icc_data && state.icc_len > 0)
+    {
+        v.iccProfile.assign(state.icc_data, state.icc_data + state.icc_len);
+        free(state.icc_data);
+    }
+    v.bitDepth = state.bit_depth;
     v.inImage.push_back(mat);
     v.inFrame.push_back(100);
     if (v.save_format.length() == 0) v.save_format = "png";
@@ -502,6 +564,12 @@ bool load_spng(Task& v)
         goto cleanup;
     }
 
+    // Delegate 16-bit PNGs to load_png (libpng) which natively supports 16-bit RGB/RGBA/Gray/tRNS
+    if (ihdr.bit_depth == 16)
+    {
+        goto cleanup;
+    }
+
     if (ihdr.color_type == SPNG_COLOR_TYPE_TRUECOLOR_ALPHA ||
         ihdr.color_type == SPNG_COLOR_TYPE_GRAYSCALE_ALPHA)
     {
@@ -549,6 +617,16 @@ bool load_spng(Task& v)
         orientation = get_exif_orientation(reinterpret_cast<const uint8_t*>(exifChunk.data), exifChunk.length);
     }
 
+    {
+        struct spng_iccp iccp;
+        if (spng_get_iccp(ctx, &iccp) == 0 &&
+            sr_is_valid_rgb_icc(reinterpret_cast<const uint8_t*>(iccp.profile), iccp.profile_len))
+        {
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(iccp.profile);
+            v.iccProfile.assign(ptr, ptr + iccp.profile_len);
+        }
+    }
+
     if (orientation != 1)
     {
         int out_w = width;
@@ -572,6 +650,7 @@ bool load_spng(Task& v)
         }
     }
 
+    v.bitDepth = 8;
     v.inImage.push_back(inimage);
     v.inFrame.push_back(100);
     inimage = nullptr;
@@ -608,6 +687,16 @@ int spng_save_memery(Task& v, int w, int h, int c, const unsigned char* pixeldat
         v.err = spng_strerror(ret);
         spng_ctx_free(ctx);
         return 0;
+    }
+
+    if (!v.iccProfile.empty() && sr_is_valid_rgb_icc(v.iccProfile.data(), v.iccProfile.size()))
+    {
+        struct spng_iccp iccp;
+        std::memset(&iccp, 0, sizeof(iccp));
+        std::strcpy(iccp.profile_name, "ICC Profile");
+        iccp.profile_len = v.iccProfile.size();
+        iccp.profile = reinterpret_cast<char*>(const_cast<uint8_t*>(v.iccProfile.data()));
+        spng_set_iccp(ctx, &iccp);
     }
 
     ret = spng_set_option(ctx, SPNG_ENCODE_TO_BUFFER, 1);

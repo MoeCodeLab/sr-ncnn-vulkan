@@ -24,6 +24,10 @@ RealSR::RealSR(int gpuid, bool _tta_mode, int num_threads, const char* name)
     realsr_postproc = 0;
     realsr_preproc_tta = 0;
     realsr_postproc_tta = 0;
+    realsr_preproc_f32 = 0;
+    realsr_postproc_f32 = 0;
+    realsr_preproc_tta_f32 = 0;
+    realsr_postproc_tta_f32 = 0;
     bicubic_4x = 0;
     (void)_tta_mode;
     mode_name = name;
@@ -37,6 +41,10 @@ RealSR::~RealSR()
         delete realsr_postproc;
         delete realsr_preproc_tta;
         delete realsr_postproc_tta;
+        delete realsr_preproc_f32;
+        delete realsr_postproc_f32;
+        delete realsr_preproc_tta_f32;
+        delete realsr_postproc_tta_f32;
     }
 
     if (bicubic_4x)
@@ -174,6 +182,57 @@ int RealSR::load(const SrPath& parampath, const SrPath& modelpath)
             realsr_postproc_tta->set_optimal_local_size_xyz(8, 8, 3);
             realsr_postproc_tta->create(spirv.data(), spirv.size() * 4, specializations);
         }
+
+        if (net.opt.use_int8_storage)
+        {
+            ncnn::Option opt_f32io = net.opt;
+            opt_f32io.use_int8_storage = false;
+
+            {
+                std::vector<uint32_t> spirv;
+                static ncnn::Mutex lock;
+                {
+                    ncnn::MutexLockGuard guard(lock);
+                    compile_spirv_module(realsr_preproc_comp_data, sizeof(realsr_preproc_comp_data), opt_f32io, spirv);
+                }
+                realsr_preproc_f32 = new ncnn::Pipeline(vkdev);
+                realsr_preproc_f32->set_optimal_local_size_xyz(8, 8, 3);
+                realsr_preproc_f32->create(spirv.data(), spirv.size() * 4, specializations);
+            }
+            {
+                std::vector<uint32_t> spirv;
+                static ncnn::Mutex lock;
+                {
+                    ncnn::MutexLockGuard guard(lock);
+                    compile_spirv_module(realsr_preproc_tta_comp_data, sizeof(realsr_preproc_tta_comp_data), opt_f32io, spirv);
+                }
+                realsr_preproc_tta_f32 = new ncnn::Pipeline(vkdev);
+                realsr_preproc_tta_f32->set_optimal_local_size_xyz(8, 8, 3);
+                realsr_preproc_tta_f32->create(spirv.data(), spirv.size() * 4, specializations);
+            }
+            {
+                std::vector<uint32_t> spirv;
+                static ncnn::Mutex lock;
+                {
+                    ncnn::MutexLockGuard guard(lock);
+                    compile_spirv_module(realsr_postproc_comp_data, sizeof(realsr_postproc_comp_data), opt_f32io, spirv);
+                }
+                realsr_postproc_f32 = new ncnn::Pipeline(vkdev);
+                realsr_postproc_f32->set_optimal_local_size_xyz(8, 8, 3);
+                realsr_postproc_f32->create(spirv.data(), spirv.size() * 4, specializations);
+            }
+            {
+                std::vector<uint32_t> spirv;
+                static ncnn::Mutex lock;
+                {
+                    ncnn::MutexLockGuard guard(lock);
+                    compile_spirv_module(realsr_postproc_tta_comp_data, sizeof(realsr_postproc_tta_comp_data), opt_f32io, spirv);
+                }
+                realsr_postproc_tta_f32 = new ncnn::Pipeline(vkdev);
+                realsr_postproc_tta_f32->set_optimal_local_size_xyz(8, 8, 3);
+                realsr_postproc_tta_f32->create(spirv.data(), spirv.size() * 4, specializations);
+            }
+        }
     }
 
     // bicubic 4x for alpha channel
@@ -202,9 +261,11 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
     }
 
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
+    const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
     const int w = inimage.w;
     const int h = inimage.h;
     const int channels = inimage.elempack;
+    const bool is16 = sr_is_16bit_mat(inimage);
 
     if (tilesize2 <= 0)
     {
@@ -221,6 +282,12 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
     opt.workspace_vkallocator = blob_vkallocator;
     opt.staging_vkallocator = staging_vkallocator;
 
+    const bool use_int8_io = !is16 && (opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage;
+    const ncnn::Pipeline* preproc_pipe = (use_int8_io || !realsr_preproc_f32) ? realsr_preproc : realsr_preproc_f32;
+    const ncnn::Pipeline* preproc_tta_pipe = (use_int8_io || !realsr_preproc_tta_f32) ? realsr_preproc_tta : realsr_preproc_tta_f32;
+    const ncnn::Pipeline* postproc_pipe = (use_int8_io || !realsr_postproc_f32) ? realsr_postproc : realsr_postproc_f32;
+    const ncnn::Pipeline* postproc_tta_pipe = (use_int8_io || !realsr_postproc_tta_f32) ? realsr_postproc_tta : realsr_postproc_tta_f32;
+
     // each tile 100x100
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
     const int ytiles = (h + TILE_SIZE_Y - 1) / TILE_SIZE_Y;
@@ -236,9 +303,13 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
         int in_tile_y1 = std::min((yi + 1) * TILE_SIZE_Y + prepadding, h);
 
         ncnn::Mat in;
-        if ((opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage)
+        if (use_int8_io)
         {
             in = ncnn::Mat(w, (in_tile_y1 - in_tile_y0), (unsigned char*)pixeldata + (size_t)in_tile_y0 * w * channels, (size_t)channels, 1);
+        }
+        else if (is16)
+        {
+            in = sr_from_pixels_16(pixeldata16 + (size_t)in_tile_y0 * w * channels, channels, w, (in_tile_y1 - in_tile_y0));
         }
         else
         {
@@ -278,7 +349,7 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
         int out_tile_y1 = std::min((yi + 1) * TILE_SIZE_Y, h);
 
         ncnn::VkMat out_gpu;
-        if ((opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage)
+        if (use_int8_io)
         {
             out_gpu.create(w * scale, (out_tile_y1 - out_tile_y0) * scale, (size_t)channels, 1, blob_vkallocator);
         }
@@ -349,7 +420,7 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
                     dispatcher.h = in_tile_gpu[0].h;
                     dispatcher.c = channels;
 
-                    cmd.record_pipeline(realsr_preproc_tta, bindings, constants, dispatcher);
+                    cmd.record_pipeline(preproc_tta_pipe, bindings, constants, dispatcher);
                 }
 
                 // realsr
@@ -419,7 +490,7 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
                     dispatcher.h = out_gpu.h;
                     dispatcher.c = channels;
 
-                    cmd.record_pipeline(realsr_postproc_tta, bindings, constants, dispatcher);
+                    cmd.record_pipeline(postproc_tta_pipe, bindings, constants, dispatcher);
                 }
             }
             else
@@ -466,7 +537,7 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
                     dispatcher.h = in_tile_gpu.h;
                     dispatcher.c = channels;
 
-                    cmd.record_pipeline(realsr_preproc, bindings, constants, dispatcher);
+                    cmd.record_pipeline(preproc_pipe, bindings, constants, dispatcher);
                 }
 
                 // realsr
@@ -526,7 +597,7 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
                     dispatcher.h = out_gpu.h;
                     dispatcher.c = channels;
 
-                    cmd.record_pipeline(realsr_postproc, bindings, constants, dispatcher);
+                    cmd.record_pipeline(postproc_pipe, bindings, constants, dispatcher);
                 }
             }
 
@@ -541,7 +612,7 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
         {
             ncnn::Mat out;
 
-            if ((opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage)
+            if (use_int8_io)
             {
                 out = ncnn::Mat(out_gpu.w, out_gpu.h, (unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels, (size_t)channels, 1);
             }
@@ -550,23 +621,30 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
 
             cmd.submit_and_wait();
 
-            if (!((opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage))
+            if (!use_int8_io)
             {
-                if (channels == 3)
+                if (is16)
                 {
-//#if _WIN32
-                    //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGB2BGR);
-//#else
-                    out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGB);
-//#endif
+                    sr_to_pixels_16(out, (uint16_t*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels, channels, 0.5f, 0.5f);
                 }
-                if (channels == 4)
+                else
                 {
+                    if (channels == 3)
+                    {
 //#if _WIN32
-                    //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGBA2BGRA);
+                        //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGB2BGR);
 //#else
-                    out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGBA);
+                        out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGB);
 //#endif
+                    }
+                    if (channels == 4)
+                    {
+//#if _WIN32
+                        //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGBA2BGRA);
+//#else
+                        out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels, ncnn::Mat::PIXEL_RGBA);
+//#endif
+                    }
                 }
             }
         }
@@ -581,9 +659,11 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
 int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2, bool tta_mode) const
 {
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
+    const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
     const int w = inimage.w;
     const int h = inimage.h;
     const int channels = inimage.elempack;
+    const bool is16 = sr_is_16bit_mat(inimage);
 
     if (tilesize2 <= 0)
     {
@@ -616,23 +696,34 @@ int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
             // crop tile
             ncnn::Mat in, in_nopad;
             {
-                if (channels == 3)
+                if (is16)
                 {
-// #if _WIN32
-                    // in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_BGR2RGB, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
-// #else
-                    in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGB, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
-// #endif
+                    if (channels == 4)
+                    {
+                        in_nopad = sr_from_pixels_roi_16(pixeldata16, 4, w, h, xi * TILE_SIZE_X, yi * TILE_SIZE_Y, tile_w_nopad, tile_h_nopad);
+                    }
+                    in = sr_from_pixels_roi_16(pixeldata16, channels, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
                 }
-                if (channels == 4)
+                else
                 {
+                    if (channels == 3)
+                    {
 // #if _WIN32
-                    // in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_BGRA2RGBA, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
+                        // in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_BGR2RGB, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
 // #else
-                    //in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGBA, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
+                        in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGB, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
 // #endif
-                    in_nopad = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGBA, w, h, xi * TILE_SIZE_X, yi * TILE_SIZE_Y, tile_w_nopad, tile_h_nopad);
-                    in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGBA, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
+                    }
+                    if (channels == 4)
+                    {
+// #if _WIN32
+                        // in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_BGRA2RGBA, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
+// #else
+                        //in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGBA, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
+// #endif
+                        in_nopad = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGBA, w, h, xi * TILE_SIZE_X, yi * TILE_SIZE_Y, tile_w_nopad, tile_h_nopad);
+                        in = ncnn::Mat::from_pixels_roi(pixeldata, ncnn::Mat::PIXEL_RGBA, w, h, in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0, in_tile_y1 - in_tile_y0);
+                    }
                 }
             }
 
@@ -910,21 +1001,28 @@ int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
             }
 
             {
-                if (channels == 3)
+                if (is16)
                 {
-//#if _WIN32
-                    //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels + xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGB2BGR, w * scale * channels);
-//#else
-                    out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels + (size_t)xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGB, w * scale * channels);
-//#endif
+                    sr_to_pixels_16(out, (uint16_t*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels + (size_t)xi * scale * TILE_SIZE_X * channels, channels, (size_t)w * scale * channels, 0.5f, 0.0f);
                 }
-                if (channels == 4)
+                else
                 {
+                    if (channels == 3)
+                    {
 //#if _WIN32
-                    //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels + xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGBA2BGRA, w * scale * channels);
+                        //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels + xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGB2BGR, w * scale * channels);
 //#else
-                    out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels + (size_t)xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGBA, w * scale * channels);
+                        out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels + (size_t)xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGB, w * scale * channels);
 //#endif
+                    }
+                    if (channels == 4)
+                    {
+//#if _WIN32
+                        //out.to_pixels((unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels + xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGBA2BGRA, w * scale * channels);
+//#else
+                        out.to_pixels((unsigned char*)outimage.data + (size_t)yi * scale * TILE_SIZE_Y * w * scale * channels + (size_t)xi * scale * TILE_SIZE_X * channels, ncnn::Mat::PIXEL_RGBA, w * scale * channels);
+//#endif
+                    }
                 }
             }
         }
