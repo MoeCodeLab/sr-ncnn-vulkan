@@ -130,13 +130,12 @@ def worker(case, options, directory):
         data = (directory / prepared['input']).read_bytes()
         expected = case['format'] if case['suite'] == 'formats' else 'png'
         fmt_option = ('apng' if expected == 'apng' else '') if case['suite'] == 'formats' else 'png'
-        task = sr.add(data, getattr(sr, case['model']), 123, scale=2, format=fmt_option)
-        assert task > 0, 'add failed: ' + sr.getLastError()
-        result = sr.load(0)
-        assert result and len(result) == 4, 'load failed: ' + sr.getLastError()
-        output, fmt, back_id, tick = result
-        assert isinstance(output, bytes) and output, 'Empty output: ' + sr.getLastError()
-        assert back_id == 123, 'Wrong backId'
+        res = sr.process(data, getattr(sr, case['model']), scale=2, format=fmt_option)
+        assert isinstance(res, dict), 'process failed: ' + sr.getLastError()
+        output = res.get('data')
+        fmt = res.get('format', '')
+        tick = res.get('tick', 0.0)
+        assert isinstance(output, bytes) and output, 'Empty output: ' + (res.get('error') or sr.getLastError())
         (directory / ('output.' + expected)).write_bytes(output)
         assert fmt.lower() in ({'jpg', 'jpeg'} if expected == 'jpg' else {expected}), 'Wrong returned format: ' + fmt
         metrics = []

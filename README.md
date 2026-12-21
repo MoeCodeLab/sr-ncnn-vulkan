@@ -1,21 +1,119 @@
 # sr-vulkan
 
-A cross-platform Python C extension for image super-resolution and multi-format image conversion powered by [ncnn](https://github.com/Tencent/ncnn) (Vulkan GPU & CPU), integrating:
+简体中文 | [English](./README_EN.md)
+
+基于 [ncnn](https://github.com/Tencent/ncnn)（Vulkan GPU & CPU）的跨平台图像/视频超分辨率与多格式编解码 Python C 扩展库，整合了以下四大引擎：
 - [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)
 - [realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan)
 - [realsr-ncnn-vulkan](https://github.com/nihui/realsr-ncnn-vulkan)
 - [Real-ESRGAN-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan)
 
-### Features
-- **Cross-platform**: Windows, Linux, macOS (Vulkan GPU & CPU fallback)
-- **Supported Input Formats**: JPG/JPEG, PNG, BMP, GIF, WebP, Animated WebP, APNG, JPEG XL (JXL)
-- **Supported Output Formats**: JPG/JPEG, PNG, BMP, WebP, Animated WebP, APNG, JPEG XL (JXL) *(GIF input defaults to WebP when `format=""`)*
-- **Rich Model Support**: Built-in presets across Waifu2x, Real-CUGAN, RealSR, Real-ESRGAN, APISR, ClearReality, Ani4K v2, Nomos8k, AnimeJaNai / IllustrationJaNai / MangaJaNai, OpenModelDB models, and auto-routing presets (standard & TTA modes), plus dynamic custom ncnn model registration via `registerModel()`
-- **Synchronous Format Conversion**: Convert image formats and resize directly via `convert()` without initializing Vulkan or loading models
+### 核心特性
+- **跨平台**：支持 Windows、Linux、macOS（Vulkan GPU 加速与 CPU 自动回退）
+- **多格式图像编解码**：
+  - 输入支持：JPG/JPEG、PNG、BMP、GIF、WebP、动图 WebP、APNG、JPEG XL (JXL)
+  - 输出支持：JPG/JPEG、PNG、BMP、WebP、动图 WebP、APNG、JPEG XL (JXL) *（输入 GIF 且 `format=""` 时自动导出为 WebP）*
+- **支持 16-bit 图片与 ICC 保留**：
+  - PNG / APNG / JXL 支持 16-bit 输入输出；导出 JPG / WebP / BMP 时自动转为 8-bit
+  - PNG / APNG / JXL / JPEG / WebP 支持保留原有的 RGB ICC 色彩配置文件
+- **丰富模型与动态注册**：内置 Waifu2x、Real-CUGAN、RealSR、Real-ESRGAN、APISR、ClearReality、Ani4K v2、Nomos8k、AnimeJaNai / IllustrationJaNai / MangaJaNai、OpenModelDB 等 86 组权重与自动路由预设（标准 & TTA），并支持通过 `registerModel()` 动态加载第三方 ncnn 模型
+- **多种调用方式**：
+  - **同步超分**：`process()` 单图直出、`processRaw()` 原始 RGB/RGBA 像素零编解码直出
+  - **异步流水线**：`add()` + `load2()` 多线程并发批量处理
+  - **视频超分**：`upscale_video()` 基于 FFmpeg 原始流双管道同步超分，自动适配 8-bit 与 10-bit SDR/HDR 视频并无损拷贝音轨/字幕
+  - **免初始化格式转换**：`convert()` 无需 `init()` / `initSet()` 即可同步完成格式互转与缩放
 
 ---
 
-## Install
+## 工作流程图
+
+### 1. 异步图片超分流水线（`add` → `load` / `load2`）
+
+适合批量任务与高并发吞吐，解码、推理、编码分属独立线程池并行运转：
+
+```text
+[Python] 输入图片 bytes ──► sr.add(...)
+═══════════════════════════ 进入 C++ 态（释放 GIL，独立后台线程池并行）═══════════════════════════
+  │
+  ▼
+[C++] [Todecode 队列] ──► [Decode 线程池] (to_load: 格式探测 / EXIF 旋转 / 8·16-bit / ICC 提取)
+                              │
+                              ▼
+[C++] [Toproc 队列]   ──► [Proc 线程池] (自动高度/灰度路由 / SharedModels LRU / Vulkan·CPU 超分)
+                              │
+                              ▼
+[C++] [Toencode 队列] ──► [Encode 线程池] (stbir 8·16-bit 缩放 / 8-bit 格式无偏降位深 / to_save + ICC 回写)
+                              │
+                              ▼
+[C++] [Tosave 队列] ──────────┘
+═══════════════════════════ 返回 Python 态 ════════════════════════════════════════════════════════
+  │
+  ▼
+[Python] sr.load() / sr.load2() 获取输出 bytes、尺寸、位深与各阶段耗时
+```
+
+### 2. 同步图片与原始像素超分（`process` / `processRaw`）
+
+不经过异步任务队列，在调用线程内释放 GIL 直接完成并返回结果字典（与 `load2()` 结构一致），适合单图处理、测试脚本与视频逐帧调用：
+
+```text
+[同步图片超分: sr.process]
+[Python] 输入图片 bytes ──► sr.process(...)
+─────────────────────────── 进入 C++ 态（当前线程释放 GIL，不走异步队列）──────────────────────────
+  ▼
+[C++] to_load (解码 / EXIF / 8·16-bit / ICC)
+  ▼
+[C++] SharedModels 推理 (Vulkan / CPU)
+  ▼
+[C++] stbir 缩放 + to_save (编码 + ICC 回写)
+─────────────────────────── 返回 Python 态 ────────────────────────────────────────────────────────
+  ▼
+[Python] 返回 LoadResult 字典 (含 data / format / outWidth / outHeight / bitDepth / tick 等)
+
+
+[同步原始像素超分: sr.processRaw]
+[Python] 原始 RGB / RGBA 缓冲 (bytes / bytearray / memoryview，8-bit 或 16-bit) ──► sr.processRaw(...)
+─────────────────────────── 进入 C++ 态（当前线程释放 GIL，零图片编解码）──────────────────────────
+  ▼
+[C++] 直接封装为 ncnn::Mat (8-bit 走 int8 通道，16-bit 走浮点通道)
+  ▼
+[C++] SharedModels 推理 (Vulkan / CPU) ──► stbir 缩放 (按需缩放到 outWidth × outHeight)
+─────────────────────────── 返回 Python 态 ────────────────────────────────────────────────────────
+  ▼
+[Python] 返回 RawProcessResult 字典 (data 为原始 RGB/RGBA 字节，含 channels / bitDepth)
+```
+
+### 3. 同步视频超分流水线（`upscale_video`，支持 8-bit / 10-bit）
+
+无需落盘临时帧文件；解码与编码运行在独立的 FFmpeg 子进程中，通过操作系统管道天然形成三进程并发，主循环同步逐帧调用 `sr.processRaw()`，内存恒定只缓存单帧：
+
+```text
+[Python] 输入视频 ──► probe_video() ──► [外部子进程 ffprobe] (探测分辨率 / 旋转 / 帧率 / 位深 / HDR 元数据)
+  │
+  ├─► [外部子进程 ffmpeg 解码] (-r fps -f rawvideo -pix_fmt rgb24 或 rgb48le pipe:1)
+  │        │  OS 管道缓冲
+  │        ▼
+  │   [Python 调度循环] 每次精确读取 1 帧原始像素 (8-bit: W×H×3 字节，10-bit+: W×H×6 字节；恒定单帧内存)
+  │        │  调用 sr.processRaw(...)
+  │        ▼
+  │   ┌──── C++ 态（释放 GIL，Vulkan / CPU 推理）─────────────────────────────────────────────────┐
+  │   │  原始像素直接封装 ncnn::Mat ──► SharedModels 推理 (10-bit+ 走 16-bit 浮点) ──► stbir 缩放 │
+  │   └───────────────────────────────────────────────────────────────────────────────────────────┘
+  │        │  返回超分后单帧原始像素 bytes
+  │        ▼
+  │   [Python 调度循环] 天然保序写入编码管道 + 触发 progress_callback（返回 False 可安全中途取消）
+  │        │  OS 管道缓冲
+  │        ▼
+  └─► [外部子进程 ffmpeg 编码] (-f rawvideo -pix_fmt rgb24/rgb48le -s outW×outH -r fps -i pipe:0 -i 原视频)
+           │  视频流编码 (默认 8-bit: libx264/yuv420p，10-bit+: libx265/yuv420p10le，支持 NVENC) + 回写色彩/HDR 标签
+           │  音频与字幕流无损拷贝 (-c:a copy -c:s copy)
+           ▼
+       输出视频
+```
+
+---
+
+## 安装
 
 ```shell
 pip install sr-vulkan -v
@@ -23,19 +121,19 @@ pip install sr-vulkan -v
 
 ---
 
-## Download Models & `setModelPath`
+## 下载模型与 `setModelPath`
 
-Super-resolution models are distributed separately. Download the model archive from GitHub Releases:
+超分模型权重与扩展包分开分发，请从独立模型仓库下载：
 
-- **Models Download**: https://github.com/tonquer/sr-vulkan/releases
+- **模型库地址**：https://github.com/moecodelab/sr-ncnn-vulkan-models
 
-Extract the downloaded archive (e.g. to `./models`) and point `sr_vulkan` to the model root directory using `sr.setModelPath(...)` before calling `sr.initSet(...)`:
+下载并整理到本地目录（例如 `./models`），在调用 `sr.initSet(...)` 之前通过 `sr.setModelPath(...)` 指定模型根目录：
 
 ```python
 sr.setModelPath("/path/to/models")
 ```
 
-Expected directory structure under the model root directory:
+模型根目录结构如下：
 
 ```text
 models/
@@ -52,81 +150,189 @@ models/
 └── other/
 ```
 
-- See [MODELS.md](https://github.com/tonquer/sr-vulkan/blob/main/MODELS.md) for the full catalog of built-in models (86 `.param`/`.bin` weights with denoise/speed ratings and recommended use cases).
-- Call `sr.getModelList()` at runtime to inspect all built-in and custom registered models along with their indices, directories, filenames, engines, and scales.
-- If `setModelPath()` is not called (and `initSet(..., noDefaultPath=0)`), `sr_vulkan` falls back to its package installation directory (for compatibility with legacy `sr-vulkan-model-*` packages).
+- 运行时可调用 `sr.getModelList()` 查看所有内置及自定义注册模型的索引、目录、文件名、引擎与倍率。
+- 若未调用 `setModelPath()`（且 `initSet(..., noDefaultPath=0)`），将回退到 `sr_vulkan` 包安装目录查找模型（兼容旧版 `sr-vulkan-model-*` 包）。
 
 ---
 
-## Quick Start
+## 快速开始
 
-### Super-Resolution (Async Pipeline)
+### 0. 一行文件快速超分（`upscale_image`，直接传输入/输出文件名）
+
+适合最简单的场景：自动初始化设备、自动根据输出后缀决定格式（支持 `.jpg`/`.png`/`.webp`/`.bmp`/`.apng`/`.jxl`）、自动使用模型原生倍率：
+
+```python
+from sr_vulkan import upscale_image
+
+res = upscale_image("input.jpg", "output.png", model_path="/path/to/models")
+print(res)
+# 也可自定义模型 / 倍率 / 精确尺寸：
+# upscale_image("in.png", "out.jxl", model_index=sr.MODEL_REALCUGAN_PRO_UP2X, scale=2.0)
+# upscale_image("in.jpg", "out.webp", width=1920, height=1080)
+```
+
+> 若此前已手动调用过 `sr.init()` / `sr.setModelPath()` / `sr.initSet()`，`upscale_image()` 会直接复用已有设备与模型缓存，无重复初始化开销。
+
+---
+
+### 1. 同步单图超分（`process`，推荐日常使用）
 
 ```python
 import time
 from sr_vulkan import sr_vulkan as sr
 
-# 1. Initialize ncnn / Vulkan
-sr.setDebug(True)
+# 1. 初始化 ncnn / Vulkan 并设置模型目录
 sts = sr.init()
 gpu_list = sr.getGpuInfo()
-print("GPUs:", gpu_list)
-
-# 2. Set the downloaded models root directory
 sr.setModelPath("/path/to/models")
 
-# 3. Configure worker thread counts (decode, proc, encode) before initSet()
-sr.setThreadNum(2, 2, 2)
-
-# 4. Select compute device (gpuId >= 0 for Vulkan GPU, or -1 for CPU fallback)
+# 2. 选择计算设备（无可用 Vulkan GPU 时自动回退 CPU）
 if sts < 0 or not gpu_list:
     sts = sr.initSet(gpuId=-1, cpuNum=sr.getCpuCoreNum())
 else:
     sts = sr.initSet(gpuId=0)
 assert sts == 0, sr.getLastError()
 
-# 5. Enqueue a super-resolution task
+# 3. 同步超分（支持 8-bit 与 16-bit PNG/APNG/JXL）
 with open("test/0.jpg", "rb") as f:
     img_data = f.read()
 
-# Scale by ratio:
+# 按倍率放大：
+res = sr.process(
+    data=img_data,
+    modelIndex=sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X,
+    scale=2.0,
+    format="png",  # "" 保留原格式；支持 "", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"
+)
+# 或指定精确目标宽高：
+# res = sr.process(img_data, sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X, width=1000, height=1000, format="webp", tileSize=200)
+
+if res and res["data"]:
+    with open(f"output.{res['format']}", "wb") as f:
+        f.write(res["data"])
+    print(
+        f"已保存 output.{res['format']} | "
+        f"{res['inFormat']} {res['inWidth']}x{res['inHeight']} -> "
+        f"{res['format']} {res['outWidth']}x{res['outHeight']} | "
+        f"{res['bitDepth']}bit | 耗时 {res['tick']:.3f}s"
+    )
+else:
+    print("超分失败:", res["error"] if res else sr.getLastError())
+
+# 4. 释放资源（stop() 为异步停止工作线程）
+sr.stop()
+time.sleep(1)
+```
+
+---
+
+### 2. 异步批量超分（`add` + `load2`，适合多线程高吞吐）
+
+```python
+import time
+from sr_vulkan import sr_vulkan as sr
+
+sr.setDebug(True)
+sts = sr.init()
+gpu_list = sr.getGpuInfo()
+sr.setModelPath("/path/to/models")
+
+# 在 initSet() 之前配置解码、推理、编码线程数
+sr.setThreadNum(2, 2, 2)
+
+sts = sr.initSet(gpuId=-1, cpuNum=sr.getCpuCoreNum()) if (sts < 0 or not gpu_list) else sr.initSet(gpuId=0)
+assert sts == 0, sr.getLastError()
+
+with open("test/0.jpg", "rb") as f:
+    img_data = f.read()
+
 task_id = sr.add(
     data=img_data,
     modelIndex=sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X,
     backId=1,
     scale=2.0,
-    format="png",  # "" keeps input format; supported: "", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"
+    format="png",
 )
-# Or resize to exact output dimensions:
-# task_id = sr.add(data=img_data, modelIndex=sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X, backId=1, width=1000, height=1000, format="webp", tileSize=200)
 assert task_id > 0, sr.getLastError()
 
-# 6. Retrieve result (load2 returns a structured dict; load returns (data, format, backId, tick))
+# load2() 返回结构化字典；load() 返回四元组 (data, format, backId, tick)
 res = sr.load2(0)
 if res and res["data"]:
-    with open(f"output.{res['format']}", "wb") as f:
+    with open(f"output_{res['backId']}.{res['format']}", "wb") as f:
         f.write(res["data"])
-    print(
-        f"Saved output.{res['format']} | "
-        f"{res['inFormat']} {res['inWidth']}x{res['inHeight']} -> "
-        f"{res['format']} {res['outWidth']}x{res['outHeight']} | "
-        f"tick={res['tick']:.3f}s"
-    )
 else:
-    print("Task failed:", res["error"] if res else sr.getLastError())
+    print("任务失败:", res["error"] if res else sr.getLastError())
 
-# 7. Release resources (stop() shuts down worker threads asynchronously)
 sr.stop()
 time.sleep(1)
 ```
 
-> **Tip**: Pass `modelIndex < 0` to `sr.add()` to skip SR inference and only perform decoding, resizing, and format conversion through the async pipeline.
+---
+
+### 3. 原始像素零编解码超分（`processRaw`）
+
+直接传入交错排列的 RGB/RGBA 原始像素缓冲（支持 `bytes` / `bytearray` / `memoryview` / NumPy buffer），免去 PNG/JPG 编解码开销，支持 8-bit (`uint8`) 与 16-bit (本机字节序 `uint16`)：
+
+```python
+# 假设 raw_rgb16 为 width * height * 3 * 2 字节的 16-bit RGB 原始数据
+res = sr.processRaw(
+    data=raw_rgb16,
+    width=1920,
+    height=1080,
+    channels=3,
+    modelIndex=sr.MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X,
+    outWidth=3840,
+    outHeight=2160,
+    bitDepth=16,   # 8 或 16（默认 8）
+    tileSize=0,
+)
+if res and res["data"]:
+    out_raw_bytes = res["data"]  # 长度 = outWidth * outHeight * channels * (bitDepth // 8)
+```
 
 ---
 
-## Register Custom Models (`registerModel`)
+### 4. 视频超分（`upscale_video`，支持 8-bit & 10-bit）
 
-You can dynamically register third-party ncnn super-resolution models (`.param` and `.bin` pairs) at runtime using `sr.registerModel()`:
+需要本机已安装 `ffmpeg`（建议同目录带有 `ffprobe`，官网下载地址：https://www.ffmpeg.org/ ），调用前先完成 `sr.init()` 与 `sr.initSet()`：
+
+```python
+import time
+from sr_vulkan import sr_vulkan as sr, upscale_video
+
+sr.init()
+sr.setModelPath("/path/to/models")
+assert sr.initSet(gpuId=0) == 0, sr.getLastError()
+
+try:
+    res = upscale_video(
+        ffmpeg_path="ffmpeg",           # 或完整路径，例如 r"C:\ffmpeg\bin\ffmpeg.exe"
+        input_path="input.mkv",
+        output_path="output_4k.mkv",
+        model_index=sr.MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X,
+        scale=2.0,                      # 不传时自动使用所选模型原生倍率；也可传 width=..., height=...
+        bit_depth="auto",               # "auto": 8-bit 源走 rgb24，10-bit+ 源自动走 rgb48le 16-bit 管线
+        # vcodec="hevc_nvenc",          # 可选硬件编码器（10-bit 自动切 p010le；此时可设 crf=None 配合 extra_output_args）
+        crf=18,
+        preset="medium",
+        copy_audio=True,                # 无损拷贝音轨
+        copy_subtitles=True,            # 拷贝字幕轨
+        hdr_mode="auto",                # "auto"/"passthrough" 保留色彩与 HDR 标签；"sdr" 将 HDR 色调映射为 BT.709
+        progress_callback=lambda done, total, fps: (
+            print(f"\r进度: {done}/{total} 帧 ({fps:.2f} fps)", end="", flush=True)
+        ),                              # 回调返回 False 可安全中途取消
+    )
+    print("\n完成:", res)
+finally:
+    sr.stop()
+    time.sleep(1)
+```
+
+---
+
+## 自定义模型注册（`registerModel`）
+
+可通过 `sr.registerModel()` 在运行时动态注册任意兼容的第三方 ncnn 超分模型（`.param` + `.bin`）：
 
 ```python
 sr.registerModel(
@@ -140,25 +346,25 @@ sr.registerModel(
 ) -> int
 ```
 
-### Parameters
+### 参数说明
 
-| Parameter | Type | Default | Description |
+| 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `modelName` | `str` | *(required)* | Logical name for the model (also returned by `getModelName()`). |
-| `modelDir` | `str` | *(required)* | Directory containing `<fileName>.param` and `<fileName>.bin`. Supports a subdirectory relative to `setModelPath()`, `""` for the root model directory, or an absolute path. |
-| `scale` | `int` | *(required)* | Native upscale ratio of the model (`1`, `2`, `3`, or `4`). |
-| `prepadding` | `int` | `-1` | Border prepadding in pixels (`-1` = engine default, `>= 0` = explicit value, e.g. `10`). |
-| `engine` | `str` | `"realesrgan"` | Inference engine: `"realesrgan"`, `"waifu2x"`, `"realcugan"`, or `"realsr"` (case-insensitive). |
-| `noise` | `int` | `-1` | Denoise level (used by `"waifu2x"` / `"realcugan"`). |
-| `fileName` | `str` | `""` | Base filename without `.param`/`.bin` extension. If `""` or `None`, defaults to `modelName`. |
+| `modelName` | `str` | *(必填)* | 模型逻辑名称（也是 `getModelName()` 返回值）。 |
+| `modelDir` | `str` | *(必填)* | 存放 `<fileName>.param` 与 `<fileName>.bin` 的目录，支持相对 `setModelPath()` 的子目录、`""`（根目录）或绝对路径。 |
+| `scale` | `int` | *(必填)* | 模型原生放大倍率（`1`、`2`、`3` 或 `4`）。 |
+| `prepadding` | `int` | `-1` | 边缘填充像素数（`-1` 使用引擎默认值，`>= 0` 显式指定，如 `10`）。 |
+| `engine` | `str` | `"realesrgan"` | 推理引擎：`"realesrgan"`、`"waifu2x"`、`"realcugan"` 或 `"realsr"`（不区分大小写）。 |
+| `noise` | `int` | `-1` | 去噪等级（供 `"waifu2x"` / `"realcugan"` 使用）。 |
+| `fileName` | `str` | `""` | 不含 `.param`/`.bin` 后缀的文件名；为空时默认与 `modelName` 相同。 |
 
-### Return Value & Behavior
-- Returns a registered odd `modelIndex >= 1` for standard mode, or `-1` on error (check `sr.getLastError()`).
-- **TTA Mode**: Use `modelIndex + 1` to run the same registered model with Test-Time Augmentation.
-- **Idempotent Re-registration**: Calling `registerModel()` again with the same `(modelName, modelDir)` updates its metadata if changed and returns the existing `modelIndex`.
-- **CPU vs. GPU**: Models using `"realesrgan"` require a Vulkan GPU (`gpuId >= 0`); `"waifu2x"`, `"realcugan"`, and `"realsr"` support both Vulkan GPU and CPU (`gpuId = -1`).
+### 返回值与行为
+- 成功返回注册的奇数 `modelIndex >= 1`（标准模式），失败返回 `-1`（可用 `sr.getLastError()` 查看原因）。
+- **TTA 模式**：使用 `modelIndex + 1` 即可启用同一模型的 8 倍测试时增强（TTA）。
+- **幂等重复注册**：对相同 `(modelName, modelDir)` 重复调用会更新元信息并返回原 `modelIndex`。
+- **设备支持**：`"realesrgan"` 引擎仅支持 Vulkan GPU（`gpuId >= 0`）；`"waifu2x"`、`"realcugan"`、`"realsr"` 均支持 Vulkan GPU 与 CPU（`gpuId = -1`）。
 
-### Example
+### 示例
 
 ```python
 import time
@@ -166,30 +372,23 @@ from sr_vulkan import sr_vulkan as sr
 
 sr.init()
 sr.setModelPath("/path/to/models")
-sr.setThreadNum(1, 1, 1)
 assert sr.initSet(gpuId=0) == 0, sr.getLastError()
 
-# Register <models>/custom/4xNomos8k_span_otf_medium_fp16.{param,bin}
+# 注册 <models>/custom/4xNomos8k_span_otf_medium_fp16.{param,bin}
 model_index = sr.registerModel(
     modelName="4xNomos8k_span_otf_medium_fp16",
-    modelDir="custom",       # relative to setModelPath(), "" for root, or an absolute path
+    modelDir="custom",
     scale=4,
     prepadding=10,
     engine="realesrgan",
 )
 assert model_index > 0, sr.getLastError()
 
-# Standard mode uses model_index; TTA mode uses model_index + 1
-use_index = model_index  # or model_index + 1 for TTA
-print("Registered model:", sr.getModelName(use_index))
-
+use_index = model_index  # 或 model_index + 1 启用 TTA
 with open("test/0.jpg", "rb") as f:
     img_data = f.read()
 
-task_id = sr.add(img_data, use_index, backId=1, scale=4.0, format="png")
-assert task_id > 0, sr.getLastError()
-
-res = sr.load2(0)
+res = sr.process(img_data, use_index, scale=4.0, format="png")
 if res and res["data"]:
     with open(f"custom_out.{res['format']}", "wb") as f:
         f.write(res["data"])
@@ -200,9 +399,9 @@ time.sleep(1)
 
 ---
 
-## Synchronous Format Conversion & Resize (`convert`)
+## 同步格式转换与缩放（`convert`）
 
-`sr.convert()` converts image formats and optionally resizes images synchronously without calling `init()` or `initSet()`:
+`sr.convert()` 无需调用 `init()` 或 `initSet()` 即可同步完成图像格式转换与缩放，支持 16-bit PNG ↔ 16-bit JXL 保精度互转及 ICC 透传：
 
 ```python
 from sr_vulkan import sr_vulkan as sr
@@ -213,49 +412,51 @@ with open("test/0.jpg", "rb") as f:
 sr.setWebpQuality(85)
 sr.setAutoTransform(True)
 
-# Format conversion (keep original resolution)
+# 仅转换格式（保留原分辨率）
 webp_bytes = sr.convert(img_data, "webp")
 
-# Format conversion + resize (both width > 0 and height > 0 required to resize)
+# 转换格式并缩放（仅当 width > 0 且 height > 0 时触发缩放）
 resized_bytes = sr.convert(img_data, "jxl", width=320, height=240)
 ```
 
 ---
 
-## Key API Reference
+## 核心 API 速查
 
-For full type annotations, docstrings, and built-in `MODEL_*` constants, see [sr_vulkan/sr_vulkan.pyi](https://github.com/tonquer/sr-vulkan/blob/main/sr_vulkan/sr_vulkan.pyi).
+完整类型注解、文档字符串与内置 `MODEL_*` 常量见 [sr_vulkan/sr_vulkan.pyi](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/sr_vulkan/sr_vulkan.pyi)。
 
-| Category | Functions |
+| 分类 | 函数 |
 | :--- | :--- |
-| **Lifecycle & Device** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop()` |
-| **Models** | `setModelPath(path=None)`, `registerModel(modelName, modelDir, scale, prepadding=-1, engine="realesrgan", noise=-1, fileName="")`, `getModelName(modelIndex)`, `getModelList()` |
-| **Configuration** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)` |
-| **Tasks & Conversion** | `add(...)`, `load(block=0)`, `load2(block=0)`, `convert(data, format, width=0, height=0)`, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
-| **Diagnostics** | `getLastError()`, `getVersion()` |
+| **生命周期与设备** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop()` |
+| **模型管理** | `setModelPath(path=None)`, `registerModel(modelName, modelDir, scale, prepadding=-1, engine="realesrgan", noise=-1, fileName="")`, `getModelName(modelIndex)`, `getModelList()` |
+| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)` |
+| **同步超分与转换** | `process(...)`, `processRaw(...)`, `convert(data, format, width=0, height=0)` |
+| **异步任务队列** | `add(...)`, `load(block=0)`, `load2(block=0)`, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
+| **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
+| **诊断信息** | `getLastError()`, `getVersion()` |
 
 ---
 
-## Examples & Tests
+## 示例与测试
 
-- **Demos**: See [test/](https://github.com/tonquer/sr-vulkan/tree/main/test) for complete examples:
-  - [test/demo_sync_sr.py](https://github.com/tonquer/sr-vulkan/blob/main/test/demo_sync_sr.py) — Single-task super-resolution (`init` -> `setModelPath` -> `initSet` -> `add` -> `load2` -> `stop`)
-  - [test/demo_threading_sr.py](https://github.com/tonquer/sr-vulkan/blob/main/test/demo_threading_sr.py) — Multi-threaded async batch super-resolution
-  - [test/demo_custom_model.py](https://github.com/tonquer/sr-vulkan/blob/main/test/demo_custom_model.py) — Dynamic custom model registration with `registerModel()`
-  - [test/demo_convert_fmt.py](https://github.com/tonquer/sr-vulkan/blob/main/test/demo_convert_fmt.py) — Synchronous format conversion & resizing with `convert()`
-- **Model Catalog**: See [MODELS.md](https://github.com/tonquer/sr-vulkan/blob/main/MODELS.md)
-- **Integration Tests**: See [test/integration/README.md](https://github.com/tonquer/sr-vulkan/blob/main/test/integration/README.md)
+- **示例脚本**：见 [test/](https://github.com/moecodelab/sr-ncnn-vulkan/tree/main/test)
+  - [test/demo_sync_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_sync_sr.py) — 同步单图超分（`init` → `setModelPath` → `initSet` → `process` → `stop`）
+  - [test/demo_threading_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_threading_sr.py) — 异步多线程批量超分（`add` / `load2`）
+  - [test/demo_custom_model.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_custom_model.py) — 自定义模型注册与调用（`registerModel` + `process`）
+  - [test/demo_convert_fmt.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_convert_fmt.py) — 同步格式转换与缩放（`convert`）
+  - [test/demo_video_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_video_sr.py) — 同步视频超分（`upscale_video`，支持 8-bit & 10-bit）
+- **集成测试说明**：见 [test/integration/README.md](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/integration/README.md)
 
 ---
 
-## Build from Source
+## 从源码编译
 
 ```shell
 pip install wheel
 python setup.py bdist_wheel
 ```
 
-Platform helper scripts are also provided:
-- Windows: `build.ps1`
-- Linux: `build.sh`
-- macOS: `build_mac.sh`
+仓库同时提供各平台辅助编译脚本：
+- Windows：`build.ps1`
+- Linux：`build.sh`
+- macOS：`build_mac.sh`

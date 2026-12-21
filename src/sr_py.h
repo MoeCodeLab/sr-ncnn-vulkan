@@ -51,6 +51,12 @@ static PyObject*
 sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
+sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
+sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
@@ -146,6 +152,37 @@ static PyMethodDef SrMethods[] = {
      "Returns:\n"
      "    Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format;\n"
      "    -2 on invalid parameters; -3 on invalid data.\n"},
+    {"process", (PyCFunction)sr_py_process, METH_VARARGS | METH_KEYWORDS,
+     "process(data, modelIndex, scale, format='', tileSize=0) -> dict | None\n"
+     "process(data, modelIndex, width, height, format='', tileSize=0) -> dict | None\n\n"
+     "Synchronously run super-resolution (or resize/format-conversion) and return a load2()-compatible dict.\n"
+     "Args:\n"
+     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl; 8/16-bit).\n"
+     "    modelIndex: Built-in MODEL_* constant, custom index from registerModel() (index + 1 for TTA),\n"
+     "        or < 0 to skip SR inference and only resize/convert.\n"
+     "    scale: Target upscale ratio (> 0; mutually exclusive with width/height).\n"
+     "    width, height: Target output dimensions in pixels (> 0; mutually exclusive with scale).\n"
+     "    format: Optional export format ('' keeps input format; gif defaults to webp).\n"
+     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl'.\n"
+     "    tileSize: Optional tile size (0 = auto-select by model and GPU memory; lower reduces memory).\n"
+     "Returns:\n"
+     "    Dict with the same keys as load2() (including 'bitDepth'), or None if not initialized or invalid args.\n"},
+    {"processRaw", (PyCFunction)sr_py_process_raw, METH_VARARGS | METH_KEYWORDS,
+     "processRaw(data, width, height, channels, modelIndex, scale=0.0, outWidth=0, outHeight=0, bitDepth=8, tileSize=0) -> dict | None\n\n"
+     "Synchronously run super-resolution directly on raw interleaved RGB/RGBA pixel bytes (no image decode/encode).\n"
+     "Args:\n"
+     "    data: Raw pixel buffer (bytes/bytearray/memoryview) of length width * height * channels * (bitDepth // 8).\n"
+     "    width, height: Input frame dimensions in pixels (> 0).\n"
+     "    channels: Channel count (3 for RGB, 4 for RGBA).\n"
+     "    modelIndex: Built-in MODEL_* constant, custom index from registerModel() (index + 1 for TTA),\n"
+     "        or < 0 to skip SR inference and only resize.\n"
+     "    scale: Target upscale ratio (> 0; ignored when both outWidth and outHeight > 0).\n"
+     "    outWidth, outHeight: Optional exact output dimensions in pixels (> 0).\n"
+     "    bitDepth: Input/output bit depth per channel (8 for uint8, 16 for native-endian uint16; default 8).\n"
+     "    tileSize: Optional tile size (0 = auto-select by model and GPU memory).\n"
+     "Returns:\n"
+     "    Dict with load2()-compatible keys plus 'channels' and 'bitDepth', where 'data' is raw RGB/RGBA bytes,\n"
+     "    or None if not initialized or invalid args.\n"},
     {"convert", (PyCFunction)sr_py_convert, METH_VARARGS | METH_KEYWORDS,
      "convert(data, format, width=0, height=0) -> bytes | None\n\n"
      "Synchronously convert image format and/or resize an image (does not require init/initSet).\n"
@@ -220,6 +257,7 @@ static PyMethodDef SrMethods[] = {
      "        'inHeight' (int): Input image height in pixels (0 if decode failed).\n"
      "        'outWidth' (int): Output image width in pixels (0 on task error).\n"
      "        'outHeight' (int): Output image height in pixels (0 on task error).\n"
+     "        'bitDepth' (int): Output bit depth per channel (8 or 16; 0 on task error).\n"
      "        'modelIndex' (int): Model index passed to add().\n"
      "        'isAnimated' (bool): True if input image has multiple frames (animated), else False.\n"
      "        'backId' (int): Callback ID passed to add().\n"
@@ -242,7 +280,7 @@ static PyMethodDef SrMethods[] = {
     {"getVersion", sr_py_version, METH_VARARGS,
      "getVersion() -> str\n\n"
      "Get the sr_vulkan library version string.\n"
-     "Project: https://github.com/tonquer/sr-vulkan\n"},
+     "Project: https://github.com/moecodelab/sr-ncnn-vulkan\n"},
     {"setDebug", sr_py_set_debug, METH_VARARGS,
      "setDebug(isDebug) -> int\n\n"
      "Enable or disable debug logging to stdout/stderr (positional argument only).\n"
@@ -334,5 +372,5 @@ static struct PyModuleDef sr_vulkan_module = {
 
 static bool IsInit = false;
 static bool IsInitSet = false;
-static const char* Version = "2.3.0";
+static const char* Version = "3.0.0";
 #endif 

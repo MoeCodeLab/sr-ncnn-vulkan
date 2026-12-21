@@ -29,7 +29,7 @@ static inline bool webp_init_config(WebPConfig& config, int webp_quality)
     return WebPValidateConfig(&config) != 0;
 }
 
-static inline void webp_extract_icc(WebPDemuxer* demux, uint32_t flags, Task& v)
+static inline void webp_extract_icc(WebPDemuxer* demux, uint32_t flags, std::vector<uint8_t>& out_icc)
 {
     if (!demux || !(flags & ICCP_FLAG))
         return;
@@ -38,7 +38,7 @@ static inline void webp_extract_icc(WebPDemuxer* demux, uint32_t flags, Task& v)
     {
         if (sr_is_valid_rgb_icc(chunk_iter.chunk.bytes, chunk_iter.chunk.size))
         {
-            v.iccProfile.assign(chunk_iter.chunk.bytes, chunk_iter.chunk.bytes + chunk_iter.chunk.size);
+            out_icc.assign(chunk_iter.chunk.bytes, chunk_iter.chunk.bytes + chunk_iter.chunk.size);
         }
         WebPDemuxReleaseChunkIterator(&chunk_iter);
     }
@@ -185,9 +185,14 @@ bool load_webp_ani(Task& v)
         return false;
 
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
-    webp_extract_icc(demux, flags, v);
+    std::vector<uint8_t> icc;
+    webp_extract_icc(demux, flags, icc);
     WebPDemuxDelete(demux);
-    return load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0);
+    if (!load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0))
+        return false;
+    v.iccProfile.swap(icc);
+    v.bitDepth = 8;
+    return true;
 }
 
 bool load_webp(Task& v)
@@ -201,12 +206,17 @@ bool load_webp(Task& v)
         return false;
 
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
-    webp_extract_icc(demux, flags, v);
+    std::vector<uint8_t> icc;
+    webp_extract_icc(demux, flags, icc);
     if (flags & ANIMATION_FLAG)
     {
         bool has_alpha = (flags & ALPHA_FLAG) != 0;
         WebPDemuxDelete(demux);
-        return load_webp_ani_impl(v, has_alpha);
+        if (!load_webp_ani_impl(v, has_alpha))
+            return false;
+        v.iccProfile.swap(icc);
+        v.bitDepth = 8;
+        return true;
     }
 
     uint32_t canvas_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
@@ -290,6 +300,8 @@ bool load_webp(Task& v)
         }
     }
 
+    v.iccProfile.swap(icc);
+    v.bitDepth = 8;
     v.inImage.push_back(inimage);
     v.inFrame.push_back(100);
     if (v.save_format.length() == 0) v.save_format = "webp";

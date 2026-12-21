@@ -268,13 +268,15 @@ public:
 struct SrTaskResult
 {
     void* out = NULL;
-    unsigned long outSize = 0;
+    size_t outSize = 0;
     std::string format;
     std::string inFormat;
     int inWidth = 0;
     int inHeight = 0;
     int outWidth = 0;
     int outHeight = 0;
+    int bitDepth = 0;
+    int channels = 0;
     int modelIndex = 0;
     bool isAnimated = false;
     int callBack = 0;
@@ -289,6 +291,8 @@ struct SrTaskResult
 int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int);
 int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, char *, unsigned int timeout);
 int sr_getData2(SrTaskResult& result, unsigned int timeout = 10);
+int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
+int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
 int sr_convert(const unsigned char*, unsigned int, const char*, unsigned long, unsigned long, void*&, unsigned long&);
 int sr_init();
 int sr_set_thread_num(int decodeThreadNum, int procThreadNum, int encodeThreadNum);

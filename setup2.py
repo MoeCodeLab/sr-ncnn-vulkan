@@ -7,7 +7,7 @@ from distutils.core import Extension
 this_directory = os.path.abspath(os.path.dirname(__file__))
 with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
     long_description = f.read()
-Version = "2.3.0"
+Version = "3.0.0"
 
 Plat = sys.platform
 
@@ -19,10 +19,10 @@ setuptools.setup(
     author="tonquer",
     license="MIT",
     author_email="tonquer@qq.com",
-    description="A super resolution python tool, use nihui/waifu2x-ncnn-vulkan, nihui/realsr-ncnn-vulkan, nihui/realcugan-ncnn-vulkan, xinntao/Real-ESRGAN-ncnn-vulkan",
+    description="Cross-platform Python super-resolution library powered by ncnn & Vulkan (Waifu2x, Real-CUGAN, RealSR, Real-ESRGAN) with 16-bit image, multi-format codec, and video support.",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/tonquer/sr-vulkan",
+    url="https://github.com/moecodelab/sr-ncnn-vulkan",
     packages=setuptools.find_packages(),
     install_requires=[],
     classifiers=[

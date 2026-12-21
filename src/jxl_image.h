@@ -66,6 +66,7 @@ bool load_jxl(Task& v)
     bool has_basic_info = false;
     bool is_animation = false;
     ncnn::Mat* current_frame = NULL;
+    std::vector<uint8_t> decoded_icc;
     bool success = false;
 
     for (;;)
@@ -137,7 +138,7 @@ bool load_jxl(Task& v)
                             if (info.uses_original_profile == JXL_TRUE ||
                                 JxlDecoderSetOutputColorProfile(dec, NULL, icc.data(), icc.size()) == JXL_DEC_SUCCESS)
                             {
-                                v.iccProfile.swap(icc);
+                                decoded_icc.swap(icc);
                             }
                         }
                     }
@@ -219,6 +220,7 @@ bool load_jxl(Task& v)
 
     if (success && !v.inImage.empty())
     {
+        v.iccProfile.swap(decoded_icc);
         v.bitDepth = is16 ? 16 : 8;
         if (v.save_format.length() == 0) v.save_format = "jxl";
         v.load_format = "jxl";
@@ -271,6 +273,10 @@ bool jxl_save(Task& v)
     JxlEncoder* enc = JxlEncoderCreate(NULL);
     if (!enc)
         return false;
+
+    const JxlCmsInterface* cms = JxlGetDefaultCms();
+    if (cms)
+        JxlEncoderSetCms(enc, *cms);
 
     const float distance = 1.0f;
     const int effort = 7;

@@ -20,3 +20,5 @@ codegraph.json
 AGENTS.md
 PROJECT_DOCS.md
 todo.md
+test/sr-tmp/
+sr_vulkan/sr_vulkan.pyd

@@ -306,7 +306,7 @@ class ModelInfo(TypedDict):
     isBuiltin: bool
 
 class LoadResult(TypedDict):
-    """Result dictionary returned by ``load2()``."""
+    """Result dictionary returned by ``load2()`` and ``process()``."""
     data: Optional[bytes]
     format: str
     inFormat: str
@@ -314,6 +314,7 @@ class LoadResult(TypedDict):
     inHeight: int
     outWidth: int
     outHeight: int
+    bitDepth: int
     modelIndex: int
     isAnimated: bool
     backId: int
@@ -322,6 +323,10 @@ class LoadResult(TypedDict):
     procTick: float
     encodeTick: float
     error: str
+
+class RawProcessResult(LoadResult):
+    """Result dictionary returned by ``processRaw()``."""
+    channels: int
 
 
 # ---------------------------------------------------------------------------
@@ -579,6 +584,95 @@ def add(
         -2 on invalid parameters; -3 on invalid data.
     """
 
+@overload
+def process(
+    data: bytes,
+    modelIndex: int,
+    scale: float,
+    format: _FORMAT = "",
+    tileSize: int = 0,
+) -> Optional[LoadResult]:
+    """Synchronously run super-resolution scaled by a target ratio.
+
+    Executes decode -> inference -> encode on the calling thread (with GIL released)
+    and returns a ``LoadResult`` dict identical to ``load2()``.
+
+    Args:
+        data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
+            apng, jxl; preserves 16-bit for png/apng/jxl).
+        modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
+            (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
+        scale: Target upscale factor (> 0).
+        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+        tileSize: Tile size in pixels (0 = auto-select).
+
+    Returns:
+        ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on task error),
+        or None if not initialized or arguments are invalid (check ``getLastError()``).
+    """
+
+@overload
+def process(
+    data: bytes,
+    modelIndex: int,
+    width: int,
+    height: int,
+    format: _FORMAT = "",
+    tileSize: int = 0,
+) -> Optional[LoadResult]:
+    """Synchronously run super-resolution resized to exact output dimensions.
+
+    Args:
+        data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
+            apng, jxl; preserves 16-bit for png/apng/jxl).
+        modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
+            (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
+        width: Target output width in pixels (> 0).
+        height: Target output height in pixels (> 0).
+        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+        tileSize: Tile size in pixels (0 = auto-select).
+
+    Returns:
+        ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on task error),
+        or None if not initialized or arguments are invalid (check ``getLastError()``).
+    """
+
+def processRaw(
+    data: Union[bytes, bytearray, memoryview],
+    width: int,
+    height: int,
+    channels: int,
+    modelIndex: int,
+    scale: float = 0.0,
+    outWidth: int = 0,
+    outHeight: int = 0,
+    bitDepth: int = 8,
+    tileSize: int = 0,
+) -> Optional[RawProcessResult]:
+    """Synchronously run super-resolution on raw interleaved RGB/RGBA pixel bytes.
+
+    Skips image decoding and encoding completely (ideal for FFmpeg video pipes and
+    in-memory buffers). Supports both 8-bit (``uint8``) and 16-bit (native-endian
+    ``uint16``) interleaved RGB/RGBA data.
+
+    Args:
+        data: Raw pixel buffer of length ``width * height * channels * (bitDepth // 8)``.
+        width: Input frame width in pixels (> 0).
+        height: Input frame height in pixels (> 0).
+        channels: Number of channels (3 for RGB, 4 for RGBA).
+        modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
+            (``modelIndex + 1`` for TTA), or < 0 to resize without SR inference.
+        scale: Target upscale ratio (> 0; ignored when both ``outWidth > 0`` and ``outHeight > 0``).
+        outWidth: Optional exact output width in pixels (> 0).
+        outHeight: Optional exact output height in pixels (> 0).
+        bitDepth: Per-channel bit depth (8 or 16; default 8).
+        tileSize: Tile size in pixels (0 = auto-select).
+
+    Returns:
+        ``RawProcessResult`` dict where ``"data"`` holds raw interleaved RGB/RGBA bytes,
+        or None if not initialized or arguments are invalid (check ``getLastError()``).
+    """
+
 def load(block: int = 0) -> Optional[_LOAD_RESULT]:
     """Retrieve a completed task from the output queue.
 
@@ -613,6 +707,7 @@ def load2(block: int = 0) -> Optional[LoadResult]:
             - ``"inHeight"`` (``int``): Input image height in pixels (0 if decode failed).
             - ``"outWidth"`` (``int``): Output image width in pixels (0 on task error).
             - ``"outHeight"`` (``int``): Output image height in pixels (0 on task error).
+            - ``"bitDepth"`` (``int``): Output bit depth per channel (8 or 16; 0 on task error).
             - ``"modelIndex"`` (``int``): Model index passed to ``add()``.
             - ``"isAnimated"`` (``bool``): True if input image has multiple frames (animated), else False.
             - ``"backId"`` (``int``): Callback ID passed to ``add()``.
@@ -694,10 +789,10 @@ def getLastError() -> str:
 def getVersion() -> str:
     """Get the ``sr_vulkan`` library version string.
 
-    Project: https://github.com/tonquer/sr-vulkan
+    Project: https://github.com/moecodelab/sr-ncnn-vulkan
 
     Returns:
-        Version string (e.g. ``"2.3.0"``).
+        Version string (e.g. ``"3.0.0"``).
     """
 
 # eof

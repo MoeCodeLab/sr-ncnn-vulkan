@@ -541,6 +541,7 @@ bool load_spng(Task& v)
     int channels = 3;
     int orientation = 1;
     struct spng_exif exifChunk;
+    std::vector<uint8_t> decoded_icc;
     bool ok = false;
 
     ret = spng_set_png_buffer(ctx, v.fileDate, static_cast<size_t>(v.fileSize));
@@ -623,7 +624,7 @@ bool load_spng(Task& v)
             sr_is_valid_rgb_icc(reinterpret_cast<const uint8_t*>(iccp.profile), iccp.profile_len))
         {
             const uint8_t* ptr = reinterpret_cast<const uint8_t*>(iccp.profile);
-            v.iccProfile.assign(ptr, ptr + iccp.profile_len);
+            decoded_icc.assign(ptr, ptr + iccp.profile_len);
         }
     }
 
@@ -650,6 +651,8 @@ bool load_spng(Task& v)
         }
     }
 
+    if (!decoded_icc.empty())
+        v.iccProfile.swap(decoded_icc);
     v.bitDepth = 8;
     v.inImage.push_back(inimage);
     v.inFrame.push_back(100);

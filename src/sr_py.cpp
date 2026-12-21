@@ -1,4 +1,6 @@
 #include "sr_py.h"
+#include <climits>
+#include <cstring>
 
 
 PyMODINIT_FUNC
@@ -429,6 +431,194 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
 }
 
 static PyObject*
+sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
+{
+    PyObject* dict = NULL;
+    if (include_channels)
+    {
+        dict = Py_BuildValue(
+            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s}",
+            "data", (char*)result.out, (Py_ssize_t)result.outSize,
+            "format", result.format.c_str(),
+            "inFormat", result.inFormat.c_str(),
+            "inWidth", result.inWidth,
+            "inHeight", result.inHeight,
+            "outWidth", result.outWidth,
+            "outHeight", result.outHeight,
+            "bitDepth", result.bitDepth,
+            "channels", result.channels,
+            "modelIndex", result.modelIndex,
+            "isAnimated", result.isAnimated ? Py_True : Py_False,
+            "backId", result.callBack,
+            "tick", result.tick,
+            "decodeTick", result.decodeTick,
+            "procTick", result.procTick,
+            "encodeTick", result.encodeTick,
+            "error", result.err.c_str()
+        );
+    }
+    else
+    {
+        dict = Py_BuildValue(
+            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s}",
+            "data", (char*)result.out, (Py_ssize_t)result.outSize,
+            "format", result.format.c_str(),
+            "inFormat", result.inFormat.c_str(),
+            "inWidth", result.inWidth,
+            "inHeight", result.inHeight,
+            "outWidth", result.outWidth,
+            "outHeight", result.outHeight,
+            "bitDepth", result.bitDepth,
+            "modelIndex", result.modelIndex,
+            "isAnimated", result.isAnimated ? Py_True : Py_False,
+            "backId", result.callBack,
+            "tick", result.tick,
+            "decodeTick", result.decodeTick,
+            "procTick", result.procTick,
+            "encodeTick", result.encodeTick,
+            "error", result.err.c_str()
+        );
+    }
+    return dict;
+}
+
+static PyObject*
+sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    if (!IsInitSet)
+    {
+        sr_set_error("sr_vulkan not init");
+        Py_RETURN_NONE;
+    }
+
+    Py_buffer view;
+    std::memset(&view, 0, sizeof(view));
+    int modelIndex = 0;
+    const char* format = NULL;
+    int width = 0;
+    int height = 0;
+    int tileSize = 0;
+    float scale = 0.0f;
+
+    char* kwarg_names[] = { (char*)"data", (char*)"modelIndex", (char*)"scale", (char*)"format", (char*)"tileSize", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*if|si", kwarg_names, &view, &modelIndex, &scale, &format, &tileSize))
+    {
+        PyErr_Clear();
+        char* kwarg_names2[] = { (char*)"data", (char*)"modelIndex", (char*)"width", (char*)"height", (char*)"format", (char*)"tileSize", NULL };
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iii|si", kwarg_names2, &view, &modelIndex, &width, &height, &format, &tileSize))
+        {
+            PyErr_Clear();
+            sr_set_error("invalid params");
+            Py_RETURN_NONE;
+        }
+    }
+
+    if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
+    {
+        PyBuffer_Release(&view);
+        sr_set_error("invalid data");
+        Py_RETURN_NONE;
+    }
+
+    SrTaskResult result;
+    PyThreadState* save = PyEval_SaveThread();
+    int sts = sr_process(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<unsigned int>(view.len),
+        modelIndex,
+        format,
+        static_cast<unsigned long>(width > 0 ? width : 0),
+        static_cast<unsigned long>(height > 0 ? height : 0),
+        scale,
+        tileSize,
+        result
+    );
+    PyEval_RestoreThread(save);
+    PyBuffer_Release(&view);
+
+    if (sts <= 0)
+    {
+        if (result.out) free(result.out);
+        Py_RETURN_NONE;
+    }
+
+    PyObject* dict = sr_build_task_result_dict(result, false);
+    if (result.out) free(result.out);
+    return dict;
+}
+
+static PyObject*
+sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    if (!IsInitSet)
+    {
+        sr_set_error("sr_vulkan not init");
+        Py_RETURN_NONE;
+    }
+
+    Py_buffer view;
+    std::memset(&view, 0, sizeof(view));
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    int modelIndex = 0;
+    float scale = 0.0f;
+    int outWidth = 0;
+    int outHeight = 0;
+    int bitDepth = 8;
+    int tileSize = 0;
+
+    char* kwarg_names[] = {
+        (char*)"data", (char*)"width", (char*)"height", (char*)"channels",
+        (char*)"modelIndex", (char*)"scale", (char*)"outWidth", (char*)"outHeight",
+        (char*)"bitDepth", (char*)"tileSize", NULL
+    };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iiii|fiiii", kwarg_names,
+        &view, &width, &height, &channels, &modelIndex, &scale, &outWidth, &outHeight, &bitDepth, &tileSize))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        Py_RETURN_NONE;
+    }
+
+    if (!view.buf || view.len <= 0)
+    {
+        PyBuffer_Release(&view);
+        sr_set_error("invalid data");
+        Py_RETURN_NONE;
+    }
+
+    SrTaskResult result;
+    PyThreadState* save = PyEval_SaveThread();
+    int sts = sr_process_raw(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<size_t>(view.len),
+        width,
+        height,
+        channels,
+        bitDepth,
+        modelIndex,
+        static_cast<unsigned long>(outWidth > 0 ? outWidth : 0),
+        static_cast<unsigned long>(outHeight > 0 ? outHeight : 0),
+        scale,
+        tileSize,
+        result
+    );
+    PyEval_RestoreThread(save);
+    PyBuffer_Release(&view);
+
+    if (sts <= 0)
+    {
+        if (result.out) free(result.out);
+        Py_RETURN_NONE;
+    }
+
+    PyObject* dict = sr_build_task_result_dict(result, true);
+    if (result.out) free(result.out);
+    return dict;
+}
+
+static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     const char* b = NULL;
@@ -585,24 +775,7 @@ sr_py_load2(PyObject* self, PyObject* args, PyObject* kwargs)
         Py_RETURN_NONE;
     }
 
-    PyObject* dict = Py_BuildValue(
-        "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s}",
-        "data", (char*)result.out, (Py_ssize_t)result.outSize,
-        "format", result.format.c_str(),
-        "inFormat", result.inFormat.c_str(),
-        "inWidth", result.inWidth,
-        "inHeight", result.inHeight,
-        "outWidth", result.outWidth,
-        "outHeight", result.outHeight,
-        "modelIndex", result.modelIndex,
-        "isAnimated", result.isAnimated ? Py_True : Py_False,
-        "backId", result.callBack,
-        "tick", result.tick,
-        "decodeTick", result.decodeTick,
-        "procTick", result.procTick,
-        "encodeTick", result.encodeTick,
-        "error", result.err.c_str()
-    );
+    PyObject* dict = sr_build_task_result_dict(result, false);
     if (result.out) free(result.out);
     return dict;
 }

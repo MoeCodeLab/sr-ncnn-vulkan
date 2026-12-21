@@ -1,4 +1,6 @@
-"""内置模型超分耗时对比示例。"""
+"""内置模型超分耗时对比示例。
+Benchmark demo comparing processing time across built-in super-resolution models.
+"""
 
 import math
 from pathlib import Path
@@ -15,20 +17,20 @@ BASE_MODEL = "MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X"
 
 
 def receive_images(tasks, results, task_names):
-    """读取完成结果并记录耗时。"""
+    """读取完成结果并记录耗时。 / Fetch completed tasks and record timing metrics."""
     while tasks.get() is not None:
         res = sr.load2(0)
         if res is None:
             break
         back_id = res["backId"]
         if not res["data"]:
-            print(f"超分失败：backId={back_id}, error={res['error']}", flush=True)
+            print(f"SR failed: backId={back_id}, error={res['error']}", flush=True)
             results.put((back_id, None, res["error"]))
             continue
 
         out_path = OUTPUT_DIR / f"{task_names[back_id]}.{res['format']}"
         out_path.write_bytes(res["data"])
-        print(f"已完成：{task_names[back_id]} | 耗时：{res['tick']:.3f}s", flush=True)
+        print(f"Finished: {task_names[back_id]} | cost: {res['tick']:.3f}s", flush=True)
         results.put((back_id, res, ""))
 
 
@@ -37,6 +39,7 @@ def main():
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     # 遍历所有内置模型（如需跳过 TTA 模型可过滤：not m.endswith("_TTA")）
+    # Iterate all built-in models (filter out "_TTA" if you want standard models only)
     model_names = list(enum.AllModelNames)
 
     tasks = queue.Queue()
@@ -56,8 +59,8 @@ def main():
         use_cpu = status < 0 or not gpu_infos or (len(gpu_infos) == 1 and "LLVM" in gpu_infos[0])
         status = sr.initSet(-1, sr.getCpuCoreNum()) if use_cpu else sr.initSet(0)
         if status != 0:
-            raise RuntimeError(f"initSet 失败：{sr.getLastError()}")
-        print(f"当前设备：{'CPU' if use_cpu else gpu_infos[0]}，待测模型数：{len(model_names)}", flush=True)
+            raise RuntimeError(f"initSet failed: {sr.getLastError()}")
+        print(f"Device: {'CPU' if use_cpu else gpu_infos[0]}, models: {len(model_names)}", flush=True)
 
         receiver = threading.Thread(target=receive_images, args=(tasks, results, task_names), name="sr-loader")
         receiver.start()
@@ -67,7 +70,7 @@ def main():
             model_by_id[back_id] = model_name
             task_names[back_id] = f"tmp_{model_name}_{back_id}"
             if sr.add(data, model_index, back_id, scale=2.0) <= 0:
-                raise RuntimeError(f"提交 {model_name} 失败：{sr.getLastError()}")
+                raise RuntimeError(f"add {model_name} failed: {sr.getLastError()}")
             tasks.put(back_id)
             pending += 1
     finally:
@@ -91,15 +94,15 @@ def main():
         if succeeded:
             succeeded.sort(key=lambda item: item[1])
             base_cost = base_cost or max(0.0001, succeeded[0][1])
-            print("\n=== 耗时排名 ===", flush=True)
+            print("\n=== Speed Ranking ===", flush=True)
             for rank, (name, tick, proc_tick) in enumerate(succeeded, 1):
                 rate = math.trunc(tick / base_cost * 100)
-                print(f"排名：{rank:2d}，模型：{name}，基准：{rate:4d}%，总耗时：{tick:.3f}s（推理：{proc_tick:.3f}s）")
+                print(f"Rank: {rank:2d}, model: {name}, baseline: {rate:4d}%, total: {tick:.3f}s (proc: {proc_tick:.3f}s)")
 
         if failed:
-            print("\n=== 失败模型 ===", flush=True)
+            print("\n=== Failed Models ===", flush=True)
             for name, err in failed:
-                print(f"模型：{name}，错误：{err}")
+                print(f"Model: {name}, error: {err}")
 
         sr.stop()
         if receiver is not None:

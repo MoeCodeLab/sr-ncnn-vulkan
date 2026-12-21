@@ -118,22 +118,15 @@ SrChar DefaultModelPath[1024] = {0};
 
 
 
-int sr_getData2(SrTaskResult& result, unsigned int timeout)
+static bool sr_is_valid_save_format(const std::string& fmt)
 {
-    Task v;
+    return fmt.empty() || !fmt.compare("jpg") || !fmt.compare("jpeg") ||
+        !fmt.compare("png") || !fmt.compare("webp") ||
+        !fmt.compare("bmp") || !fmt.compare("apng") || !fmt.compare("jxl");
+}
 
-    Tosave.get(v, timeout);
-    if (v.id == 0)
-    {
-        sr_set_error("sr_vulkan already stop");
-        return -1;
-    }
-
-    if (v.id == -233)
-    {
-        sr_set_error("sr_vulkan already stop");
-        return -1;
-    }
+static void sr_fill_task_result(Task& v, SrTaskResult& result, bool preserve_file_data = false)
+{
     result.callBack = v.callBack;
     result.inFormat = v.load_format;
     result.inWidth = v.inWidth;
@@ -142,12 +135,18 @@ int sr_getData2(SrTaskResult& result, unsigned int timeout)
     result.outHeight = v.outHeight;
     result.modelIndex = v.modelIndex;
     result.isAnimated = v.isAnimated;
-    if (v.fileDate) {
+    if (preserve_file_data)
+    {
+        v.fileDate = NULL;
+    }
+    else if (v.fileDate)
+    {
         free(v.fileDate);
         v.fileDate = NULL;
     }
     v.clear_in_image();
     v.clear_out_image();
+    v.iccProfile.clear();
 
     result.decodeTick = v.decode_tick;
     result.procTick = v.proc_tick;
@@ -164,18 +163,39 @@ int sr_getData2(SrTaskResult& result, unsigned int timeout)
         result.format.clear();
         result.outWidth = 0;
         result.outHeight = 0;
+        result.bitDepth = 0;
+        result.channels = 0;
         result.tick = 0;
         result.err = v.err;
         sr_set_error(v.err.c_str());
-        return v.id;
+        return;
     }
     result.out = v.out;
-    result.outSize = v.outSize;
-
+    result.outSize = static_cast<size_t>(v.outSize);
     v.out = NULL;
     result.format = v.save_format;
+    result.bitDepth = v.bitDepth;
     result.tick = v.all_tick;
     result.err.clear();
+}
+
+int sr_getData2(SrTaskResult& result, unsigned int timeout)
+{
+    Task v;
+
+    Tosave.get(v, timeout);
+    if (v.id == 0)
+    {
+        sr_set_error("sr_vulkan already stop");
+        return -1;
+    }
+
+    if (v.id == -233)
+    {
+        sr_set_error("sr_vulkan already stop");
+        return -1;
+    }
+    sr_fill_task_result(v, result, false);
     return v.id;
 }
 
@@ -193,7 +213,7 @@ int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, 
         return sts;
     }
     out = result.out;
-    outSize = result.outSize;
+    outSize = static_cast<unsigned long>(result.outSize);
     snprintf(format, 16, "%s", result.format.c_str());
     tick = result.tick;
     return sts;
@@ -315,7 +335,7 @@ void* sr_encode(void* args)
     }
     return NULL;
 }
-void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, LoadThreadParams* ltp)
+static void sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_mode, LoadThreadParams* ltp)
 {
     struct timespec start;
     timespec_get(&start, TIME_UTC);
@@ -326,14 +346,15 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
     else
         name = "cpu";
 
+    int thread_id = ltp ? ltp->thread_id : -1;
     if (v.toH <= 0 || v.toW <= 0)
     {
         sr_printf(stdout, "[SR_VULKAN] start encode thread: %d, imageId :%d, gpu:%s, format:%s, model:%s, noise:%d, scale:%d, to_scale:%.2f, tta:%d, tileSize:%d, to_tile:%d\n",
-            ltp->thread_id, v.callBack, name, v.save_format.c_str(), waifu2x->mode_name.c_str(), waifu2x->noise, waifu2x->scale, v.scale, tta_mode, waifu2x->tilesize, v.tileSize);
+            thread_id, v.callBack, name, v.save_format.c_str(), waifu2x->mode_name.c_str(), waifu2x->noise, waifu2x->scale, v.scale, tta_mode, waifu2x->tilesize, v.tileSize);
     }
     else {
         sr_printf(stdout, "[SR_VULKAN] start encode thread: %d, imageId :%d, gpu:%s, format:%s, model:%s, noise:%d, scale:%d, to_size:%d_%d, tta:%d, tileSize:%d, to_tile:%d\n",
-            ltp->thread_id, v.callBack, name, v.save_format.c_str(), waifu2x->mode_name.c_str(), waifu2x->noise, waifu2x->scale, v.toW, v.toH, tta_mode, waifu2x->tilesize, v.tileSize);
+            thread_id, v.callBack, name, v.save_format.c_str(), waifu2x->mode_name.c_str(), waifu2x->noise, waifu2x->scale, v.toW, v.toH, tta_mode, waifu2x->tilesize, v.tileSize);
     }
     int scale_run_count = 1;
     int frame = 0;
@@ -349,11 +370,6 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
                 v.toW = ceil(v.scale * inimage.w);
             }
 
-            //if (c == 4)
-            //{
-            //    v.file = "png";
-            //}
-            //waifu2x->process(v.inimage, v.outimage);
             scale_run_count = 1;
 
             if (waifu2x->scale <= 1)
@@ -377,7 +393,7 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
             if (i == scale_run_count - 1)
             {
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
-                    ltp->thread_id, v.callBack, i + 1, frame, inimage.h, outimage->h, inimage.w, outimage->w);
+                    thread_id, v.callBack, i + 1, frame, inimage.h, outimage->h, inimage.w, outimage->w);
                 waifu2x->process(inimage, *outimage, v.tileSize, tta_mode);
                 inimage.release();
             }
@@ -385,7 +401,7 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
             {
                 ncnn::Mat tmpimage(inimage.w * waifu2x->scale, inimage.h * waifu2x->scale, (size_t)inimage.elemsize, inimage.elempack);
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
-                    ltp->thread_id, v.callBack, i + 1, frame, inimage.h, tmpimage.h, inimage.w, tmpimage.w);
+                    thread_id, v.callBack, i + 1, frame, inimage.h, tmpimage.h, inimage.w, tmpimage.w);
                 waifu2x->process(inimage, tmpimage, v.tileSize, tta_mode);
                 inimage.release();
                 inimage = tmpimage;
@@ -396,6 +412,11 @@ void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, Lo
     }
     v.update_proc_ms(start);
     v.clear_in_image();
+}
+
+void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, LoadThreadParams* ltp)
+{
+    sr_run_inference(v, waifu2x, tta_mode, ltp);
     Toencode.put(v);
     return NULL;
 }
@@ -1385,11 +1406,9 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     }
 
     if (format) v.save_format = format;
-    
+
     transform(v.save_format.begin(), v.save_format.end(), v.save_format.begin(), ::tolower);
-    if (v.save_format.length() == 0 || !v.save_format.compare("jpg") || !v.save_format.compare("jpeg") || 
-    !v.save_format.compare("png") || !v.save_format.compare("webp") || !v.save_format.compare("jpg") || 
-    !v.save_format.compare("bmp") || !v.save_format.compare("apng") || !v.save_format.compare("jxl"))
+    if (sr_is_valid_save_format(v.save_format))
     {
         Todecode.put(v);
         return v.id;
@@ -1402,6 +1421,313 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     }
     sr_set_error("invalid pictrue format");
     return -1;
+}
+
+int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result)
+{
+    if ((toH <= 0 || toW <= 0) && scale <= 0)
+    {
+        sr_set_error("invalid scale params");
+        return -1;
+    }
+
+    std::string saveFormat;
+    if (format)
+        saveFormat = format;
+    transform(saveFormat.begin(), saveFormat.end(), saveFormat.begin(), ::tolower);
+    if (!sr_is_valid_save_format(saveFormat))
+    {
+        sr_set_error("invalid pictrue format");
+        return -1;
+    }
+
+    Task v;
+    v.id = 1;
+    v.fileDate = const_cast<unsigned char*>(data);
+    v.fileSize = static_cast<int>(size);
+    v.callBack = 0;
+    v.modelIndex = modelIndex;
+    v.toH = toH;
+    v.toW = toW;
+    v.scale = scale;
+    v.tileSize = tileSize;
+    v.webp_quality = GlobalWebpQuality;
+    v.auto_transfom = GlobalAutoTransform;
+    v.save_format = saveFormat;
+
+    if (!is_valid_model_index(v.modelIndex))
+    {
+        v.err = "invalid model index";
+        v.isSuc = false;
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
+
+    struct timespec decodeStart;
+    timespec_get(&decodeStart, TIME_UTC);
+    bool isSuc = to_load(v);
+    v.update_decode_ms(decodeStart);
+    v.fileDate = NULL;
+
+    if (!isSuc)
+    {
+        if (v.err.empty())
+            v.err = "decode pictrue error";
+        v.isSuc = false;
+        v.update_all_ms();
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
+
+    if (!v.inImage.empty() && v.inImage.front())
+    {
+        v.inWidth = v.inImage.front()->w;
+        v.inHeight = v.inImage.front()->h;
+        v.isAnimated = (v.inImage.size() > 1);
+    }
+
+    if (v.modelIndex < 0 && !v.inImage.empty())
+    {
+        if (v.toH <= 0 || v.toW <= 0)
+        {
+            v.toW = static_cast<unsigned long>(ceil(v.scale * v.inImage.front()->w));
+            v.toH = static_cast<unsigned long>(ceil(v.scale * v.inImage.front()->h));
+        }
+        v.outImage = v.inImage;
+        v.inImage.clear();
+    }
+    else
+    {
+        bool isGrayscale = false;
+        if (sr_model_needs_color_detect(v.modelIndex))
+        {
+            isGrayscale = sr_is_grayscale_image(v);
+        }
+        int resolvedModelIndex = sr_resolve_model_index(v.modelIndex, v.inHeight, isGrayscale);
+        if (resolvedModelIndex != v.modelIndex)
+        {
+            sr_printf(stdout, "[SR_VULKAN] sync, auto model %s (h:%d, gray:%d) -> %s (index:%d)\n",
+                sr_get_model_name(v.modelIndex).c_str(), v.inHeight, isGrayscale ? 1 : 0,
+                sr_get_model_name(resolvedModelIndex).c_str(), resolvedModelIndex);
+            v.modelIndex = resolvedModelIndex;
+        }
+        LoadThreadParams syncLtp;
+        syncLtp.thread_id = -1;
+        std::shared_ptr<const SuperResolution> waifu2x;
+        int sts = sr_check_init_model(v.modelIndex, &syncLtp, waifu2x);
+        if (sts < 0 || !waifu2x)
+        {
+            v.err = sr_get_error();
+            v.isSuc = false;
+            v.update_all_ms();
+            sr_fill_task_result(v, result, true);
+            return 1;
+        }
+
+        bool tta = sr_is_tta_model_index(v.modelIndex);
+        sr_run_inference(v, waifu2x.get(), tta, &syncLtp);
+    }
+
+    struct timespec encodeStart;
+    timespec_get(&encodeStart, TIME_UTC);
+    bool saveSuc = to_save(v);
+    if (saveSuc && !v.outImage.empty() && v.outImage.front())
+    {
+        v.outWidth = v.outImage.front()->w;
+        v.outHeight = v.outImage.front()->h;
+    }
+    v.clear_out_image();
+    v.update_encode_ms(encodeStart);
+    v.update_all_ms();
+
+    if (!saveSuc)
+    {
+        const char* err = stbi_failure_reason();
+        if (err && v.err.empty())
+            v.err = err;
+        if (v.err.empty())
+            v.err = "encode pictrue error";
+        v.isSuc = false;
+    }
+    sr_fill_task_result(v, result, true);
+    return 1;
+}
+
+int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result)
+{
+    if (!data || width <= 0 || height <= 0)
+    {
+        sr_set_error("invalid raw image dimensions");
+        return -1;
+    }
+    if (channels != 3 && channels != 4)
+    {
+        sr_set_error("channels must be 3 or 4");
+        return -1;
+    }
+    if (bitDepth != 8 && bitDepth != 16)
+    {
+        sr_set_error("bitDepth must be 8 or 16");
+        return -1;
+    }
+    if ((toH <= 0 || toW <= 0) && scale <= 0)
+    {
+        sr_set_error("invalid scale params");
+        return -1;
+    }
+
+    const size_t bytesPerSample = (bitDepth == 16) ? 2u : 1u;
+    const size_t bytesPerPixel = static_cast<size_t>(channels) * bytesPerSample;
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (static_cast<size_t>(height) > SIZE_MAX / static_cast<size_t>(width) ||
+        pixels > SIZE_MAX / bytesPerPixel)
+    {
+        sr_set_error("raw image size overflow");
+        return -1;
+    }
+    const size_t expectedSize = pixels * bytesPerPixel;
+    if (size != expectedSize)
+    {
+        sr_set_error("raw buffer size mismatch");
+        return -1;
+    }
+
+    Task v;
+    v.id = 1;
+    v.callBack = 0;
+    v.load_format = "raw";
+    v.save_format = "raw";
+    v.inWidth = width;
+    v.inHeight = height;
+    v.bitDepth = bitDepth;
+    v.isAnimated = false;
+    v.modelIndex = modelIndex;
+    v.toH = toH;
+    v.toW = toW;
+    v.scale = scale;
+    v.tileSize = tileSize;
+
+    if (!is_valid_model_index(v.modelIndex))
+    {
+        v.err = "invalid model index";
+        v.isSuc = false;
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
+
+    ncnn::Mat* inMat = new ncnn::Mat();
+    inMat->create(width, height, bytesPerPixel, channels);
+    if (inMat->empty())
+    {
+        delete inMat;
+        v.err = "out of memory allocating raw input";
+        v.isSuc = false;
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
+    std::memcpy(inMat->data, data, expectedSize);
+    v.inImage.push_back(inMat);
+
+    if (v.modelIndex < 0)
+    {
+        if (v.toH <= 0 || v.toW <= 0)
+        {
+            v.toW = static_cast<unsigned long>(ceil(v.scale * width));
+            v.toH = static_cast<unsigned long>(ceil(v.scale * height));
+        }
+        v.outImage = v.inImage;
+        v.inImage.clear();
+    }
+    else
+    {
+        bool isGrayscale = false;
+        if (sr_model_needs_color_detect(v.modelIndex))
+        {
+            isGrayscale = sr_is_grayscale_image(v);
+        }
+        int resolvedModelIndex = sr_resolve_model_index(v.modelIndex, v.inHeight, isGrayscale);
+        if (resolvedModelIndex != v.modelIndex)
+        {
+            sr_printf(stdout, "[SR_VULKAN] sync raw, auto model %s (h:%d, gray:%d) -> %s (index:%d)\n",
+                sr_get_model_name(v.modelIndex).c_str(), v.inHeight, isGrayscale ? 1 : 0,
+                sr_get_model_name(resolvedModelIndex).c_str(), resolvedModelIndex);
+            v.modelIndex = resolvedModelIndex;
+        }
+        LoadThreadParams syncLtp;
+        syncLtp.thread_id = -1;
+        std::shared_ptr<const SuperResolution> waifu2x;
+        int sts = sr_check_init_model(v.modelIndex, &syncLtp, waifu2x);
+        if (sts < 0 || !waifu2x)
+        {
+            v.err = sr_get_error();
+            v.isSuc = false;
+            v.update_all_ms();
+            sr_fill_task_result(v, result, true);
+            return 1;
+        }
+
+        bool tta = sr_is_tta_model_index(v.modelIndex);
+        sr_run_inference(v, waifu2x.get(), tta, &syncLtp);
+    }
+
+    struct timespec encodeStart;
+    timespec_get(&encodeStart, TIME_UTC);
+    check_to_resize(v);
+
+    void* outBuf = NULL;
+    size_t outBytes = 0;
+    int outChannels = 0;
+    bool ok = false;
+    if (!v.outImage.empty() && v.outImage.front() && !v.outImage.front()->empty())
+    {
+        ncnn::Mat* outMat = v.outImage.front();
+        size_t outPixels = static_cast<size_t>(outMat->w) * static_cast<size_t>(outMat->h);
+        if (static_cast<size_t>(outMat->h) <= SIZE_MAX / static_cast<size_t>(outMat->w) &&
+            outPixels <= SIZE_MAX / outMat->elemsize)
+        {
+            outBytes = outPixels * outMat->elemsize;
+            outBuf = malloc(outBytes);
+            if (outBuf)
+            {
+                std::memcpy(outBuf, outMat->data, outBytes);
+                v.outWidth = outMat->w;
+                v.outHeight = outMat->h;
+                outChannels = outMat->elempack;
+                ok = true;
+            }
+            else
+            {
+                v.err = "out of memory allocating raw output";
+            }
+        }
+        else
+        {
+            v.err = "raw output size overflow";
+        }
+    }
+    else
+    {
+        v.err = "raw inference produced empty output";
+    }
+
+    v.clear_out_image();
+    v.update_encode_ms(encodeStart);
+    v.update_all_ms();
+
+    if (!ok)
+    {
+        if (outBuf)
+            free(outBuf);
+        v.isSuc = false;
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
+
+    sr_fill_task_result(v, result, true);
+    result.out = outBuf;
+    result.outSize = outBytes;
+    result.channels = outChannels;
+    return 1;
 }
 
 int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, void*& out, unsigned long& outSize)
