@@ -4,8 +4,8 @@ Custom ncnn model registration and super-resolution demo (registerModel + proces
 注意 / Notes:
 - 模型目录下需包含 <modelName>.param 和 <modelName>.bin 文件。
   The model directory must contain <modelName>.param and <modelName>.bin.
-- 默认使用 realesrgan 引擎（仅支持 Vulkan GPU）；也支持指定 engine="waifu2x" / "realcugan" / "realsr"。
-  Default engine is "realesrgan" (Vulkan GPU only); "waifu2x" / "realcugan" / "realsr" also support CPU.
+- 默认使用 realesrgan 引擎，也支持指定 engine="waifu2x" / "realcugan" / "realsr"（均支持 Vulkan GPU 与 CPU）。
+  Default engine is "realesrgan"; also supports "waifu2x" / "realcugan" / "realsr" (all support Vulkan GPU and CPU).
 """
 
 from pathlib import Path
@@ -28,16 +28,17 @@ def main():
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     try:
-        # 1. 初始化并启用 GPU 0 / Initialize and select GPU 0
+        # 1. 初始化并选择设备（无可用 Vulkan GPU 时自动回退 CPU）
+        # 1. Initialize and select device (auto-fallback to CPU if no Vulkan GPU is available)
         status = sr.init()
         gpu_infos = sr.getGpuInfo()
-        if status < 0 or not gpu_infos:
-            raise RuntimeError(f"Custom RealESRGAN model requires a Vulkan GPU: {gpu_infos}")
-
         sr.setModelPath(str(MODELS_DIR))
-        if sr.initSet(0) != 0:
+
+        use_cpu = status < 0 or not gpu_infos or (len(gpu_infos) == 1 and "LLVM" in gpu_infos[0])
+        status = sr.initSet(-1, sr.getCpuCoreNum()) if use_cpu else sr.initSet(0)
+        if status != 0:
             raise RuntimeError(f"initSet failed: {sr.getLastError()}")
-        print(f"Device: {gpu_infos[0]}")
+        print(f"Device: {'CPU' if use_cpu else gpu_infos[0]}")
 
         # 2. 注册自定义模型（返回标准模式索引，TTA 模式索引为 model_index + 1）
         # 2. Register custom model (returns standard index; TTA index is model_index + 1)

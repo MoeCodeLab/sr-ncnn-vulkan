@@ -362,7 +362,7 @@ sr.registerModel(
 - 成功返回注册的奇数 `modelIndex >= 1`（标准模式），失败返回 `-1`（可用 `sr.getLastError()` 查看原因）。
 - **TTA 模式**：使用 `modelIndex + 1` 即可启用同一模型的 8 倍测试时增强（TTA）。
 - **幂等重复注册**：对相同 `(modelName, modelDir)` 重复调用会更新元信息并返回原 `modelIndex`。
-- **设备支持**：`"realesrgan"` 引擎仅支持 Vulkan GPU（`gpuId >= 0`）；`"waifu2x"`、`"realcugan"`、`"realsr"` 均支持 Vulkan GPU 与 CPU（`gpuId = -1`）。
+- **设备支持**：`"realesrgan"`、`"waifu2x"`、`"realcugan"`、`"realsr"` 四大引擎均支持 Vulkan GPU（`gpuId >= 0`）与 CPU（`gpuId = -1`）。
 
 ### 示例
 

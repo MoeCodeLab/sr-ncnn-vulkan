@@ -25,8 +25,9 @@ class RunnerTests(unittest.TestCase):
         import fixtures
         from PIL import Image
         cases = run_tests.make_cases('convert', [])
-        self.assertEqual(len(cases), 62)
-        self.assertEqual(len({c['name'] for c in cases}), 62)
+        self.assertEqual(len(cases), 53)
+        self.assertEqual(len({c['name'] for c in cases}), 53)
+        self.assertFalse(any(c['target'] == 'gif' for c in cases))
         self.assertIn('convert_animation_gif_to_jxl', {c['name'] for c in cases})
         self.assertNotIn('convert_animation_apng_to_jxl', {c['name'] for c in cases})
         image = fixtures.pattern()

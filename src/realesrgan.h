@@ -21,11 +21,13 @@ public:
 
     int process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSize = 0, bool tta_mode = false) const override;
 
-    bool supports_cpu() const override { return false; }
+    int process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSize = 0, bool tta_mode = false) const;
+
     int default_prepadding() const override;
     int default_tilesize(int gpuid, uint32_t heap_budget) const override;
 
 private:
+    ncnn::VulkanDevice* vkdev;
     ncnn::Net net;
     ncnn::Pipeline* realesrgan_preproc;
     ncnn::Pipeline* realesrgan_postproc;

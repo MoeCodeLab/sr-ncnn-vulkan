@@ -98,6 +98,7 @@ int Waifu2x::load(const SrPath& parampath, const SrPath& modelpath)
     net.opt.use_fp16_storage = true;
     net.opt.use_fp16_arithmetic = false;
     net.opt.use_int8_storage = true;
+    sr_apply_vk_workarounds(vkdev, net.opt);
 
     if (vkdev)
     {
@@ -300,6 +301,9 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
 
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
+    SrVkAllocatorGuard alloc_guard(vkdev, blob_vkallocator, staging_vkallocator);
+    if (!blob_vkallocator || !staging_vkallocator)
+        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
     ncnn::Option opt = net.opt;
     opt.blob_vkallocator = blob_vkallocator;
@@ -371,11 +375,13 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
+            if (in_gpu.empty())
+                return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0 || cmd.reset() != 0)
+                    return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -391,6 +397,8 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
         {
             out_gpu.create(w * scale, (out_tile_y1 - out_tile_y0) * scale, channels, (size_t)4u, 1, blob_vkallocator);
         }
+        if (out_gpu.empty())
+            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
         for (int xi = 0; xi < xtiles; xi++)
         {
@@ -426,10 +434,17 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
                     in_tile_gpu[5].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
                     in_tile_gpu[6].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
                     in_tile_gpu[7].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
+                    for (int ti = 0; ti < 8; ti++)
+                    {
+                        if (in_tile_gpu[ti].empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
+                    }
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(10);
@@ -479,10 +494,10 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
 
                     ex.input("Input1", in_tile_gpu[ti]);
 
-                    ex.extract("Eltwise4", out_tile_gpu[ti], cmd);
+                    SR_CHECK_EXTRACT(vkdev, ex.extract("Eltwise4", out_tile_gpu[ti], cmd), out_tile_gpu[ti]);
 
-                    cmd.submit_and_wait();
-                    cmd.reset();
+                    if (cmd.submit_and_wait() != 0 || cmd.reset() != 0)
+                        return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                 }
 
                 ncnn::VkMat out_alpha_tile_gpu;
@@ -494,7 +509,7 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
                     }
                     if (scale == 2)
                     {
-                        bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                 }
 
@@ -546,10 +561,14 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
                     int tile_y1 = std::min((yi + 1) * TILE_SIZE_Y, h) + prepadding_bottom;
 
                     in_tile_gpu.create(tile_x1 - tile_x0, tile_y1 - tile_y0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
+                    if (in_tile_gpu.empty())
+                        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(3);
@@ -591,7 +610,7 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
 
                     ex.input("Input1", in_tile_gpu);
 
-                    ex.extract("Eltwise4", out_tile_gpu, cmd);
+                    SR_CHECK_EXTRACT(vkdev, ex.extract("Eltwise4", out_tile_gpu, cmd), out_tile_gpu);
                 }
 
                 ncnn::VkMat out_alpha_tile_gpu;
@@ -603,10 +622,10 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
                     }
                     if (scale == 2)
                     {
-                        cmd.submit_and_wait();
-                        cmd.reset();
+                        if (cmd.submit_and_wait() != 0 || cmd.reset() != 0)
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
-                        bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                 }
 
@@ -641,8 +660,8 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0 || cmd.reset() != 0)
+                    return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -657,7 +676,10 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
 
             cmd.record_clone(out_gpu, out, opt);
 
-            cmd.submit_and_wait();
+            if (cmd.submit_and_wait() != 0)
+                return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+            if (out.empty())
+                return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
             if (!use_int8_io)
             {
@@ -688,9 +710,7 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
         }
     }
 
-    vkdev->reclaim_blob_allocator(blob_vkallocator);
-    vkdev->reclaim_staging_allocator(staging_vkallocator);
-
+    alloc_guard.commit();
     return 0;
 }
 
@@ -888,7 +908,7 @@ int Waifu2x::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tile
 
                     ex.input("Input1", in_tile[ti]);
 
-                    ex.extract("Eltwise4", out_tile[ti]);
+                    SR_CHECK_EXTRACT(nullptr, ex.extract("Eltwise4", out_tile[ti]), out_tile[ti]);
                 }
 
                 ncnn::Mat out_alpha_tile;
@@ -906,11 +926,13 @@ int Waifu2x::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tile
                         {
                             ncnn::Mat in_alpha_tile_padded;
                             ncnn::copy_make_border(in_alpha_tile, in_alpha_tile_padded, 0, alpha_pad_bottom, 0, alpha_pad_right, ncnn::BORDER_REPLICATE, 0.f, opt);
-                            bicubic_2x->forward(in_alpha_tile_padded, out_alpha_tile, opt);
+                            if (bicubic_2x->forward(in_alpha_tile_padded, out_alpha_tile, opt) != 0 || out_alpha_tile.empty())
+                                return -1;
                         }
                         else
                         {
-                            bicubic_2x->forward(in_alpha_tile, out_alpha_tile, opt);
+                            if (bicubic_2x->forward(in_alpha_tile, out_alpha_tile, opt) != 0 || out_alpha_tile.empty())
+                                return -1;
                         }
                     }
                 }
@@ -1012,7 +1034,7 @@ int Waifu2x::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tile
 
                     ex.input("Input1", in_tile);
 
-                    ex.extract("Eltwise4", out_tile);
+                    SR_CHECK_EXTRACT(nullptr, ex.extract("Eltwise4", out_tile), out_tile);
                 }
 
                 ncnn::Mat out_alpha_tile;
@@ -1030,11 +1052,13 @@ int Waifu2x::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tile
                         {
                             ncnn::Mat in_alpha_tile_padded;
                             ncnn::copy_make_border(in_alpha_tile, in_alpha_tile_padded, 0, alpha_pad_bottom, 0, alpha_pad_right, ncnn::BORDER_REPLICATE, 0.f, opt);
-                            bicubic_2x->forward(in_alpha_tile_padded, out_alpha_tile, opt);
+                            if (bicubic_2x->forward(in_alpha_tile_padded, out_alpha_tile, opt) != 0 || out_alpha_tile.empty())
+                                return -1;
                         }
                         else
                         {
-                            bicubic_2x->forward(in_alpha_tile, out_alpha_tile, opt);
+                            if (bicubic_2x->forward(in_alpha_tile, out_alpha_tile, opt) != 0 || out_alpha_tile.empty())
+                                return -1;
                         }
                     }
                 }

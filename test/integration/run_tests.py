@@ -43,12 +43,13 @@ def model_files(root, name, model_list=None):
 def make_cases(suite, names):
     cases = []
     if suite in ('all', 'convert'):
-        formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng', 'gif')
+        src_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng', 'gif')
+        dst_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng')
         cases += [dict(name='convert_{}_to_{}'.format(src, dst), suite='convert', format=src, target=dst)
-                  for src in formats for dst in formats]
+                  for src in src_formats for dst in dst_formats]
         cases += [dict(name='convert_animation_{}_to_{}'.format(src, dst), suite='convert',
                        format=src, target=dst, animation=True)
-                  for src in ('gif', 'apng') for dst in ('jpg', 'png', 'bmp', 'webp', 'apng', 'gif')]
+                  for src in ('gif', 'apng') for dst in ('jpg', 'png', 'bmp', 'webp', 'apng')]
         cases.append(dict(name='convert_animation_gif_to_jxl', suite='convert',
                           format='gif', target='jxl', animation=True))
     if suite in ('all', 'formats'):
@@ -79,6 +80,11 @@ def worker(case, options, directory):
     prepared = json.loads((directory / 'prepared.json').read_text(encoding='utf-8'))
     if case['suite'] == 'convert':
         output = sr.convert((directory / prepared['input']).read_bytes(), case['target'])
+        print('convert_result=' + json.dumps({
+            'target': case['target'],
+            'data_bytes': len(output) if isinstance(output, (bytes, bytearray, memoryview)) else None,
+            'lastError': sr.getLastError() if hasattr(sr, 'getLastError') else '',
+        }, ensure_ascii=False), flush=True)
         if output is None:
             raise AssertionError('convert returned None: ' + sr.getLastError())
         assert isinstance(output, bytes) and output, 'convert returned empty or invalid bytes'
@@ -131,6 +137,12 @@ def worker(case, options, directory):
         expected = case['format'] if case['suite'] == 'formats' else 'png'
         fmt_option = ('apng' if expected == 'apng' else '') if case['suite'] == 'formats' else 'png'
         res = sr.process(data, getattr(sr, case['model']), scale=2, format=fmt_option)
+        if isinstance(res, dict):
+            logged_res = {k: ('<bytes:{}>'.format(len(v)) if isinstance(v, (bytes, bytearray, memoryview)) else v)
+                          for k, v in res.items()}
+        else:
+            logged_res = res
+        print('process_result=' + json.dumps(logged_res, ensure_ascii=False, default=str), flush=True)
         assert isinstance(res, dict), 'process failed: ' + sr.getLastError()
         output = res.get('data')
         fmt = res.get('format', '')

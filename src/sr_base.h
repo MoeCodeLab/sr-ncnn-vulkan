@@ -162,6 +162,121 @@ typedef std::wstring SrPath;
 typedef std::string SrPath;
 #endif
 
+enum SrProcessError : int
+{
+    SR_PROC_OK = 0,
+    SR_PROC_ERR_GENERIC = -1,
+    SR_PROC_ERR_OOM = -2,
+    SR_PROC_ERR_VK_SUBMIT = -3,
+    SR_PROC_ERR_VK_DEVICE_LOST = -4,
+    SR_PROC_ERR_VK_OUT_OF_HOST_MEMORY = -5,
+    SR_PROC_ERR_EXTRACT = -6,
+};
+
+static inline int sr_classify_vk_error(const ncnn::VulkanDevice* vkdev, int stage_err)
+{
+    if (vkdev && vkdev->vkdevice() && ncnn::vkDeviceWaitIdle)
+    {
+        VkResult vkret = ncnn::vkDeviceWaitIdle(vkdev->vkdevice());
+        if (vkret == VK_ERROR_DEVICE_LOST)
+            return SR_PROC_ERR_VK_DEVICE_LOST;
+        if (vkret == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            return SR_PROC_ERR_OOM;
+        if (vkret == VK_ERROR_OUT_OF_HOST_MEMORY)
+            return SR_PROC_ERR_VK_OUT_OF_HOST_MEMORY;
+    }
+    return stage_err;
+}
+
+static inline void sr_apply_vk_workarounds(const ncnn::VulkanDevice* vkdev, ncnn::Option& opt)
+{
+    if (vkdev && vkdev->info.vendor_id() == 0x1002)
+    {
+        // AMD Windows Vulkan drivers (e.g. Polaris/RX550) can corrupt LDS shared memory
+        // during cross-process compute preemption on large-kernel SGEMM convolutions,
+        // silently producing NaN/black output with VK_SUCCESS.
+        opt.use_shader_local_memory = false;
+    }
+}
+
+static inline int sr_check_extract_ret(const ncnn::VulkanDevice* vkdev, int ret, bool empty)
+{
+    if (ret == 0 && !empty)
+        return SR_PROC_OK;
+    int stage_err = (ret == -100 || (ret == 0 && empty))
+        ? SR_PROC_ERR_OOM
+        : ((ret == -1 && vkdev) ? SR_PROC_ERR_VK_SUBMIT : SR_PROC_ERR_EXTRACT);
+    return vkdev ? sr_classify_vk_error(vkdev, stage_err) : stage_err;
+}
+
+#define SR_CHECK_EXTRACT(vkdev, expr, out_mat)                                    \
+    do                                                                            \
+    {                                                                             \
+        int _sr_ret = (expr);                                                     \
+        int _sr_err = sr_check_extract_ret((vkdev), _sr_ret, (out_mat).empty());  \
+        if (_sr_err != 0)                                                         \
+            return _sr_err;                                                       \
+    } while (0)
+
+static inline std::string sr_format_process_error(int proc_err, int gpu_id)
+{
+    switch (proc_err)
+    {
+    case SR_PROC_ERR_VK_DEVICE_LOST:
+        return "inference failed: VK_ERROR_DEVICE_LOST (GPU device lost or TDR timeout; recreate GPU instance or switch to CPU)";
+    case SR_PROC_ERR_OOM:
+        if (gpu_id >= 0)
+        {
+            const ncnn::VulkanDevice* dev = ncnn::get_gpu_device(gpu_id);
+            if (dev)
+            {
+                uint32_t budget_mb = dev->get_heap_budget();
+                return "inference failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (available heap budget: " + std::to_string(budget_mb) + " MB)";
+            }
+            return "inference failed: VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        }
+        return "inference failed: out of memory (CPU)";
+    case SR_PROC_ERR_VK_OUT_OF_HOST_MEMORY:
+        return "inference failed: VK_ERROR_OUT_OF_HOST_MEMORY";
+    case SR_PROC_ERR_VK_SUBMIT:
+        return "inference failed: Vulkan queue submit/wait failed";
+    case SR_PROC_ERR_EXTRACT:
+        return "inference failed: model forward/extract error";
+    default:
+        return "inference failed (device out of memory or compute error)";
+    }
+}
+
+struct SrVkAllocatorGuard
+{
+    const ncnn::VulkanDevice* vkdev;
+    ncnn::VkAllocator* blob;
+    ncnn::VkAllocator* staging;
+    bool clear_on_exit;
+    SrVkAllocatorGuard(const ncnn::VulkanDevice* dev, ncnn::VkAllocator* b, ncnn::VkAllocator* s)
+        : vkdev(dev), blob(b), staging(s), clear_on_exit(true) {}
+    void commit() { clear_on_exit = false; }
+    ~SrVkAllocatorGuard()
+    {
+        if (vkdev)
+        {
+            if (clear_on_exit)
+            {
+                if (blob)
+                    blob->clear();
+                if (staging)
+                    staging->clear();
+            }
+            if (blob)
+                vkdev->reclaim_blob_allocator(blob);
+            if (staging)
+                vkdev->reclaim_staging_allocator(staging);
+        }
+    }
+    SrVkAllocatorGuard(const SrVkAllocatorGuard&) = delete;
+    SrVkAllocatorGuard& operator=(const SrVkAllocatorGuard&) = delete;
+};
+
 class SuperResolution
 {
 public:

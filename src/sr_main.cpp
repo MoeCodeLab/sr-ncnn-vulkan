@@ -335,7 +335,7 @@ void* sr_encode(void* args)
     }
     return NULL;
 }
-static void sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_mode, LoadThreadParams* ltp)
+static bool sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_mode, LoadThreadParams* ltp)
 {
     struct timespec start;
     timespec_get(&start, TIME_UTC);
@@ -387,6 +387,17 @@ static void sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
         int toW = inimage.w * pow(waifu2x->scale, scale_run_count);
         int toH = inimage.h * pow(waifu2x->scale, scale_run_count);
         ncnn::Mat* outimage = new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, inimage.elempack);
+        if (outimage->empty())
+        {
+            delete outimage;
+            v.clear_out_image();
+            v.clear_in_image();
+            v.err = "failed to allocate output buffer";
+            sr_set_error(v.err.c_str());
+            v.isSuc = false;
+            v.update_proc_ms(start);
+            return false;
+        }
 
         for (int i = 0; i < scale_run_count; i++)
         {
@@ -394,16 +405,49 @@ static void sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
             {
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
                     thread_id, v.callBack, i + 1, frame, inimage.h, outimage->h, inimage.w, outimage->w);
-                waifu2x->process(inimage, *outimage, v.tileSize, tta_mode);
+                int ret = waifu2x->process(inimage, *outimage, v.tileSize, tta_mode);
                 inimage.release();
+                if (ret != 0)
+                {
+                    delete outimage;
+                    v.clear_out_image();
+                    v.clear_in_image();
+                    v.err = sr_format_process_error(ret, GpuId);
+                    sr_set_error(v.err.c_str());
+                    v.isSuc = false;
+                    v.update_proc_ms(start);
+                    return false;
+                }
             }
             else
             {
                 ncnn::Mat tmpimage(inimage.w * waifu2x->scale, inimage.h * waifu2x->scale, (size_t)inimage.elemsize, inimage.elempack);
+                if (tmpimage.empty())
+                {
+                    delete outimage;
+                    v.clear_out_image();
+                    v.clear_in_image();
+                    v.err = "failed to allocate intermediate buffer";
+                    sr_set_error(v.err.c_str());
+                    v.isSuc = false;
+                    v.update_proc_ms(start);
+                    return false;
+                }
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
                     thread_id, v.callBack, i + 1, frame, inimage.h, tmpimage.h, inimage.w, tmpimage.w);
-                waifu2x->process(inimage, tmpimage, v.tileSize, tta_mode);
+                int ret = waifu2x->process(inimage, tmpimage, v.tileSize, tta_mode);
                 inimage.release();
+                if (ret != 0)
+                {
+                    delete outimage;
+                    v.clear_out_image();
+                    v.clear_in_image();
+                    v.err = sr_format_process_error(ret, GpuId);
+                    sr_set_error(v.err.c_str());
+                    v.isSuc = false;
+                    v.update_proc_ms(start);
+                    return false;
+                }
                 inimage = tmpimage;
             }
         }
@@ -412,11 +456,16 @@ static void sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
     }
     v.update_proc_ms(start);
     v.clear_in_image();
+    return true;
 }
 
 void* sr_process_data(Task &v, const SuperResolution* waifu2x, bool tta_mode, LoadThreadParams* ltp)
 {
-    sr_run_inference(v, waifu2x, tta_mode, ltp);
+    if (!sr_run_inference(v, waifu2x, tta_mode, ltp))
+    {
+        Tosave.put(v);
+        return NULL;
+    }
     Toencode.put(v);
     return NULL;
 }
@@ -545,7 +594,8 @@ bool sr_parse_engine(const char* engineStr, SrEngine& outEngine)
 
 static bool sr_engine_supports_cpu(SrEngine engine)
 {
-    return engine != SrEngine::RealESRGAN;
+    (void)engine;
+    return true;
 }
 
 static std::unique_ptr<SuperResolution> sr_create_engine(
@@ -1309,11 +1359,11 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
     if (GpuId == -1 && !sr_engine_supports_cpu(info.engine))
     {
 #if _WIN32
-        sr_printf(stderr, L"[SR_VULKAN] RealESRGAN not support cpu model \n");
+        sr_printf(stderr, L"[SR_VULKAN] selected engine does not support cpu mode \n");
 #else
-        sr_printf(stderr, "[SR_VULKAN] RealESRGAN not support cpu model \n");
+        sr_printf(stderr, "[SR_VULKAN] selected engine does not support cpu mode \n");
 #endif
-        sr_set_error("RealESRGAN not support cpu model");
+        sr_set_error("selected engine does not support cpu mode");
         return SrError::NotSupport;
     }
 
@@ -1525,7 +1575,12 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
         }
 
         bool tta = sr_is_tta_model_index(v.modelIndex);
-        sr_run_inference(v, waifu2x.get(), tta, &syncLtp);
+        if (!sr_run_inference(v, waifu2x.get(), tta, &syncLtp))
+        {
+            v.update_all_ms();
+            sr_fill_task_result(v, result, true);
+            return 1;
+        }
     }
 
     struct timespec encodeStart;
@@ -1667,7 +1722,12 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
         }
 
         bool tta = sr_is_tta_model_index(v.modelIndex);
-        sr_run_inference(v, waifu2x.get(), tta, &syncLtp);
+        if (!sr_run_inference(v, waifu2x.get(), tta, &syncLtp))
+        {
+            v.update_all_ms();
+            sr_fill_task_result(v, result, true);
+            return 1;
+        }
     }
 
     struct timespec encodeStart;

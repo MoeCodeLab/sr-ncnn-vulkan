@@ -28,15 +28,11 @@ def main():
         if MODELS_DIR.is_dir():
             sr.setModelPath(str(MODELS_DIR))
 
-        # 2. 选择设备（无可用 Vulkan GPU 时自动回退 CPU；Real-ESRGAN 模型需 Vulkan GPU）
-        # 2. Select device (auto-fallback to CPU without Vulkan GPU; Real-ESRGAN requires Vulkan GPU)
+        # 2. 选择设备（无可用 Vulkan GPU 时自动回退 CPU）
+        # 2. Select device (auto-fallback to CPU without Vulkan GPU)
         use_cpu = status < 0 or not gpu_infos or (len(gpu_infos) == 1 and "LLVM" in gpu_infos[0])
-        if use_cpu:
-            status = sr.initSet(-1, sr.getCpuCoreNum())
-            model_index = sr.MODEL_REALCUGAN_SE_UP2X
-        else:
-            status = sr.initSet(0)
-            model_index = sr.MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X
+        status = sr.initSet(-1, sr.getCpuCoreNum()) if use_cpu else sr.initSet(0)
+        model_index = sr.MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X
         if status != 0:
             raise RuntimeError(f"initSet failed: {sr.getLastError()}")
         print(f"Device: {'CPU' if use_cpu else gpu_infos[0]} | model: {sr.getModelName(model_index)}")

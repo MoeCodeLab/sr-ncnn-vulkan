@@ -180,6 +180,7 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
     net.opt.use_fp16_storage = vkdev ? true : false;
     net.opt.use_fp16_arithmetic = false;
     net.opt.use_int8_storage = true;
+    sr_apply_vk_workarounds(vkdev, net.opt);
 
     if (vkdev)
     {
@@ -483,6 +484,9 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
 
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
+    SrVkAllocatorGuard alloc_guard(vkdev, blob_vkallocator, staging_vkallocator);
+    if (!blob_vkallocator || !staging_vkallocator)
+        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
     ncnn::Option opt = net.opt;
     opt.blob_vkallocator = blob_vkallocator;
@@ -550,11 +554,12 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
+            if (in_gpu.empty()) return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -570,6 +575,8 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
         {
             out_gpu.create(w * scale, (out_tile_y1 - out_tile_y0) * scale, channels, (size_t)4u, 1, blob_vkallocator);
         }
+        if (out_gpu.empty())
+            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
         for (int xi = 0; xi < xtiles; xi++)
         {
@@ -658,10 +665,10 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
 
                     ex.input("in0", in_tile_gpu[ti]);
 
-                    ex.extract("out0", out_tile_gpu[ti], cmd);
+                    SR_CHECK_EXTRACT(vkdev, ex.extract("out0", out_tile_gpu[ti], cmd), out_tile_gpu[ti]);
 
-                    cmd.submit_and_wait();
-                    cmd.reset();
+                    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                 }
 
                 ncnn::VkMat out_alpha_tile_gpu;
@@ -673,15 +680,15 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
                     }
                     if (scale == 2)
                     {
-                        bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 3)
                     {
-                        bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 4)
                     {
-                        bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                 }
 
@@ -819,7 +826,7 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
 
                     ex.input("in0", in_tile_gpu);
 
-                    ex.extract("out0", out_tile_gpu, cmd);
+                    SR_CHECK_EXTRACT(vkdev, ex.extract("out0", out_tile_gpu, cmd), out_tile_gpu);
                 }
 
                 ncnn::VkMat out_alpha_tile_gpu;
@@ -831,20 +838,20 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
                     }
                     else
                     {
-                        cmd.submit_and_wait();
-                        cmd.reset();
+                        if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                        if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                     }
                     if (scale == 2)
                     {
-                        bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 3)
                     {
-                        bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 4)
                     {
-                        bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                 }
 
@@ -913,8 +920,8 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -929,8 +936,9 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
 
             cmd.record_clone(out_gpu, out, opt);
 
-            cmd.submit_and_wait();
+            if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
+            if (out.empty()) return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
             if (!use_int8_io)
             {
                 if (is16)
@@ -960,9 +968,7 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
         }
     }
 
-    vkdev->reclaim_blob_allocator(blob_vkallocator);
-    vkdev->reclaim_staging_allocator(staging_vkallocator);
-
+    alloc_guard.commit();
     return 0;
 }
 
@@ -1155,7 +1161,7 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int ti
 
                     ex.input("in0", in_tile[ti]);
 
-                    ex.extract("out0", out_tile[ti]);
+                    SR_CHECK_EXTRACT(nullptr, ex.extract("out0", out_tile[ti]), out_tile[ti]);
                 }
 
                 ncnn::Mat out_alpha_tile;
@@ -1178,15 +1184,15 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int ti
                         }
                         if (scale == 2)
                         {
-                            bicubic_2x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_2x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 3)
                         {
-                            bicubic_3x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_3x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 4)
                         {
-                            bicubic_4x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_4x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                     }
                 }
@@ -1327,7 +1333,7 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int ti
 
                     ex.input("in0", in_tile);
 
-                    ex.extract("out0", out_tile);
+                    SR_CHECK_EXTRACT(nullptr, ex.extract("out0", out_tile), out_tile);
                 }
 
                 ncnn::Mat out_alpha_tile;
@@ -1350,15 +1356,15 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int ti
                         }
                         if (scale == 2)
                         {
-                            bicubic_2x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_2x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 3)
                         {
-                            bicubic_3x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_3x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 4)
                         {
-                            bicubic_4x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_4x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                     }
                 }
@@ -1456,6 +1462,9 @@ int RealCUGAN::process_se(const ncnn::Mat& inimage, ncnn::Mat& outimage, int til
 {
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
+    SrVkAllocatorGuard alloc_guard(vkdev, blob_vkallocator, staging_vkallocator);
+    if (!blob_vkallocator || !staging_vkallocator)
+        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
     ncnn::Option opt = net.opt;
     opt.blob_vkallocator = blob_vkallocator;
@@ -1464,41 +1473,49 @@ int RealCUGAN::process_se(const ncnn::Mat& inimage, ncnn::Mat& outimage, int til
 
     FeatureCache cache;
 
+    int ret = 0;
     std::vector<std::string> in0 = {};
     std::vector<std::string> out0 = {"gap0"};
-    process_se_stage0(inimage, in0, out0, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage0(inimage, in0, out0, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap0 = {"gap0"};
-    process_se_sync_gap(inimage, gap0, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_sync_gap(inimage, gap0, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in1 = {"gap0"};
     std::vector<std::string> out1 = {"gap1"};
-    process_se_stage0(inimage, in1, out1, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage0(inimage, in1, out1, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap1 = {"gap1"};
-    process_se_sync_gap(inimage, gap1, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_sync_gap(inimage, gap1, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in2 = {"gap0", "gap1"};
     std::vector<std::string> out2 = {"gap2"};
-    process_se_stage0(inimage, in2, out2, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage0(inimage, in2, out2, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap2 = {"gap2"};
-    process_se_sync_gap(inimage, gap2, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_sync_gap(inimage, gap2, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in3 = {"gap0", "gap1", "gap2"};
     std::vector<std::string> out3 = {"gap3"};
-    process_se_stage0(inimage, in3, out3, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage0(inimage, in3, out3, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap3 = {"gap3"};
-    process_se_sync_gap(inimage, gap3, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_sync_gap(inimage, gap3, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in4 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_stage2(inimage, in4, outimage, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage2(inimage, in4, outimage, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     cache.clear();
-
-    vkdev->reclaim_blob_allocator(blob_vkallocator);
-    vkdev->reclaim_staging_allocator(staging_vkallocator);
+    alloc_guard.commit();
 
     return 0;
 }
@@ -1507,6 +1524,9 @@ int RealCUGAN::process_se_rough(const ncnn::Mat& inimage, ncnn::Mat& outimage, i
 {
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
+    SrVkAllocatorGuard alloc_guard(vkdev, blob_vkallocator, staging_vkallocator);
+    if (!blob_vkallocator || !staging_vkallocator)
+        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
     ncnn::Option opt = net.opt;
     opt.blob_vkallocator = blob_vkallocator;
@@ -1515,20 +1535,22 @@ int RealCUGAN::process_se_rough(const ncnn::Mat& inimage, ncnn::Mat& outimage, i
 
     FeatureCache cache;
 
+    int ret = 0;
     std::vector<std::string> in0 = {};
     std::vector<std::string> out0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_stage0(inimage, in0, out0, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage0(inimage, in0, out0, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_sync_gap(inimage, gap0, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_sync_gap(inimage, gap0, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in4 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_stage2(inimage, in4, outimage, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage2(inimage, in4, outimage, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     cache.clear();
-
-    vkdev->reclaim_blob_allocator(blob_vkallocator);
-    vkdev->reclaim_staging_allocator(staging_vkallocator);
+    alloc_guard.commit();
 
     return 0;
 }
@@ -1537,6 +1559,9 @@ int RealCUGAN::process_se_very_rough(const ncnn::Mat& inimage, ncnn::Mat& outima
 {
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
+    SrVkAllocatorGuard alloc_guard(vkdev, blob_vkallocator, staging_vkallocator);
+    if (!blob_vkallocator || !staging_vkallocator)
+        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
     ncnn::Option opt = net.opt;
     opt.blob_vkallocator = blob_vkallocator;
@@ -1545,20 +1570,22 @@ int RealCUGAN::process_se_very_rough(const ncnn::Mat& inimage, ncnn::Mat& outima
 
     FeatureCache cache;
 
+    int ret = 0;
     std::vector<std::string> in0 = {};
     std::vector<std::string> out0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_very_rough_stage0(inimage, in0, out0, opt, cache, tta_mode);
+    if ((ret = process_se_very_rough_stage0(inimage, in0, out0, opt, cache, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_very_rough_sync_gap(inimage, gap0, opt, cache, tta_mode);
+    if ((ret = process_se_very_rough_sync_gap(inimage, gap0, opt, cache, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in4 = {"gap0", "gap1", "gap2", "gap3"};
-    process_se_stage2(inimage, in4, outimage, opt, cache, tileSize, tta_mode);
+    if ((ret = process_se_stage2(inimage, in4, outimage, opt, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     cache.clear();
-
-    vkdev->reclaim_blob_allocator(blob_vkallocator);
-    vkdev->reclaim_staging_allocator(staging_vkallocator);
+    alloc_guard.commit();
 
     return 0;
 }
@@ -1567,36 +1594,46 @@ int RealCUGAN::process_cpu_se(const ncnn::Mat& inimage, ncnn::Mat& outimage, int
 {
     FeatureCache cache;
 
+    int ret = 0;
     std::vector<std::string> in0 = {};
     std::vector<std::string> out0 = {"gap0"};
-    process_cpu_se_stage0(inimage, in0, out0, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage0(inimage, in0, out0, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap0 = {"gap0"};
-    process_cpu_se_sync_gap(inimage, gap0, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_sync_gap(inimage, gap0, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in1 = {"gap0"};
     std::vector<std::string> out1 = {"gap1"};
-    process_cpu_se_stage0(inimage, in1, out1, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage0(inimage, in1, out1, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap1 = {"gap1"};
-    process_cpu_se_sync_gap(inimage, gap1, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_sync_gap(inimage, gap1, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in2 = {"gap0", "gap1"};
     std::vector<std::string> out2 = {"gap2"};
-    process_cpu_se_stage0(inimage, in2, out2, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage0(inimage, in2, out2, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap2 = {"gap2"};
-    process_cpu_se_sync_gap(inimage, gap2, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_sync_gap(inimage, gap2, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in3 = {"gap0", "gap1", "gap2"};
     std::vector<std::string> out3 = {"gap3"};
-    process_cpu_se_stage0(inimage, in3, out3, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage0(inimage, in3, out3, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap3 = {"gap3"};
-    process_cpu_se_sync_gap(inimage, gap3, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_sync_gap(inimage, gap3, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in4 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_stage2(inimage, in4, outimage, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage2(inimage, in4, outimage, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     cache.clear();
 
@@ -1607,15 +1644,19 @@ int RealCUGAN::process_cpu_se_rough(const ncnn::Mat& inimage, ncnn::Mat& outimag
 {
     FeatureCache cache;
 
+    int ret = 0;
     std::vector<std::string> in0 = {};
     std::vector<std::string> out0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_stage0(inimage, in0, out0, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage0(inimage, in0, out0, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_sync_gap(inimage, gap0, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_sync_gap(inimage, gap0, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in4 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_stage2(inimage, in4, outimage, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage2(inimage, in4, outimage, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     cache.clear();
 
@@ -1626,15 +1667,19 @@ int RealCUGAN::process_cpu_se_very_rough(const ncnn::Mat& inimage, ncnn::Mat& ou
 {
     FeatureCache cache;
 
+    int ret = 0;
     std::vector<std::string> in0 = {};
     std::vector<std::string> out0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_very_rough_stage0(inimage, in0, out0, cache, tta_mode);
+    if ((ret = process_cpu_se_very_rough_stage0(inimage, in0, out0, cache, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> gap0 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_very_rough_sync_gap(inimage, gap0, cache, tta_mode);
+    if ((ret = process_cpu_se_very_rough_sync_gap(inimage, gap0, cache, tta_mode)) != 0)
+        return ret;
 
     std::vector<std::string> in4 = {"gap0", "gap1", "gap2", "gap3"};
-    process_cpu_se_stage2(inimage, in4, outimage, cache, tileSize, tta_mode);
+    if ((ret = process_cpu_se_stage2(inimage, in4, outimage, cache, tileSize, tta_mode)) != 0)
+        return ret;
 
     cache.clear();
 
@@ -1713,11 +1758,12 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
+            if (in_gpu.empty()) return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -1733,6 +1779,8 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
         {
             out_gpu.create(w * scale, (out_tile_y1 - out_tile_y0) * scale, channels, (size_t)4u, 1, opt.blob_vkallocator);
         }
+        if (out_gpu.empty())
+            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
         for (int xi = 0; xi < xtiles; xi++)
         {
@@ -1832,13 +1880,13 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        ex.extract(outnames[i].c_str(), feat, cmd);
+                        SR_CHECK_EXTRACT(vkdev, ex.extract(outnames[i].c_str(), feat, cmd), feat);
 
                         cache.save(yi, xi, ti, outnames[i], feat);
                     }
 
-                    cmd.submit_and_wait();
-                    cmd.reset();
+                    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                 }
             }
             else
@@ -1909,7 +1957,7 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        ex.extract(outnames[i].c_str(), feat, cmd);
+                        SR_CHECK_EXTRACT(vkdev, ex.extract(outnames[i].c_str(), feat, cmd), feat);
 
                         cache.save(yi, xi, 0, outnames[i], feat);
                     }
@@ -1918,13 +1966,13 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
-        cmd.submit_and_wait();
-        cmd.reset();
+        if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+        if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
     }
 
     return 0;
@@ -2002,11 +2050,12 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
+            if (in_gpu.empty()) return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -2022,6 +2071,8 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
         {
             out_gpu.create(w * scale, (out_tile_y1 - out_tile_y0) * scale, channels, (size_t)4u, 1, opt.blob_vkallocator);
         }
+        if (out_gpu.empty())
+            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
         for (int xi = 0; xi < xtiles; xi++)
         {
@@ -2118,10 +2169,10 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                         ex.input(names[i].c_str(), feat);
                     }
 
-                    ex.extract("out0", out_tile_gpu[ti], cmd);
+                    SR_CHECK_EXTRACT(vkdev, ex.extract("out0", out_tile_gpu[ti], cmd), out_tile_gpu[ti]);
 
-                    cmd.submit_and_wait();
-                    cmd.reset();
+                    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                 }
 
                 ncnn::VkMat out_alpha_tile_gpu;
@@ -2133,15 +2184,15 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                     }
                     if (scale == 2)
                     {
-                        bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 3)
                     {
-                        bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 4)
                     {
-                        bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                 }
 
@@ -2287,7 +2338,7 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                         ex.input(names[i].c_str(), feat);
                     }
 
-                    ex.extract("out0", out_tile_gpu, cmd);
+                    SR_CHECK_EXTRACT(vkdev, ex.extract("out0", out_tile_gpu, cmd), out_tile_gpu);
                 }
 
                 ncnn::VkMat out_alpha_tile_gpu;
@@ -2299,20 +2350,20 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                     }
                     else
                     {
-                        cmd.submit_and_wait();
-                        cmd.reset();
+                        if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                        if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                     }
                     if (scale == 2)
                     {
-                        bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_2x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 3)
                     {
-                        bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_3x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                     if (scale == 4)
                     {
-                        bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt);
+                        SR_CHECK_EXTRACT(vkdev, bicubic_4x->forward(in_alpha_tile_gpu, out_alpha_tile_gpu, cmd, opt), out_alpha_tile_gpu);
                     }
                 }
 
@@ -2381,8 +2432,8 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -2397,8 +2448,9 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
 
             cmd.record_clone(out_gpu, out, opt);
 
-            cmd.submit_and_wait();
+            if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
+            if (out.empty()) return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
             if (!use_int8_io)
             {
                 if (is16)
@@ -2492,8 +2544,8 @@ int RealCUGAN::process_se_sync_gap(const ncnn::Mat& inimage, const std::vector<s
         }
     }
 
-    cmd.submit_and_wait();
-    cmd.reset();
+    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
     // global average
     // upload
@@ -2544,8 +2596,8 @@ int RealCUGAN::process_se_sync_gap(const ncnn::Mat& inimage, const std::vector<s
         }
     }
 
-    cmd.submit_and_wait();
-    cmd.reset();
+    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
 
     for (int yi = 0; yi < ytiles; yi++)
@@ -2645,11 +2697,12 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
+            if (in_gpu.empty()) return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
@@ -2665,6 +2718,8 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
         {
             out_gpu.create(w * scale, (out_tile_y1 - out_tile_y0) * scale, channels, (size_t)4u, 1, opt.blob_vkallocator);
         }
+        if (out_gpu.empty())
+            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
         for (int xi = 0; xi + 2 < xtiles; xi += 3)
         {
@@ -2764,13 +2819,13 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        ex.extract(outnames[i].c_str(), feat, cmd);
+                        SR_CHECK_EXTRACT(vkdev, ex.extract(outnames[i].c_str(), feat, cmd), feat);
 
                         cache.save(yi, xi, ti, outnames[i], feat);
                     }
 
-                    cmd.submit_and_wait();
-                    cmd.reset();
+                    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
                 }
             }
             else
@@ -2841,7 +2896,7 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        ex.extract(outnames[i].c_str(), feat, cmd);
+                        SR_CHECK_EXTRACT(vkdev, ex.extract(outnames[i].c_str(), feat, cmd), feat);
 
                         cache.save(yi, xi, 0, outnames[i], feat);
                     }
@@ -2850,13 +2905,13 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
 
             if (xtiles > 1)
             {
-                cmd.submit_and_wait();
-                cmd.reset();
+                if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+                if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
             }
         }
 
-        cmd.submit_and_wait();
-        cmd.reset();
+        if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+        if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
     }
 
     return 0;
@@ -2922,8 +2977,8 @@ int RealCUGAN::process_se_very_rough_sync_gap(const ncnn::Mat& inimage, const st
         }
     }
 
-    cmd.submit_and_wait();
-    cmd.reset();
+    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
     // global average
     // upload
@@ -2974,8 +3029,8 @@ int RealCUGAN::process_se_very_rough_sync_gap(const ncnn::Mat& inimage, const st
         }
     }
 
-    cmd.submit_and_wait();
-    cmd.reset();
+    if (cmd.submit_and_wait() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
+    if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
 
     for (int yi = 0; yi + 2 < ytiles; yi += 3)
@@ -3214,7 +3269,7 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::Mat feat;
-                        ex.extract(outnames[i].c_str(), feat);
+                        SR_CHECK_EXTRACT(nullptr, ex.extract(outnames[i].c_str(), feat), feat);
 
                         cache.save(yi, xi, ti, outnames[i], feat);
                     }
@@ -3272,7 +3327,7 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::Mat feat;
-                        ex.extract(outnames[i].c_str(), feat);
+                        SR_CHECK_EXTRACT(nullptr, ex.extract(outnames[i].c_str(), feat), feat);
 
                         cache.save(yi, xi, 0, outnames[i], feat);
                     }
@@ -3475,7 +3530,7 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                         ex.input(names[i].c_str(), feat);
                     }
 
-                    ex.extract("out0", out_tile[ti]);
+                    SR_CHECK_EXTRACT(nullptr, ex.extract("out0", out_tile[ti]), out_tile[ti]);
                 }
 
                 ncnn::Mat out_alpha_tile;
@@ -3498,15 +3553,15 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                         }
                         if (scale == 2)
                         {
-                            bicubic_2x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_2x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 3)
                         {
-                            bicubic_3x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_3x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 4)
                         {
-                            bicubic_4x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_4x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                     }
                 }
@@ -3655,7 +3710,7 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                         ex.input(names[i].c_str(), feat);
                     }
 
-                    ex.extract("out0", out_tile);
+                    SR_CHECK_EXTRACT(nullptr, ex.extract("out0", out_tile), out_tile);
                 }
 
                 ncnn::Mat out_alpha_tile;
@@ -3678,15 +3733,15 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                         }
                         if (scale == 2)
                         {
-                            bicubic_2x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_2x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 3)
                         {
-                            bicubic_3x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_3x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                         if (scale == 4)
                         {
-                            bicubic_4x->forward(alpha_in, out_alpha_tile, opt);
+                            SR_CHECK_EXTRACT(nullptr, bicubic_4x->forward(alpha_in, out_alpha_tile, opt), out_alpha_tile);
                         }
                     }
                 }
@@ -4079,7 +4134,7 @@ int RealCUGAN::process_cpu_se_very_rough_stage0(const ncnn::Mat& inimage, const 
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::Mat feat;
-                        ex.extract(outnames[i].c_str(), feat);
+                        SR_CHECK_EXTRACT(nullptr, ex.extract(outnames[i].c_str(), feat), feat);
 
                         cache.save(yi, xi, ti, outnames[i], feat);
                     }
@@ -4137,7 +4192,7 @@ int RealCUGAN::process_cpu_se_very_rough_stage0(const ncnn::Mat& inimage, const 
                     for (size_t i = 0; i < outnames.size(); i++)
                     {
                         ncnn::Mat feat;
-                        ex.extract(outnames[i].c_str(), feat);
+                        SR_CHECK_EXTRACT(nullptr, ex.extract(outnames[i].c_str(), feat), feat);
 
                         cache.save(yi, xi, 0, outnames[i], feat);
                     }
