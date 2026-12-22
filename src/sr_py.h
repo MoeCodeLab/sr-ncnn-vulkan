@@ -36,6 +36,12 @@ static PyObject*
 sr_py_set_realcugan_syncgap(PyObject* self, PyObject* args);
 
 static PyObject*
+sr_py_set_model_cache_size(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
+sr_py_get_model_cache_size(PyObject* self, PyObject* args);
+
+static PyObject*
 sr_py_clear (PyObject* self, PyObject* args);
 
 static PyObject*
@@ -59,6 +65,7 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs);
 static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs);
 
+// Deprecated: use sr_py_load2() instead.
 static PyObject*
 sr_py_load(PyObject* self, PyObject* args, PyObject* kwargs);
 
@@ -135,6 +142,19 @@ static PyMethodDef SrMethods[] = {
      "    syncgap: 1 (slow, highest quality, default), 2 (medium), or 3 (fast).\n"
      "Returns:\n"
      "    0 on success, -1 if syncgap is out of range (1..3) or invalid.\n"},
+    {"setModelCacheSize", (PyCFunction)sr_py_set_model_cache_size, METH_VARARGS | METH_KEYWORDS,
+     "setModelCacheSize(size) -> int\n\n"
+     "Set the maximum number of loaded models retained in the shared LRU cache.\n"
+     "If the new limit is smaller than the current cached count, least-recently-used models are evicted immediately.\n"
+     "Args:\n"
+     "    size: Maximum cached model count (>= 0; default 6; 0 disables model caching and clears existing entries).\n"
+     "Returns:\n"
+     "    0 on success, -1 if size < 0 or invalid.\n"},
+    {"getModelCacheSize", (PyCFunction)sr_py_get_model_cache_size, METH_NOARGS,
+     "getModelCacheSize() -> int\n\n"
+     "Get the current maximum number of loaded models retained in the shared LRU cache.\n"
+     "Returns:\n"
+     "    Current LRU cache capacity (default 6; 0 means caching is disabled).\n"},
     {"add", (PyCFunction)sr_py_add, METH_VARARGS | METH_KEYWORDS,
      "add(data, modelIndex, backId, scale, format='', tileSize=0) -> int\n"
      "add(data, modelIndex, backId, width, height, format='', tileSize=0) -> int\n\n"
@@ -143,7 +163,7 @@ static PyMethodDef SrMethods[] = {
      "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl).\n"
      "    modelIndex: Built-in MODEL_* constant, custom index from registerModel() (index + 1 for TTA),\n"
      "        or < 0 to skip SR inference and only resize/convert.\n"
-     "    backId: User-defined integer callback ID returned with the result in load().\n"
+     "    backId: User-defined integer callback ID returned with the result in load2() (or deprecated load()).\n"
      "    scale: Target upscale ratio (> 0; mutually exclusive with width/height).\n"
      "    width, height: Target output dimensions in pixels (> 0; mutually exclusive with scale).\n"
      "    format: Optional export format ('' keeps input format; gif defaults to webp).\n"
@@ -184,16 +204,18 @@ static PyMethodDef SrMethods[] = {
      "    Dict with load2()-compatible keys plus 'channels' and 'bitDepth', where 'data' is raw RGB/RGBA bytes,\n"
      "    or None if not initialized or invalid args.\n"},
     {"convert", (PyCFunction)sr_py_convert, METH_VARARGS | METH_KEYWORDS,
-     "convert(data, format, width=0, height=0) -> bytes | None\n\n"
-     "Synchronously convert image format and/or resize an image (does not require init/initSet).\n"
+     "convert(data, format='', width=0, height=0) -> dict | None\n\n"
+     "Synchronously convert image format and/or resize an image (does not require init/initSet),\n"
+     "returning a load2()-compatible dict.\n"
      "Args:\n"
-     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl).\n"
-     "    format: Export format ('' keeps input format; gif defaults to webp).\n"
+     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl; 8/16-bit).\n"
+     "    format: Optional export format ('' keeps input format; gif defaults to webp).\n"
      "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl'.\n"
      "    width: Optional target width in pixels (resize occurs only when both width > 0 and height > 0).\n"
      "    height: Optional target height in pixels (resize occurs only when both width > 0 and height > 0).\n"
      "Returns:\n"
-     "    Converted image bytes on success, or None on failure (check getLastError()).\n"},
+     "    Dict with the same keys as load2() ('data' is None and 'error' is non-empty on codec error),\n"
+     "    or None on invalid arguments/format (check getLastError()).\n"},
     {"getGpuInfo", (PyCFunction)sr_py_get_info, METH_VARARGS,
      "getGpuInfo() -> list[str] | None\n\n"
      "Get the list of available Vulkan GPU device names.\n"
@@ -215,7 +237,7 @@ static PyMethodDef SrMethods[] = {
      "remove(backIds) -> int | None\n\n"
      "Remove tasks matching backIds from all queues (decode, proc, encode, and output).\n"
      "Args:\n"
-     "    backIds: List of integer callback IDs to remove.\n"
+     "    backIds: Iterable of integer callback IDs to remove (e.g. list, tuple, set).\n"
      "Returns:\n"
      "    0 on success, or None if not initialized, invalid argument, or backIds is empty.\n"},
     {"clear", (PyCFunction)sr_py_clear, METH_VARARGS,
@@ -228,12 +250,14 @@ static PyMethodDef SrMethods[] = {
      "Remove pending tasks matching backIds from decode and proc queues only.\n"
      "Tasks already in encode or output queues are kept.\n"
      "Args:\n"
-     "    backIds: List of integer callback IDs to remove.\n"
+     "    backIds: Iterable of integer callback IDs to remove (e.g. list, tuple, set).\n"
      "Returns:\n"
      "    0 on success, or None if not initialized, invalid argument, or backIds is empty.\n"},
     {"load", (PyCFunction)sr_py_load, METH_VARARGS | METH_KEYWORDS,
      "load(block=0) -> tuple[bytes | None, str, int, float] | None\n\n"
-     "Retrieve a completed task from the output queue.\n"
+     "[DEPRECATED] Retrieve a completed task from the output queue as a 4-tuple.\n"
+     "Deprecated: Use load2() instead, which returns an extensible dict containing dimensions,\n"
+     "bitDepth, stage timings, and per-task error details.\n"
      "Args:\n"
      "    block: 0 to block until a result is ready or stop() is called (default 0);\n"
      "        non-zero (e.g. 1) for non-blocking mode.\n"

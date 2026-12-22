@@ -1,6 +1,13 @@
 from pathlib import Path
 from .image import ImageUpscaleResult, upscale_image
-from .video import VideoInfo, VideoUpscaleResult, probe_video, upscale_video
+from .video import (
+    VideoInfo,
+    VideoProgress,
+    VideoTaskController,
+    VideoUpscaleResult,
+    probe_video,
+    upscale_video,
+)
 
 __all__ = [
     "get_hook_dirs",
@@ -9,6 +16,8 @@ __all__ = [
     "probe_video",
     "upscale_video",
     "VideoInfo",
+    "VideoProgress",
+    "VideoTaskController",
     "VideoUpscaleResult",
 ]
 

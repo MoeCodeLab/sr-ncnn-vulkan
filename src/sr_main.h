@@ -293,7 +293,7 @@ int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, 
 int sr_getData2(SrTaskResult& result, unsigned int timeout = 10);
 int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
 int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
-int sr_convert(const unsigned char*, unsigned int, const char*, unsigned long, unsigned long, void*&, unsigned long&);
+int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result);
 int sr_init();
 int sr_set_thread_num(int decodeThreadNum, int procThreadNum, int encodeThreadNum);
 int sr_init_set(int gpuId2, int threadNum);
@@ -306,6 +306,8 @@ int sr_set_debug(bool);
 int sr_set_webp_quality(int);
 int sr_set_auto_transform(bool);
 int sr_set_realcugan_syncgap(int);
+int sr_set_model_cache_size(int);
+int sr_get_model_cache_size();
 int sr_printf(void* p, const char* fmt, ...);
 int sr_printf(void* p, const wchar_t* fmt, ...);
 int sr_remove_wait(std::set<int>&);

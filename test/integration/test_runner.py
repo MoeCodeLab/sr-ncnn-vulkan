@@ -34,7 +34,27 @@ class RunnerTests(unittest.TestCase):
         buffer = io.BytesIO()
         image.save(buffer, format='PNG')
         # A fake module with no initialization API proves this branch is independent.
-        fake = SimpleNamespace(convert=lambda data, fmt: buffer.getvalue(), getLastError=lambda: 'codec error')
+        fake = SimpleNamespace(
+            convert=lambda data, fmt: {
+                'data': buffer.getvalue(),
+                'format': fmt,
+                'inFormat': 'png',
+                'inWidth': image.width,
+                'inHeight': image.height,
+                'outWidth': image.width,
+                'outHeight': image.height,
+                'bitDepth': 8,
+                'modelIndex': -1,
+                'isAnimated': False,
+                'backId': 0,
+                'tick': 0.001,
+                'decodeTick': 0.0005,
+                'procTick': 0.0,
+                'encodeTick': 0.0005,
+                'error': '',
+            },
+            getLastError=lambda: 'codec error',
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             image.save(root / 'reference.png')
@@ -46,6 +66,9 @@ class RunnerTests(unittest.TestCase):
                 fake.convert = lambda data, fmt: None
                 with self.assertRaisesRegex(AssertionError, 'codec error'):
                     run_tests.worker(case, options(), root)
+                fake.convert = lambda data, fmt: {'data': None, 'format': '', 'error': 'decode failed'}
+                with self.assertRaisesRegex(AssertionError, 'decode failed'):
+                    run_tests.worker(case, options(), root)
 
     def test_convert_jxl_animation_requires_both_correct_frames(self):
         import json
@@ -54,7 +77,24 @@ class RunnerTests(unittest.TestCase):
         first = fixtures.pattern()
         second = first.transpose(fixtures.Image.Transpose.FLIP_LEFT_RIGHT)
         case = dict(suite='convert', format='gif', target='jxl', animation=True)
-        fake = SimpleNamespace(convert=lambda data, fmt: b'jxl')
+        fake = SimpleNamespace(convert=lambda data, fmt: {
+            'data': b'jxl',
+            'format': fmt,
+            'inFormat': 'gif',
+            'inWidth': first.width,
+            'inHeight': first.height,
+            'outWidth': first.width,
+            'outHeight': first.height,
+            'bitDepth': 8,
+            'modelIndex': -1,
+            'isAnimated': True,
+            'backId': 0,
+            'tick': 0.001,
+            'decodeTick': 0.0005,
+            'procTick': 0.0,
+            'encodeTick': 0.0005,
+            'error': '',
+        })
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'input.gif').write_bytes(b'gif')

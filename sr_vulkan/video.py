@@ -40,6 +40,22 @@ class VideoInfo(TypedDict):
     rotation: int
 
 
+class VideoProgress(TypedDict):
+    """Structured progress snapshot passed to ``status_callback``."""
+
+    stage: str
+    frames: int
+    totalFrames: int
+    percent: float
+    fps: float
+    avgFps: float
+    elapsed: float
+    pausedTime: float
+    eta: Optional[float]
+    paused: bool
+    procTick: float
+
+
 class VideoUpscaleResult(TypedDict):
     """Result summary returned by ``upscale_video()``."""
 
@@ -56,9 +72,103 @@ class VideoUpscaleResult(TypedDict):
     vcodec: str
     fps: float
     tick: float
+    pausedTime: float
     procTick: float
     avgFps: float
     cancelled: bool
+
+
+class VideoTaskController:
+    """Thread-safe pause/resume/cancel controller for ``upscale_video()``.
+
+    Intended to be shared between a UI/control thread and the worker thread running
+    ``upscale_video()``. Pausing halts reading the next frame cleanly after the
+    current frame completes (natural FFmpeg pipe back-pressure idles both decoder
+    and encoder without consuming GPU), and calling ``cancel()`` wakes up a paused
+    worker immediately.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._paused = False
+        self._cancelled = False
+
+    @property
+    def is_paused(self) -> bool:
+        with self._cond:
+            return self._paused
+
+    @property
+    def is_cancelled(self) -> bool:
+        with self._cond:
+            return self._cancelled
+
+    def pause(self) -> None:
+        """Request pausing after the current frame completes."""
+        with self._cond:
+            if not self._cancelled:
+                self._paused = True
+                self._cond.notify_all()
+
+    def resume(self) -> None:
+        """Resume a paused task immediately."""
+        with self._cond:
+            if self._paused:
+                self._paused = False
+                self._cond.notify_all()
+
+    def toggle_pause(self) -> bool:
+        """Toggle pause state and return the new ``is_paused`` value."""
+        with self._cond:
+            if self._cancelled:
+                return False
+            self._paused = not self._paused
+            self._cond.notify_all()
+            return self._paused
+
+    def cancel(self) -> None:
+        """Cancel the task immediately, waking it even if currently paused."""
+        with self._cond:
+            self._cancelled = True
+            self._paused = False
+            self._cond.notify_all()
+
+    def wait_if_paused(
+        self,
+        on_pause_change: Optional[Callable[[bool, float], Optional[bool]]] = None,
+    ) -> Tuple[bool, float]:
+        """Block while paused and return ``(is_cancelled, paused_seconds)``."""
+        paused_duration = 0.0
+        pause_start: Optional[float] = None
+        notified_paused = False
+        with self._cond:
+            while self._paused and not self._cancelled:
+                if pause_start is None:
+                    pause_start = time.monotonic()
+                if not notified_paused and on_pause_change is not None:
+                    notified_paused = True
+                    self._cond.release()
+                    try:
+                        cont = on_pause_change(True, 0.0)
+                    finally:
+                        self._cond.acquire()
+                    if cont is False:
+                        self._cancelled = True
+                        self._paused = False
+                        self._cond.notify_all()
+                        break
+                    if not self._paused or self._cancelled:
+                        break
+                self._cond.wait()
+            if pause_start is not None:
+                paused_duration = max(0.0, time.monotonic() - pause_start)
+            cancelled = self._cancelled
+        if notified_paused and not cancelled and on_pause_change is not None:
+            cont = on_pause_change(False, paused_duration)
+            if cont is False:
+                self.cancel()
+                cancelled = True
+        return cancelled, paused_duration
 
 
 _HIGH_BIT_PIX_FMTS = (
@@ -393,6 +503,10 @@ def upscale_video(
     extra_input_args: Optional[Sequence[str]] = None,
     extra_output_args: Optional[Sequence[str]] = None,
     progress_callback: Optional[Callable[[int, int, float], Optional[bool]]] = None,
+    status_callback: Optional[Callable[[VideoProgress], Optional[bool]]] = None,
+    controller: Optional[VideoTaskController] = None,
+    callback_interval: float = 0.0,
+    cleanup_on_cancel: bool = True,
     sr_module: Any = None,
 ) -> VideoUpscaleResult:
     """Synchronously upscale a video file by streaming raw RGB frames through FFmpeg pipes.
@@ -432,6 +546,18 @@ def upscale_video(
         extra_output_args: Optional extra FFmpeg CLI arguments inserted before ``output_path``.
         progress_callback: Optional ``callback(done_frames, total_frames, avg_fps)``.
             Returning ``False`` cancels processing cleanly.
+        status_callback: Optional ``callback(info: VideoProgress)`` receiving a rich
+            structured dict (``stage``, ``frames``, ``totalFrames``, ``percent``,
+            ``fps``, ``avgFps``, ``elapsed``, ``pausedTime``, ``eta``, ``paused``,
+            ``procTick``). Returning ``False`` cancels processing cleanly.
+        controller: Optional :class:`VideoTaskController` for thread-safe pause,
+            resume, and cancellation from another (e.g. GUI) thread.
+        callback_interval: Minimum interval in seconds between consecutive ``"running"``
+            progress/status callbacks (default ``0.0`` = every frame). Stage transitions
+            (``probing``, ``paused``, ``finalizing``, ``done``, ``cancelled``) are never
+            throttled.
+        cleanup_on_cancel: When ``True`` (default), remove the incomplete output file
+            if the task is cancelled mid-stream.
         sr_module: Optional override for the native ``sr_vulkan`` module (for testing).
 
     Returns:
@@ -449,8 +575,105 @@ def upscale_video(
     ffmpeg_str = str(ffmpeg_path)
     input_str = str(input_path)
     output_str = str(output_path)
+    min_cb_interval = max(0.0, float(callback_interval))
+
+    frames_done = 0
+    proc_tick = 0.0
+    paused_time = 0.0
+    cancelled = False
+    total_frames = 0
+    recent_samples: Deque[Tuple[float, int]] = deque(maxlen=30)
+    start_time = time.monotonic()
+    last_cb_time = -1e9
+
+    def _build_progress(stage: str, paused: bool = False, extra_paused: float = 0.0) -> VideoProgress:
+        eff_paused = paused_time + extra_paused
+        active_elapsed = max(time.monotonic() - start_time - eff_paused, 0.0)
+        avg_fps_val = (frames_done / active_elapsed) if active_elapsed > 1e-6 else 0.0
+        if len(recent_samples) >= 2:
+            dt = recent_samples[-1][0] - recent_samples[0][0]
+            df = recent_samples[-1][1] - recent_samples[0][1]
+            inst_fps_val = (df / dt) if dt > 1e-6 else avg_fps_val
+        else:
+            inst_fps_val = avg_fps_val
+
+        if stage == "done":
+            percent_val = 100.0
+            eta_val: Optional[float] = 0.0
+        elif total_frames > 0:
+            percent_val = min(100.0, (frames_done / total_frames) * 100.0)
+            remaining = max(0, total_frames - frames_done)
+            rate = inst_fps_val if inst_fps_val > 1e-6 else avg_fps_val
+            eta_val = (remaining / rate) if (remaining > 0 and rate > 1e-6) else (0.0 if remaining == 0 else None)
+        else:
+            percent_val = 0.0
+            eta_val = None
+
+        return VideoProgress(
+            stage=stage,
+            frames=frames_done,
+            totalFrames=total_frames,
+            percent=percent_val,
+            fps=inst_fps_val,
+            avgFps=avg_fps_val,
+            elapsed=active_elapsed,
+            pausedTime=eff_paused,
+            eta=eta_val,
+            paused=paused,
+            procTick=proc_tick,
+        )
+
+    def _emit_status(stage: str, paused: bool = False, extra_paused: float = 0.0) -> bool:
+        if status_callback is None:
+            return True
+        return status_callback(_build_progress(stage, paused=paused, extra_paused=extra_paused)) is not False
+
+    if controller is not None and controller.is_cancelled:
+        _emit_status("cancelled")
+        return VideoUpscaleResult(
+            outputPath=output_str,
+            frames=0,
+            totalFrames=0,
+            inWidth=0,
+            inHeight=0,
+            outWidth=0,
+            outHeight=0,
+            inBitDepth=0,
+            procBitDepth=0,
+            outPixFmt="",
+            vcodec="",
+            fps=0.0,
+            tick=0.0,
+            pausedTime=0.0,
+            procTick=0.0,
+            avgFps=0.0,
+            cancelled=True,
+        )
+
+    if not _emit_status("probing"):
+        _emit_status("cancelled")
+        return VideoUpscaleResult(
+            outputPath=output_str,
+            frames=0,
+            totalFrames=0,
+            inWidth=0,
+            inHeight=0,
+            outWidth=0,
+            outHeight=0,
+            inBitDepth=0,
+            procBitDepth=0,
+            outPixFmt="",
+            vcodec="",
+            fps=0.0,
+            tick=0.0,
+            pausedTime=0.0,
+            procTick=0.0,
+            avgFps=0.0,
+            cancelled=True,
+        )
 
     info = probe_video(ffmpeg_str, input_str, ffprobe_path=ffprobe_path)
+    total_frames = info["totalFrames"]
     in_w = info["width"]
     in_h = info["height"]
     if in_w <= 0 or in_h <= 0:
@@ -546,6 +769,37 @@ def upscale_video(
     if out_parent and str(out_parent) not in ("", "."):
         out_parent.mkdir(parents=True, exist_ok=True)
 
+    # Reset active timing after probing completes
+    start_time = time.monotonic()
+
+    if controller is not None:
+        def _on_pre_pause_change(is_paused: bool, delta: float) -> Optional[bool]:
+            return _emit_status("paused" if is_paused else "running", paused=is_paused, extra_paused=delta)
+
+        is_cancelled_now, delta_paused = controller.wait_if_paused(on_pause_change=_on_pre_pause_change)
+        paused_time += delta_paused
+        if is_cancelled_now:
+            _emit_status("cancelled")
+            return VideoUpscaleResult(
+                outputPath=output_str,
+                frames=0,
+                totalFrames=total_frames,
+                inWidth=in_w,
+                inHeight=in_h,
+                outWidth=out_w,
+                outHeight=out_h,
+                inBitDepth=info["bitDepth"],
+                procBitDepth=proc_bit_depth,
+                outPixFmt=out_pix_fmt,
+                vcodec=out_vcodec,
+                fps=info["fps"],
+                tick=0.0,
+                pausedTime=paused_time,
+                procTick=0.0,
+                avgFps=0.0,
+                cancelled=True,
+            )
+
     dec_stderr: Deque[str] = deque(maxlen=200)
     enc_stderr: Deque[str] = deque(maxlen=200)
     dec_proc = subprocess.Popen(
@@ -560,11 +814,6 @@ def upscale_video(
     enc_err_thread = None
     dec_err_thread.start()
 
-    frames_done = 0
-    proc_tick = 0.0
-    cancelled = False
-    start_time = time.monotonic()
-
     try:
         enc_proc = subprocess.Popen(
             enc_cmd,
@@ -578,6 +827,16 @@ def upscale_video(
 
         assert dec_proc.stdout is not None and enc_proc.stdin is not None
         while True:
+            if controller is not None:
+                def _on_pause_change(is_paused: bool, delta: float) -> Optional[bool]:
+                    return _emit_status("paused" if is_paused else "running", paused=is_paused, extra_paused=delta)
+
+                is_cancelled_now, delta_paused = controller.wait_if_paused(on_pause_change=_on_pause_change)
+                paused_time += delta_paused
+                if is_cancelled_now:
+                    cancelled = True
+                    break
+
             raw_in = _read_exact(dec_proc.stdout, in_frame_bytes)
             if not raw_in:
                 break
@@ -606,14 +865,30 @@ def upscale_video(
                 raise RuntimeError("FFmpeg encoder pipe closed unexpectedly") from exc
 
             frames_done += 1
-            if progress_callback is not None:
-                elapsed = max(time.monotonic() - start_time, 1e-6)
-                cont = progress_callback(frames_done, info["totalFrames"], frames_done / elapsed)
-                if cont is False:
-                    cancelled = True
-                    break
+            now = time.monotonic()
+            active_elapsed = max(now - start_time - paused_time, 1e-6)
+            recent_samples.append((active_elapsed, frames_done))
+
+            should_notify = (
+                min_cb_interval <= 0.0
+                or frames_done == 1
+                or (total_frames > 0 and frames_done >= total_frames)
+                or (now - last_cb_time) >= min_cb_interval
+            )
+            if should_notify and (progress_callback is not None or status_callback is not None):
+                last_cb_time = now
+                if progress_callback is not None:
+                    cont = progress_callback(frames_done, total_frames, frames_done / active_elapsed)
+                    if cont is False:
+                        cancelled = True
+                        break
+                if status_callback is not None:
+                    if not _emit_status("running", paused=False):
+                        cancelled = True
+                        break
 
         if not cancelled:
+            _emit_status("finalizing")
             try:
                 enc_proc.stdin.close()
             except Exception:
@@ -675,13 +950,21 @@ def upscale_video(
                     stream.close()
                 except Exception:
                     pass
+        if cancelled and cleanup_on_cancel and enc_proc is not None:
+            try:
+                out_file = Path(output_str)
+                if out_file.is_file():
+                    out_file.unlink()
+            except OSError:
+                pass
 
-    total_tick = time.monotonic() - start_time
+    total_tick = max(time.monotonic() - start_time - paused_time, 0.0)
     avg_fps = frames_done / total_tick if total_tick > 0 else 0.0
+    _emit_status("cancelled" if cancelled else "done")
     return VideoUpscaleResult(
         outputPath=output_str,
         frames=frames_done,
-        totalFrames=info["totalFrames"],
+        totalFrames=total_frames,
         inWidth=in_w,
         inHeight=in_h,
         outWidth=out_w,
@@ -692,6 +975,7 @@ def upscale_video(
         vcodec=out_vcodec,
         fps=info["fps"],
         tick=total_tick,
+        pausedTime=paused_time,
         procTick=proc_tick,
         avgFps=avg_fps,
         cancelled=cancelled,

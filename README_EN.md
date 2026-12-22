@@ -49,7 +49,7 @@ Best for concurrent batch throughput; decode, inference, and encode run in paral
 ═══════════════════════ Return to Python ═════════════════════════════════════════════════════════
   │
   ▼
-[Python] sr.load() / sr.load2() returns output bytes, dimensions, bit depth & stage timings
+[Python] sr.load2() returns output bytes, dimensions, bit depth & stage timings (sr.load() is deprecated)
 ```
 
 ### 2. Synchronous Image & Raw Pixel SR (`process` / `processRaw`)
@@ -255,7 +255,7 @@ task_id = sr.add(
 )
 assert task_id > 0, sr.getLastError()
 
-# load2() returns a structured dict; load() returns (data, format, backId, tick)
+# load2() returns a structured dict (legacy load() is deprecated)
 res = sr.load2(0)
 if res and res["data"]:
     with open(f"output_{res['backId']}.{res['format']}", "wb") as f:
@@ -298,11 +298,14 @@ Requires an external `ffmpeg` executable (download from https://www.ffmpeg.org/ 
 
 ```python
 import time
-from sr_vulkan import sr_vulkan as sr, upscale_video
+from sr_vulkan import VideoTaskController, sr_vulkan as sr, upscale_video
 
 sr.init()
 sr.setModelPath("/path/to/models")
 assert sr.initSet(gpuId=0) == 0, sr.getLastError()
+
+# Thread-safe controller: call ctrl.pause() / ctrl.resume() / ctrl.cancel() from a GUI/control thread
+ctrl = VideoTaskController()
 
 try:
     res = upscale_video(
@@ -318,9 +321,12 @@ try:
         copy_audio=True,                # stream-copy audio tracks losslessly
         copy_subtitles=True,            # stream-copy subtitle tracks
         hdr_mode="auto",                # "auto"/"passthrough" preserves color/HDR tags; "sdr" tone-maps HDR to BT.709
-        progress_callback=lambda done, total, fps: (
-            print(f"\rProgress: {done}/{total} frames ({fps:.2f} fps)", end="", flush=True)
-        ),                              # return False from callback to cancel cleanly
+        controller=ctrl,                # pause/resume/cancel safely (paused time excluded from avgFps & ETA)
+        status_callback=lambda ev: (    # structured VideoProgress dict (stage/percent/fps/eta); return False to cancel
+            print(f"\r[{ev['stage']}] {ev['percent']:.1f}% ({ev['fps']:.2f} fps)", end="", flush=True)
+        ),
+        callback_interval=0.1,          # minimum seconds between running callbacks (prevents UI flooding)
+        cleanup_on_cancel=True,         # automatically remove incomplete output file on cancel
     )
     print("\nDone:", res)
 finally:
@@ -401,7 +407,7 @@ time.sleep(1)
 
 ## Synchronous Format Conversion & Resize (`convert`)
 
-`sr.convert()` converts image formats and optionally resizes images synchronously without calling `init()` or `initSet()`, preserving 16-bit depth (e.g. 16-bit PNG ↔ 16-bit JXL) and RGB ICC profiles:
+`sr.convert()` converts image formats and optionally resizes images synchronously without calling `init()` or `initSet()`, preserving 16-bit depth (e.g. 16-bit PNG ↔ 16-bit JXL) and RGB ICC profiles, and returns a `load2()` / `process()`-compatible result dict:
 
 ```python
 from sr_vulkan import sr_vulkan as sr
@@ -413,10 +419,14 @@ sr.setWebpQuality(85)
 sr.setAutoTransform(True)
 
 # Format conversion (keep original resolution)
-webp_bytes = sr.convert(img_data, "webp")
+res = sr.convert(img_data, "webp")
+if res and res["data"]:
+    webp_bytes = res["data"]
 
 # Format conversion + resize (both width > 0 and height > 0 required to resize)
-resized_bytes = sr.convert(img_data, "jxl", width=320, height=240)
+resized_res = sr.convert(img_data, "jxl", width=320, height=240)
+if resized_res and resized_res["data"]:
+    resized_bytes = resized_res["data"]
 ```
 
 ---
@@ -429,10 +439,10 @@ For full type annotations, docstrings, and built-in `MODEL_*` constants, see [sr
 | :--- | :--- |
 | **Lifecycle & Device** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop()` |
 | **Models** | `setModelPath(path=None)`, `registerModel(modelName, modelDir, scale, prepadding=-1, engine="realesrgan", noise=-1, fileName="")`, `getModelName(modelIndex)`, `getModelList()` |
-| **Configuration** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)` |
-| **Synchronous SR & Convert** | `process(...)`, `processRaw(...)`, `convert(data, format, width=0, height=0)` |
-| **Async Task Queue** | `add(...)`, `load(block=0)`, `load2(block=0)`, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
-| **High-Level File & Video Helpers** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
+| **Configuration** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
+| **Synchronous SR & Convert** | `process(...)`, `processRaw(...)`, `convert(data, format="", width=0, height=0)` |
+| **Async Task Queue** | `add(...)`, `load2(block=0)`, `load(block=0)` *(deprecated)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
+| **High-Level File & Video Helpers** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `VideoTaskController`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
 | **Diagnostics** | `getLastError()`, `getVersion()` |
 
 ---

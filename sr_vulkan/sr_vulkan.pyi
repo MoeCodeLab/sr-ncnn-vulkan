@@ -26,7 +26,7 @@
 """Type stubs and API documentation for the ``sr_vulkan.sr_vulkan`` native module."""
 
 import sys
-from typing import List, Optional, Tuple, Union, overload
+from typing import Iterable, List, Optional, Tuple, Union, overload
 
 if sys.version_info >= (3, 8):
     from typing import Literal, TypedDict
@@ -290,6 +290,7 @@ MODEL_JANAI_AUTO_ESRGAN_UP4X_TTA: int = ...
 # Type aliases
 _FORMAT = Literal["", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"]
 _ENGINE = Literal["realesrgan", "waifu2x", "realcugan", "realsr"]
+# Deprecated: used only by the deprecated ``load()`` tuple interface.
 _LOAD_RESULT = Tuple[Optional[bytes], str, int, float]
 
 class ModelInfo(TypedDict):
@@ -306,7 +307,7 @@ class ModelInfo(TypedDict):
     isBuiltin: bool
 
 class LoadResult(TypedDict):
-    """Result dictionary returned by ``load2()`` and ``process()``."""
+    """Result dictionary returned by ``load2()``, ``process()``, and ``convert()``."""
     data: Optional[bytes]
     format: str
     inFormat: str
@@ -455,6 +456,27 @@ def setRealcuganSyncgap(syncgap: int) -> int:
         0 on success, or -1 if ``syncgap`` is outside 1..3.
     """
 
+def setModelCacheSize(size: int) -> int:
+    """Set the maximum number of loaded models retained in the shared LRU cache.
+
+    If ``size`` is smaller than the current cached count, least-recently-used
+    models are evicted immediately.
+
+    Args:
+        size: Maximum cached model count (>= 0; default 6; 0 disables model
+            caching and clears existing entries).
+
+    Returns:
+        0 on success, or -1 if ``size`` is negative or invalid.
+    """
+
+def getModelCacheSize() -> int:
+    """Get the current maximum number of loaded models retained in the shared LRU cache.
+
+    Returns:
+        Current LRU cache capacity (default 6; 0 means caching is disabled).
+    """
+
 def setModelPath(path: Optional[str] = None) -> int:
     """Set the custom root directory for model files (positional argument only).
 
@@ -526,7 +548,7 @@ def registerModel(
 
 @overload
 def add(
-    data: bytes,
+    data: Union[bytes, bytearray, memoryview],
     modelIndex: int,
     backId: int,
     scale: float,
@@ -540,7 +562,7 @@ def add(
             apng, jxl).
         modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
             (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
-        backId: User-defined integer callback ID returned with the result in ``load()``.
+        backId: User-defined integer callback ID returned with the result in ``load2()``.
         scale: Target upscale factor (> 0).
         format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
             Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
@@ -555,7 +577,7 @@ def add(
 
 @overload
 def add(
-    data: bytes,
+    data: Union[bytes, bytearray, memoryview],
     modelIndex: int,
     backId: int,
     width: int,
@@ -570,7 +592,7 @@ def add(
             apng, jxl).
         modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
             (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
-        backId: User-defined integer callback ID returned with the result in ``load()``.
+        backId: User-defined integer callback ID returned with the result in ``load2()``.
         width: Target output width in pixels (> 0).
         height: Target output height in pixels (> 0).
         format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
@@ -586,7 +608,7 @@ def add(
 
 @overload
 def process(
-    data: bytes,
+    data: Union[bytes, bytearray, memoryview],
     modelIndex: int,
     scale: float,
     format: _FORMAT = "",
@@ -613,7 +635,7 @@ def process(
 
 @overload
 def process(
-    data: bytes,
+    data: Union[bytes, bytearray, memoryview],
     modelIndex: int,
     width: int,
     height: int,
@@ -674,7 +696,11 @@ def processRaw(
     """
 
 def load(block: int = 0) -> Optional[_LOAD_RESULT]:
-    """Retrieve a completed task from the output queue.
+    """[DEPRECATED] Retrieve a completed task from the output queue as a 4-tuple.
+
+    .. deprecated:: 3.0.0
+        Use ``load2()`` instead, which returns an extensible ``LoadResult`` dict
+        containing image dimensions, bit depth, stage timings, and per-task errors.
 
     Args:
         block: 0 to block until a result is available or ``stop()`` is called (default 0);
@@ -721,19 +747,21 @@ def load2(block: int = 0) -> Optional[LoadResult]:
     """
 
 def convert(
-    data: bytes,
-    format: _FORMAT,
+    data: Union[bytes, bytearray, memoryview],
+    format: _FORMAT = "",
     width: int = 0,
     height: int = 0,
-) -> Optional[bytes]:
+) -> Optional[LoadResult]:
     """Synchronously convert image format and/or resize an image.
 
-    Does not require ``init()`` or ``initSet()`` to be called first.
+    Does not require ``init()`` or ``initSet()`` to be called first. Returns a
+    ``LoadResult`` dict identical to ``load2()`` and ``process()`` (with
+    ``modelIndex == -1`` and ``procTick == 0.0``).
 
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl).
-        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+            apng, jxl; preserves 16-bit for png/apng/jxl).
+        format: Optional export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
             Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
             ``"apng"``, ``"jxl"``.
         width: Target output width in pixels (resizing occurs only when both
@@ -742,26 +770,27 @@ def convert(
             ``width > 0`` and ``height > 0``).
 
     Returns:
-        Converted image bytes on success, or None on failure (check ``getLastError()``).
+        ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on codec error),
+        or None on invalid arguments/format (check ``getLastError()``).
     """
 
-def remove(backIds: List[int]) -> Optional[int]:
+def remove(backIds: Iterable[int]) -> Optional[int]:
     """Remove tasks matching ``backIds`` from all queues (decode, proc, encode, and output).
 
     Args:
-        backIds: List of integer callback IDs to remove.
+        backIds: Iterable of integer callback IDs to remove (e.g. list, tuple, set).
 
     Returns:
         0 on success, or None if not initialized, invalid argument, or ``backIds`` is empty.
     """
 
-def removeWaitProc(backIds: List[int]) -> Optional[int]:
+def removeWaitProc(backIds: Iterable[int]) -> Optional[int]:
     """Remove pending tasks matching ``backIds`` from decode and proc queues only.
 
     Tasks already in the encode or output queues are not removed.
 
     Args:
-        backIds: List of integer callback IDs to remove.
+        backIds: Iterable of integer callback IDs to remove (e.g. list, tuple, set).
 
     Returns:
         0 on success, or None if not initialized, invalid argument, or ``backIds`` is empty.

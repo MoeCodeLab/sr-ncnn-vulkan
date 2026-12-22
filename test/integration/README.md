@@ -37,7 +37,7 @@ python -B integration/run_tests.py --suite all --jobs 8 --timeout 600
 
 `--suite convert`直接调用 `sr.convert(data, target)`，不调用 `init/initSet/stop` 或模型/超分接口。覆盖JPG、PNG、BMP、JXL、WebP、APNG、GIF 7种输入到JPG、PNG、BMP、JXL、WebP、APNG 6种输出（不支持GIF编码）的42种单帧组合，另有GIF/APNG两帧到静态/动画目标的10项，以及 `convert_animation_gif_to_jxl`，共53项。转换尺寸不变，验证真实容器、像素内容及动画帧顺序；静态目标只要求首帧。输出APNG检查acTL，不把普通PNG当APNG。JXL动画使用独立libjxl解码全部帧直到SUCCESS，逐帧检查数量、尺寸、内容和顺序，拒绝只保留首帧或重复首帧。
 
-返回None立即获取 `getLastError()`；空字节、错误格式/尺寸/帧数均失败。每例仍隔离子进程，防止codec崩溃。结果同样生成 `简明结果.md` 和详细报告。
+`sr.convert()` 返回与 `load2()` / `process()` 一致的 `LoadResult` 字典（参数或目标格式非法时返回 `None`，编解码错误时返回 `data=None` 且含 `error` 字段，同时可查 `getLastError()`）；空字节、错误格式/尺寸/帧数均失败。每例仍隔离子进程，防止codec崩溃。结果同样生成 `report.md` 和详细报告。
 
 ## 位深含义
 

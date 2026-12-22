@@ -79,16 +79,26 @@ def worker(case, options, directory):
     from sr_vulkan import sr_vulkan as sr
     prepared = json.loads((directory / 'prepared.json').read_text(encoding='utf-8'))
     if case['suite'] == 'convert':
-        output = sr.convert((directory / prepared['input']).read_bytes(), case['target'])
+        res = sr.convert((directory / prepared['input']).read_bytes(), case['target'])
+        if isinstance(res, dict):
+            logged_res = {k: ('<bytes:{}>'.format(len(v)) if isinstance(v, (bytes, bytearray, memoryview)) else v)
+                          for k, v in res.items()}
+        else:
+            logged_res = res
         print('convert_result=' + json.dumps({
             'target': case['target'],
-            'data_bytes': len(output) if isinstance(output, (bytes, bytearray, memoryview)) else None,
+            'result': logged_res,
             'lastError': sr.getLastError() if hasattr(sr, 'getLastError') else '',
-        }, ensure_ascii=False), flush=True)
-        if output is None:
+        }, ensure_ascii=False, default=str), flush=True)
+        if res is None:
             raise AssertionError('convert returned None: ' + sr.getLastError())
-        assert isinstance(output, bytes) and output, 'convert returned empty or invalid bytes'
+        assert isinstance(res, dict), 'convert returned non-dict: {!r}'.format(type(res).__name__)
+        output = res.get('data')
+        err_msg = res.get('error') or (sr.getLastError() if hasattr(sr, 'getLastError') else '')
+        assert isinstance(output, bytes) and output, 'convert returned empty or invalid bytes: ' + err_msg
         target = case['target']
+        returned_fmt = str(res.get('format', '')).lower()
+        assert returned_fmt in ({'jpg', 'jpeg'} if target == 'jpg' else {target}), 'Wrong returned format: ' + returned_fmt
         (directory / ('output.' + target)).write_bytes(output)
         actual = fixtures.detect_format(output)
         assert actual == target, 'Wrong converted container: {} expected {}'.format(actual, target)

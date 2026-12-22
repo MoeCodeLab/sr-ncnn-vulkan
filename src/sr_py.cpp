@@ -21,6 +21,109 @@ sr_py_init(PyObject* self, PyObject* args)
     return PyLong_FromLong(sts);
 }
 
+static int
+sr_py_init_package_path(bool as_default)
+{
+    PyObject* pyModule = PyImport_ImportModule("sr_vulkan");
+    if (!pyModule)
+    {
+        PyErr_Clear();
+        return -1;
+    }
+    PyObject* v = PyObject_GetAttrString(pyModule, "__file__");
+    Py_DECREF(pyModule);
+    if (!v)
+    {
+        PyErr_Clear();
+        return -1;
+    }
+
+    PyObject* pathModule = PyImport_ImportModule("os.path");
+    if (!pathModule)
+    {
+        Py_DECREF(v);
+        PyErr_Clear();
+        return -1;
+    }
+    PyObject* func = PyObject_GetAttrString(pathModule, "dirname");
+    Py_DECREF(pathModule);
+    if (!func)
+    {
+        Py_DECREF(v);
+        PyErr_Clear();
+        return -1;
+    }
+
+    PyObject* rel = PyObject_CallFunctionObjArgs(func, v, NULL);
+    Py_DECREF(func);
+    Py_DECREF(v);
+    if (!rel)
+    {
+        PyErr_Clear();
+        return -1;
+    }
+
+    int sts = -1;
+#if _WIN32
+    if (rel != Py_None)
+    {
+        wchar_t* path = PyUnicode_AsWideCharString(rel, NULL);
+        if (!path)
+        {
+            Py_DECREF(rel);
+            PyErr_Clear();
+            return -1;
+        }
+        sts = as_default ? sr_init_default_path(path) : sr_init_path(path);
+        PyMem_Free(path);
+    }
+#else
+    const char* path = PyUnicode_AsUTF8(rel);
+    if (!path)
+    {
+        Py_DECREF(rel);
+        PyErr_Clear();
+        return -1;
+    }
+    sts = as_default ? sr_init_default_path(path) : sr_init_path(path);
+#endif
+    Py_DECREF(rel);
+    return sts;
+}
+
+static bool
+sr_py_parse_back_ids(PyObject* bufobj, std::set<int>& taskIds)
+{
+    if (!bufobj || PyBytes_Check(bufobj) || PyUnicode_Check(bufobj))
+        return false;
+    PyObject* iter = PyObject_GetIter(bufobj);
+    if (!iter)
+    {
+        PyErr_Clear();
+        return false;
+    }
+    PyObject* item = NULL;
+    while ((item = PyIter_Next(iter)) != NULL)
+    {
+        long val = PyLong_AsLong(item);
+        Py_DECREF(item);
+        if (val == -1 && PyErr_Occurred())
+        {
+            PyErr_Clear();
+            Py_DECREF(iter);
+            return false;
+        }
+        taskIds.insert(static_cast<int>(val));
+    }
+    Py_DECREF(iter);
+    if (PyErr_Occurred())
+    {
+        PyErr_Clear();
+        return false;
+    }
+    return !taskIds.empty();
+}
+
 static PyObject*
 sr_py_set_thread_num(PyObject* self, PyObject* args, PyObject* kwargs)
 {
@@ -33,7 +136,11 @@ sr_py_set_thread_num(PyObject* self, PyObject* args, PyObject* kwargs)
     int sts;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "iii", kwarg_names, &decodeNum, &procNum, &encodeNum))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         return PyLong_FromLong(-2);
+    }
     sts = sr_set_thread_num(decodeNum, procNum, encodeNum);
     return PyLong_FromLong(sts);
 }
@@ -50,44 +157,19 @@ sr_py_init_set(PyObject* self, PyObject* args, PyObject* kwargs)
     int sts;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "i|ii", kwarg_names, &gpuId, &cpuNum, &noSetDefaultPath))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         return PyLong_FromLong(-1);
+    }
     
     if (!noSetDefaultPath && sr_get_path_size() <= 0)
     {
-        PyObject* pyModule = PyImport_ImportModule("sr_vulkan");
-        PyObject* v = PyObject_GetAttrString(pyModule, "__file__");
-
-        PyObject* pathModule = PyImport_ImportModule("os.path");
-        PyObject* func = PyObject_GetAttrString(pathModule, "dirname");
-
-        PyObject* pyargs = PyTuple_New(1);
-        PyTuple_SET_ITEM(pyargs, 0, v);
-        PyObject* rel = PyObject_CallObject(func, pyargs);
-
-
-#if _WIN32
-        const wchar_t* path = NULL;
-        PyObject* pyPathObj = NULL;
-        Py_ssize_t pathLength = 0;
-        // 使用 "O" 格式获取通用对象，再通过 PyUnicode_AsWideCharString 显式转换
-        if (!PyArg_Parse(rel, "O", &pyPathObj))
+        if (sr_py_init_package_path(true) < 0)
         {
-            Py_RETURN_NONE;
+            sr_set_error("failed to resolve default model path");
+            return PyLong_FromLong(-1);
         }
-        if (pyPathObj && pyPathObj != Py_None)
-        {
-            path = PyUnicode_AsWideCharString(pyPathObj, &pathLength);
-            if (!path)
-            {
-                PyErr_SetString(PyExc_TypeError, "Failed to convert path to wide string");
-                Py_RETURN_NONE;
-            }
-        }
-#else 
-        const char* path = NULL;
-        PyArg_Parse(rel, "s", &path);
-#endif
-        sts = sr_init_default_path(path);
     }
     sts = sr_init_set(gpuId, cpuNum);
     if (!sts) IsInitSet = true;
@@ -99,9 +181,14 @@ sr_py_set_webp_quality(PyObject* self, PyObject* args)
 {
     int quality=0;
     if (!PyArg_ParseTuple(args, "i", &quality))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         return PyLong_FromLong(-1);
+    }
     if (quality <= 0 || quality > 100)
     {
+        sr_set_error("webp quality must be in 1..100");
         return PyLong_FromLong(-1);
     }
     sr_set_webp_quality(quality);
@@ -113,7 +200,11 @@ sr_py_set_auto_transform(PyObject* self, PyObject* args)
 {
     int flag = 0;
     if (!PyArg_ParseTuple(args, "p", &flag))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         return PyLong_FromLong(-1);
+    }
     sr_set_auto_transform(flag);
     return PyLong_FromLong(0);
 }
@@ -124,13 +215,49 @@ sr_py_set_realcugan_syncgap(PyObject* self, PyObject* args)
 {
     int syncgap = 0;
     if (!PyArg_ParseTuple(args, "i", &syncgap))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         return PyLong_FromLong(-1);
+    }
     if (syncgap <= 0 || syncgap > 3)
     {
+        sr_set_error("realcugan syncgap must be in 1..3");
         return PyLong_FromLong(-1);
     }
     sr_set_realcugan_syncgap(syncgap);
     return PyLong_FromLong(0);
+}
+
+static PyObject*
+sr_py_set_model_cache_size(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    int size = 0;
+    char* kwarg_names[] = { (char*)"size", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "i", kwarg_names, &size))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        return PyLong_FromLong(-1);
+    }
+    if (size < 0)
+    {
+        sr_set_error("model cache size must be >= 0");
+        return PyLong_FromLong(-1);
+    }
+    int sts = 0;
+    PyThreadState* save = PyEval_SaveThread();
+    sts = sr_set_model_cache_size(size);
+    PyEval_RestoreThread(save);
+    return PyLong_FromLong(sts);
+}
+
+static PyObject*
+sr_py_get_model_cache_size(PyObject* self, PyObject* args)
+{
+    (void)self;
+    (void)args;
+    return PyLong_FromLong(sr_get_model_cache_size());
 }
 
 static PyObject*
@@ -157,7 +284,11 @@ sr_py_set_debug(PyObject* self, PyObject* args)
 {
     unsigned int isDebug;
     if (!PyArg_ParseTuple(args, "i", &isDebug))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
+    }
     sr_set_debug(bool(isDebug));
     return PyLong_FromLong(0);
 }
@@ -167,7 +298,11 @@ sr_py_get_model_name(PyObject* self, PyObject* args)
 {
     int modelIndex = 0;
     if (!PyArg_ParseTuple(args, "i", &modelIndex))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
+    }
     std::string name = sr_get_model_name(modelIndex);
     if (name.empty()) {
         char errMsg[512];
@@ -254,66 +389,48 @@ sr_py_register_model(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_set_path(PyObject* self, PyObject* args)
 {
-    int sts;
+    int sts = 0;
 #if _WIN32
-    const wchar_t* modelPath = 0;
-    PyObject* pyModelPathObj = NULL; // 声明 PyObject 指针接收参数
-    if (!PyArg_ParseTuple(args, "|O", &pyModelPathObj)) // 使用 "O" 格式获取通用对象
+    PyObject* pyModelPathObj = NULL;
+    if (!PyArg_ParseTuple(args, "|O", &pyModelPathObj))
     {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
     }
-    if (pyModelPathObj && pyModelPathObj != Py_None) 
+    if (pyModelPathObj && pyModelPathObj != Py_None)
     {
-        modelPath = PyUnicode_AsWideCharString(pyModelPathObj, NULL);  // 转换为 wchar_t*
-        if (!modelPath) 
+        wchar_t* modelPath = PyUnicode_AsWideCharString(pyModelPathObj, NULL);
+        if (!modelPath)
         {
+            PyErr_Clear();
+            sr_set_error("invalid path");
             Py_RETURN_NONE;
         }
+        sts = sr_init_path(modelPath);
+        PyMem_Free(modelPath);
+        return PyLong_FromLong(sts);
     }
 #else
-    const char* modelPath = 0;
-    if (!PyArg_ParseTuple(args, "|s", &modelPath))
+    const char* modelPath = NULL;
+    if (!PyArg_ParseTuple(args, "|z", &modelPath))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
-#endif
-
+    }
     if (modelPath)
     {
         sts = sr_init_path(modelPath);
+        return PyLong_FromLong(sts);
     }
-    else
-    {
-        PyObject* pyModule = PyImport_ImportModule("sr_vulkan");
-        PyObject* v = PyObject_GetAttrString(pyModule, "__file__");
-
-        PyObject* pathModule = PyImport_ImportModule("os.path");
-        PyObject* func = PyObject_GetAttrString(pathModule, "dirname");
-
-        PyObject* pyargs = PyTuple_New(1);
-        PyTuple_SET_ITEM(pyargs, 0, v);
-        PyObject* rel = PyObject_CallObject(func, pyargs);
-#if _WIN32
-        const wchar_t* path = NULL;
-        PyObject* pyPathObj = NULL;
-        Py_ssize_t pathLength = 0;
-        // 使用 "O" 格式获取通用对象，再通过 PyUnicode_AsWideCharString 显式转换
-        if (!PyArg_Parse(rel, "O", &pyPathObj)) 
-        {
-            Py_RETURN_NONE;
-        }
-        if (pyPathObj && pyPathObj != Py_None) 
-        {
-            path = PyUnicode_AsWideCharString(pyPathObj, &pathLength);
-            if (!path) 
-            {
-                PyErr_SetString(PyExc_TypeError, "Failed to convert path to wide string");
-                Py_RETURN_NONE;
-            }
-        }
-#else
-        const char* path = NULL;
-        PyArg_Parse(rel, "s", &path);
 #endif
-        sts = sr_init_path(path);
+
+    sts = sr_py_init_package_path(false);
+    if (sts < 0)
+    {
+        sr_set_error("failed to resolve default model path");
+        Py_RETURN_NONE;
     }
     return PyLong_FromLong(sts);
 }
@@ -325,24 +442,20 @@ sr_py_remove_wait(PyObject* self, PyObject* args, PyObject* kwargs)
     {
         Py_RETURN_NONE;
     }
-    PyObject* bufobj;
+    PyObject* bufobj = NULL;
     char * kwarg_names[] = { (char*)"backIds", NULL };
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O", kwarg_names, &bufobj))
-        Py_RETURN_NONE;
-
-    Py_ssize_t list_len = PyObject_Size(bufobj);
-    if (list_len <= 0)
     {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
     }
+
     std::set<int> taskIds;
-    PyObject* list_item = NULL;
-    Py_ssize_t  taskId=0;
-    for (int i = 0; i < list_len; i++)
+    if (!sr_py_parse_back_ids(bufobj, taskIds))
     {
-        list_item = PyList_GetItem(bufobj, i);
-        PyArg_Parse(list_item, "n", &taskId);
-        taskIds.insert(taskId);
+        sr_set_error("invalid backIds");
+        Py_RETURN_NONE;
     }
     sr_remove_wait(taskIds);
     return PyLong_FromLong(0);
@@ -355,25 +468,20 @@ sr_py_remove(PyObject* self, PyObject* args, PyObject* kwargs)
     {
         Py_RETURN_NONE;
     }
-    PyObject* bufobj;
-
+    PyObject* bufobj = NULL;
     char* kwarg_names[] = { (char*)"backIds", NULL };
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O", kwarg_names, &bufobj))
-        Py_RETURN_NONE;
-
-    Py_ssize_t list_len = PyObject_Size(bufobj);
-    if (list_len <= 0)
     {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
     }
+
     std::set<int> taskIds;
-    PyObject* list_item = NULL;
-    Py_ssize_t  taskId;
-    for (int i = 0; i < list_len; i++)
+    if (!sr_py_parse_back_ids(bufobj, taskIds))
     {
-        list_item = PyList_GetItem(bufobj, i);
-        PyArg_Parse(list_item, "n", &taskId);
-        taskIds.insert(taskId);
+        sr_set_error("invalid backIds");
+        Py_RETURN_NONE;
     }
     sr_remove(taskIds);
     return PyLong_FromLong(0);
@@ -406,25 +514,40 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
         char* kwarg_names2[] = { (char*)"data",(char*)"modelIndex",(char*)"backId", (char*)"width", (char*)"height",(char*)"format", (char*)"tileSize", NULL};
         if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#iiii|si", kwarg_names2, &b, &size, &modelIndex, &callBack, &width, &high, &format, &tileSize))
         {
+            PyErr_Clear();
             sr_set_error("invalid params");
             return PyLong_FromLong(-2);
         }
     }
         
-    //fprintf(stdout, "point:%p, size:%d, index:%d, back:%d, scale:%f \n", b, size, modelIndex, callBack, scale);
-    if (!b)
+    if (!b || size <= 0 || static_cast<size_t>(size) > static_cast<size_t>(INT_MAX))
     {
         sr_set_error("invalid data");
         return PyLong_FromLong(-3);
     }
-    //b = (unsigned char* )PyBytes_AsString((PyObject*)c);
     unsigned char* data = NULL;
 
     PyThreadState* save;
     save = PyEval_SaveThread();
-    data = (unsigned char*)malloc(size);
-    memcpy(data, b, size);
-    sts = sr_addData(data, size, callBack, modelIndex, format, width, high, scale, tileSize);
+    data = (unsigned char*)malloc(static_cast<size_t>(size));
+    if (!data)
+    {
+        PyEval_RestoreThread(save);
+        sr_set_error("out of memory");
+        return PyLong_FromLong(-3);
+    }
+    memcpy(data, b, static_cast<size_t>(size));
+    sts = sr_addData(
+        data,
+        static_cast<unsigned int>(size),
+        callBack,
+        modelIndex,
+        format,
+        static_cast<unsigned long>(width > 0 ? width : 0),
+        static_cast<unsigned long>(high > 0 ? high : 0),
+        scale,
+        tileSize
+    );
     PyEval_RestoreThread(save);
 
     return PyLong_FromLong(sts);
@@ -621,44 +744,49 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    const char* b = NULL;
-    Py_ssize_t size;
-    int sts = 1;
-    const char* format = NULL;
+    Py_buffer view;
+    std::memset(&view, 0, sizeof(view));
+    const char* format = "";
     int width = 0;
     int height = 0;
-    void* out = NULL;
-    unsigned long outSize = 0;
 
-    char* kwarg_names[] = { (char*)"data",(char*)"format", (char *)"width", (char *)"height", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#s|ii", kwarg_names, &b, &size, &format, &width, &height))
+    char* kwarg_names[] = { (char*)"data", (char*)"format", (char*)"width", (char*)"height", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|zii", kwarg_names, &view, &format, &width, &height))
     {
+        PyErr_Clear();
         sr_set_error("invalid params");
         Py_RETURN_NONE;
     }
-        
-    //fprintf(stdout, "point:%p, size:%d, index:%d, back:%d, scale:%f \n", b, size, modelIndex, callBack, scale);
-    if (!b)
+
+    if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
+        PyBuffer_Release(&view);
         sr_set_error("invalid data");
         Py_RETURN_NONE;
     }
-    //b = (unsigned char* )PyBytes_AsString((PyObject*)c);
-    unsigned char* data = NULL;
 
-    PyThreadState* save;
-    save = PyEval_SaveThread();
-    data = (unsigned char*)malloc(size);
-    memcpy(data, b, size);
-    sts = sr_convert(data, size, format, width, height, out, outSize);
+    SrTaskResult result;
+    PyThreadState* save = PyEval_SaveThread();
+    int sts = sr_convert(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<unsigned int>(view.len),
+        format,
+        static_cast<unsigned long>(width > 0 ? width : 0),
+        static_cast<unsigned long>(height > 0 ? height : 0),
+        result
+    );
     PyEval_RestoreThread(save);
+    PyBuffer_Release(&view);
+
     if (sts <= 0)
     {
+        if (result.out) free(result.out);
         Py_RETURN_NONE;
     }
-    PyObject* py_bytes = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(out), static_cast<Py_ssize_t>(outSize));
-    if (out) free(out);
-    return py_bytes;
+
+    PyObject* dict = sr_build_task_result_dict(result, false);
+    if (result.out) free(result.out);
+    return dict;
 }
 
 static PyObject*
@@ -694,7 +822,11 @@ sr_py_get_gpu_core(PyObject* self, PyObject* args, PyObject* kwargs)
     int gpuId = 0;
     char* kwarg_names[] = { (char*)"gpuId", NULL };
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i", kwarg_names, &gpuId))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
+    }
 
     int gpu_count = ncnn::get_gpu_count();
     if (gpu_count <= 0)
@@ -721,6 +853,7 @@ sr_py_get_cpu_core(PyObject* self, PyObject* args)
 }
 
 
+// Deprecated: legacy tuple-returning interface; use sr_py_load2() instead.
 static PyObject*
 sr_py_load(PyObject* self, PyObject* args, PyObject* kwargs)
 {
@@ -736,7 +869,11 @@ sr_py_load(PyObject* self, PyObject* args, PyObject* kwargs)
     int callBack;
     char* kwarg_names[] = { (char*)"block", NULL };
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i", kwarg_names, &block))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
+    }
     PyThreadState* save;
     save = PyEval_SaveThread();
     char format[16] = "";
@@ -763,7 +900,11 @@ sr_py_load2(PyObject* self, PyObject* args, PyObject* kwargs)
     int block = 0;
     char* kwarg_names[] = { (char*)"block", NULL };
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i", kwarg_names, &block))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
         Py_RETURN_NONE;
+    }
 
     SrTaskResult result;
     PyThreadState* save;

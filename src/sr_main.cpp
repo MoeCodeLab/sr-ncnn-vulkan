@@ -14,7 +14,8 @@ static TaskQueue Toproc;
 static TaskQueue Toencode;
 static TaskQueue Tosave;
 
-static const size_t MAX_SHARED_MODELS = 5;
+static const size_t DEFAULT_MAX_SHARED_MODELS = 6;
+static size_t MaxSharedModels = DEFAULT_MAX_SHARED_MODELS;
 struct SharedModelEntry
 {
     std::shared_ptr<const SuperResolution> model;
@@ -61,9 +62,9 @@ static std::wstring utf8_to_wstring(const std::string& str)
 }
 #endif
 
-static void evict_shared_models_for_insert()
+static void evict_shared_models_to_limit(size_t limit)
 {
-    while (SharedModels.size() >= MAX_SHARED_MODELS && !SharedModelsLru.empty())
+    while (SharedModels.size() > limit && !SharedModelsLru.empty())
     {
         int oldestKey = SharedModelsLru.back();
         SharedModelsLru.pop_back();
@@ -76,6 +77,12 @@ static void evict_shared_models_for_insert()
     }
 }
 
+static void evict_shared_models_for_insert()
+{
+    size_t target = (MaxSharedModels > 0) ? (MaxSharedModels - 1) : 0;
+    evict_shared_models_to_limit(target);
+}
+
 static void insert_shared_model(int modelKey, const std::shared_ptr<const SuperResolution>& model)
 {
     auto existing = SharedModels.find(modelKey);
@@ -83,6 +90,11 @@ static void insert_shared_model(int modelKey, const std::shared_ptr<const SuperR
     {
         SharedModelsLru.erase(existing->second.lruIt);
         SharedModels.erase(existing);
+    }
+    if (MaxSharedModels == 0)
+    {
+        evict_shared_models_to_limit(0);
+        return;
     }
     evict_shared_models_for_insert();
     SharedModelsLru.push_front(modelKey);
@@ -1790,62 +1802,79 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
     return 1;
 }
 
-int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, void*& out, unsigned long& outSize)
+int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result)
 {
+    std::string saveFormat;
+    if (format)
+        saveFormat = format;
+    transform(saveFormat.begin(), saveFormat.end(), saveFormat.begin(), ::tolower);
+    if (!sr_is_valid_save_format(saveFormat))
+    {
+        sr_set_error("invalid pictrue format");
+        return -1;
+    }
+
     Task v;
-    AutoTaskId ++;
-    bool isSuc = false;
-    v.id = AutoTaskId;
-    v.fileDate = (void*)data;
-    v.fileSize = size;
+    v.id = 1;
+    v.fileDate = const_cast<unsigned char*>(data);
+    v.fileSize = static_cast<int>(size);
+    v.callBack = 0;
+    v.modelIndex = -1;
     v.toH = toH;
     v.toW = toW;
     v.webp_quality = GlobalWebpQuality;
     v.auto_transfom = GlobalAutoTransform;
-    if (format) v.save_format = format;
-    
-    transform(v.save_format.begin(), v.save_format.end(), v.save_format.begin(), ::tolower);
-    if (v.save_format.length() == 0 || !v.save_format.compare("jpg") || !v.save_format.compare("jpeg") || 
-    !v.save_format.compare("png") || !v.save_format.compare("webp") || !v.save_format.compare("jpg") || 
-    !v.save_format.compare("bmp") || !v.save_format.compare("apng") || !v.save_format.compare("jxl"))
-    {
-        
-        isSuc = to_load(v);
-        if (v.fileDate) {
-            free(v.fileDate);
-            v.fileDate = NULL;
-        }
-        if (! isSuc) {
-            sr_set_error("decode pictrue error");            
-            return -1;
-        }
-        v.outImage = std::move(v.inImage);
-        v.inImage.clear();
+    v.save_format = saveFormat;
 
-        isSuc = to_save(v);
-        v.clear_in_image();
-        v.clear_out_image();
-        if (!isSuc) {
-            if (v.out)
-            {
-                free(v.out);
-                v.out = NULL;
-            }
-            sr_set_error(v.err.c_str());
-            return -1;
-        }
-        out = v.out;
-        outSize = v.outSize;
+    struct timespec decodeStart;
+    timespec_get(&decodeStart, TIME_UTC);
+    bool isSuc = to_load(v);
+    v.update_decode_ms(decodeStart);
+    v.fileDate = NULL;
+
+    if (!isSuc)
+    {
+        if (v.err.empty())
+            v.err = "decode pictrue error";
+        v.isSuc = false;
+        v.update_all_ms();
+        sr_fill_task_result(v, result, true);
         return 1;
     }
 
-    if (v.fileDate)
+    if (!v.inImage.empty() && v.inImage.front())
     {
-        free(v.fileDate);
-        v.fileDate = NULL;
+        v.inWidth = v.inImage.front()->w;
+        v.inHeight = v.inImage.front()->h;
+        v.isAnimated = (v.inImage.size() > 1);
     }
-    sr_set_error("invalid pictrue format");
-    return -1;
+
+    v.outImage = std::move(v.inImage);
+    v.inImage.clear();
+
+    struct timespec encodeStart;
+    timespec_get(&encodeStart, TIME_UTC);
+    bool saveSuc = to_save(v);
+    if (saveSuc && !v.outImage.empty() && v.outImage.front())
+    {
+        v.outWidth = v.outImage.front()->w;
+        v.outHeight = v.outImage.front()->h;
+    }
+    v.clear_out_image();
+    v.update_encode_ms(encodeStart);
+    v.update_all_ms();
+
+    if (!saveSuc)
+    {
+        const char* err = stbi_failure_reason();
+        if (err && v.err.empty())
+            v.err = err;
+        if (v.err.empty())
+            v.err = "encode pictrue error";
+        v.isSuc = false;
+    }
+    sr_fill_task_result(v, result, true);
+    return 1;
 }
 
 int sr_stop()
@@ -1909,6 +1938,22 @@ int sr_set_realcugan_syncgap(int syncgap)
 {
     RealcuganSyncgap = syncgap;
     return 0;
+}
+
+int sr_set_model_cache_size(int maxCache)
+{
+    if (maxCache < 0)
+        return -1;
+    std::lock_guard<std::mutex> lock(g_load_model);
+    MaxSharedModels = static_cast<size_t>(maxCache);
+    evict_shared_models_to_limit(MaxSharedModels);
+    return 0;
+}
+
+int sr_get_model_cache_size()
+{
+    std::lock_guard<std::mutex> lock(g_load_model);
+    return static_cast<int>(MaxSharedModels);
 }
 
 int sr_remove_wait(std::set<int>& taskIds)

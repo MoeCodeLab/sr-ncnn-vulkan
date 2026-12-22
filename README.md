@@ -49,7 +49,7 @@
 ═══════════════════════════ 返回 Python 态 ════════════════════════════════════════════════════════
   │
   ▼
-[Python] sr.load() / sr.load2() 获取输出 bytes、尺寸、位深与各阶段耗时
+[Python] sr.load2() 获取输出 bytes、尺寸、位深与各阶段耗时（旧接口 sr.load() 已过期）
 ```
 
 ### 2. 同步图片与原始像素超分（`process` / `processRaw`）
@@ -255,7 +255,7 @@ task_id = sr.add(
 )
 assert task_id > 0, sr.getLastError()
 
-# load2() 返回结构化字典；load() 返回四元组 (data, format, backId, tick)
+# load2() 返回结构化字典（旧接口 load() 已过期，仅保留兼容）
 res = sr.load2(0)
 if res and res["data"]:
     with open(f"output_{res['backId']}.{res['format']}", "wb") as f:
@@ -298,11 +298,14 @@ if res and res["data"]:
 
 ```python
 import time
-from sr_vulkan import sr_vulkan as sr, upscale_video
+from sr_vulkan import VideoTaskController, sr_vulkan as sr, upscale_video
 
 sr.init()
 sr.setModelPath("/path/to/models")
 assert sr.initSet(gpuId=0) == 0, sr.getLastError()
+
+# 线程安全任务控制器：在 GUI / 控制线程中可随时调用 ctrl.pause() / ctrl.resume() / ctrl.cancel()
+ctrl = VideoTaskController()
 
 try:
     res = upscale_video(
@@ -318,9 +321,12 @@ try:
         copy_audio=True,                # 无损拷贝音轨
         copy_subtitles=True,            # 拷贝字幕轨
         hdr_mode="auto",                # "auto"/"passthrough" 保留色彩与 HDR 标签；"sdr" 将 HDR 色调映射为 BT.709
-        progress_callback=lambda done, total, fps: (
-            print(f"\r进度: {done}/{total} 帧 ({fps:.2f} fps)", end="", flush=True)
-        ),                              # 回调返回 False 可安全中途取消
+        controller=ctrl,                # 支持暂停/恢复/取消（暂停时长自动从 avgFps 与 ETA 中扣除）
+        status_callback=lambda ev: (    # 传结构化 VideoProgress 字典（含 stage/percent/fps/eta），返回 False 可取消
+            print(f"\r[{ev['stage']}] {ev['percent']:.1f}% ({ev['fps']:.2f} fps)", end="", flush=True)
+        ),
+        callback_interval=0.1,          # 运行中回调最小间隔（秒），避免高频刷新 UI 卡顿
+        cleanup_on_cancel=True,         # 取消时自动清理残缺输出文件
     )
     print("\n完成:", res)
 finally:
@@ -401,7 +407,7 @@ time.sleep(1)
 
 ## 同步格式转换与缩放（`convert`）
 
-`sr.convert()` 无需调用 `init()` 或 `initSet()` 即可同步完成图像格式转换与缩放，支持 16-bit PNG ↔ 16-bit JXL 保精度互转及 ICC 透传：
+`sr.convert()` 无需调用 `init()` 或 `initSet()` 即可同步完成图像格式转换与缩放，支持 16-bit PNG ↔ 16-bit JXL 保精度互转及 ICC 透传，返回与 `load2()` / `process()` 一致的字典结构：
 
 ```python
 from sr_vulkan import sr_vulkan as sr
@@ -413,10 +419,14 @@ sr.setWebpQuality(85)
 sr.setAutoTransform(True)
 
 # 仅转换格式（保留原分辨率）
-webp_bytes = sr.convert(img_data, "webp")
+res = sr.convert(img_data, "webp")
+if res and res["data"]:
+    webp_bytes = res["data"]
 
 # 转换格式并缩放（仅当 width > 0 且 height > 0 时触发缩放）
-resized_bytes = sr.convert(img_data, "jxl", width=320, height=240)
+resized_res = sr.convert(img_data, "jxl", width=320, height=240)
+if resized_res and resized_res["data"]:
+    resized_bytes = resized_res["data"]
 ```
 
 ---
@@ -429,10 +439,10 @@ resized_bytes = sr.convert(img_data, "jxl", width=320, height=240)
 | :--- | :--- |
 | **生命周期与设备** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop()` |
 | **模型管理** | `setModelPath(path=None)`, `registerModel(modelName, modelDir, scale, prepadding=-1, engine="realesrgan", noise=-1, fileName="")`, `getModelName(modelIndex)`, `getModelList()` |
-| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)` |
-| **同步超分与转换** | `process(...)`, `processRaw(...)`, `convert(data, format, width=0, height=0)` |
-| **异步任务队列** | `add(...)`, `load(block=0)`, `load2(block=0)`, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
-| **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
+| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
+| **同步超分与转换** | `process(...)`, `processRaw(...)`, `convert(data, format="", width=0, height=0)` |
+| **异步任务队列** | `add(...)`, `load2(block=0)`, `load(block=0)` *(已过期)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
+| **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `VideoTaskController`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
 | **诊断信息** | `getLastError()`, `getVersion()` |
 
 ---
