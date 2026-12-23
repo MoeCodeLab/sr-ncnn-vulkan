@@ -9,6 +9,72 @@
 #include <csignal>
 #include <thread>
 
+std::atomic<bool> IsExitFlag(false);
+
+static std::mutex g_mutex;
+static std::mutex g_load_model;
+static std::mutex g_lifecycle_mutex;
+static std::condition_variable g_lifecycle_cv;
+static SrLifecycleState g_lifecycle_state = SrLifecycleState::UNINIT;
+static bool g_lifecycle_transitioning = false;
+static int g_active_sync_calls = 0;
+static bool g_gpu_instance_created = false;
+static bool g_sync_only_mode = false;
+
+static std::string ErrMsg;
+static std::vector<ncnn::Thread*> ProcThreads;
+static std::vector<ncnn::Thread*> OtherThreads;
+
+struct SrLifecycleCallGuard
+{
+    bool acquired = false;
+
+    explicit SrLifecycleCallGuard(bool requireReady)
+    {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        bool ok = requireReady
+            ? (g_lifecycle_state == SrLifecycleState::READY && !g_lifecycle_transitioning)
+            : ((g_lifecycle_state == SrLifecycleState::INITED || g_lifecycle_state == SrLifecycleState::READY) && !g_lifecycle_transitioning);
+        if (ok)
+        {
+            ++g_active_sync_calls;
+            acquired = true;
+        }
+    }
+
+    ~SrLifecycleCallGuard()
+    {
+        if (acquired)
+        {
+            std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+            --g_active_sync_calls;
+            if (g_active_sync_calls == 0)
+            {
+                g_lifecycle_cv.notify_all();
+            }
+        }
+    }
+
+    SrLifecycleCallGuard(const SrLifecycleCallGuard&) = delete;
+    SrLifecycleCallGuard& operator=(const SrLifecycleCallGuard&) = delete;
+};
+
+static const char* sr_proc_error_to_code(int proc_err)
+{
+    switch (proc_err)
+    {
+    case SR_PROC_OK:
+        return "ok";
+    case SR_PROC_ERR_OOM:
+    case SR_PROC_ERR_VK_OUT_OF_HOST_MEMORY:
+        return "oom";
+    case SR_PROC_ERR_VK_DEVICE_LOST:
+        return "device_lost";
+    default:
+        return "model_error";
+    }
+}
+
 static TaskQueue Todecode;
 static TaskQueue Toproc;
 static TaskQueue Toencode;
@@ -104,29 +170,109 @@ static void insert_shared_model(int modelKey, const std::shared_ptr<const SuperR
     SharedModels[modelKey] = entry;
 }
 
-static void clear_shared_models()
+static void clear_shared_models_locked()
 {
-    std::lock_guard<std::mutex> lock(g_load_model);
     SharedModels.clear();
     SharedModelsLru.clear();
 }
 
+static void clear_shared_models()
+{
+    std::lock_guard<std::mutex> lock(g_load_model);
+    clear_shared_models_locked();
+}
 
-static int GpuId;
+
+static int GpuId = 0;
 static int TotalJobsProc = 0;
 static int TotalJobsDecode = 0;
 static int TotalJobsEncode = 0;
 static int NumThreads = 1;          // cpu threads
 static std::atomic<int> AutoTaskId(1);
 
-static int GlobalWebpQuality = 100;
+static std::atomic<int> GlobalWebpQuality(100);
 static int RealcuganSyncgap = 1;
-static bool GlobalAutoTransform = true;
+static std::atomic<bool> GlobalAutoTransform(true);
 
-static bool IsDebug = false;
+static std::atomic<bool> IsDebug(false);
 
 SrChar GlobalModelPath[1024] = {0};
 SrChar DefaultModelPath[1024] = {0};
+
+static size_t sr_get_path_size_locked()
+{
+#if _WIN32
+    return wcslen(GlobalModelPath);
+#else
+    return strlen(GlobalModelPath);
+#endif
+}
+
+static void sr_clear_queues_internal()
+{
+    Toencode.clear();
+    Toproc.clear();
+    Todecode.clear();
+    Tosave.clear();
+}
+
+static void sr_finalize_stop()
+{
+    {
+        std::unique_lock<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_cv.wait(lock, []() { return g_active_sync_calls == 0; });
+    }
+
+    for (size_t i = 0; i < OtherThreads.size(); i++)
+    {
+        if (OtherThreads[i])
+        {
+            OtherThreads[i]->join();
+            delete OtherThreads[i];
+        }
+    }
+    OtherThreads.clear();
+
+    for (size_t i = 0; i < ProcThreads.size(); i++)
+    {
+        if (ProcThreads[i])
+        {
+            ProcThreads[i]->join();
+            delete ProcThreads[i];
+        }
+    }
+    ProcThreads.clear();
+
+    {
+        std::lock_guard<std::mutex> lock(g_load_model);
+        clear_shared_models_locked();
+        RegisteredModels.erase(
+            std::remove_if(
+                RegisteredModels.begin(),
+                RegisteredModels.end(),
+                [](const SrModelInfo& info) { return !info.isBuiltin; }),
+            RegisteredModels.end());
+    }
+
+    sr_clear_queues_internal();
+    TotalJobsDecode = 0;
+    TotalJobsProc = 0;
+    TotalJobsEncode = 0;
+    g_sync_only_mode = false;
+
+    if (g_gpu_instance_created)
+    {
+        ncnn::destroy_gpu_instance();
+        g_gpu_instance_created = false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_state = SrLifecycleState::UNINIT;
+        g_lifecycle_transitioning = false;
+    }
+    g_lifecycle_cv.notify_all();
+}
 
 
 
@@ -179,6 +325,7 @@ static void sr_fill_task_result(Task& v, SrTaskResult& result, bool preserve_fil
         result.channels = 0;
         result.tick = 0;
         result.err = v.err;
+        result.errorCode = (!v.err_code.empty() && v.err_code != "ok") ? v.err_code : "io_error";
         sr_set_error(v.err.c_str());
         return;
     }
@@ -189,10 +336,17 @@ static void sr_fill_task_result(Task& v, SrTaskResult& result, bool preserve_fil
     result.bitDepth = v.bitDepth;
     result.tick = v.all_tick;
     result.err.clear();
+    result.errorCode = "ok";
 }
 
 int sr_getData2(SrTaskResult& result, unsigned int timeout)
 {
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+    {
+        sr_set_error("sr_vulkan not init");
+        return -1;
+    }
     Task v;
 
     Tosave.get(v, timeout);
@@ -240,7 +394,7 @@ static bool is_valid_model_index(int modelIndex)
         return false;
     std::lock_guard<std::mutex> lock(g_load_model);
     ensure_builtin_models_registered_locked();
-    return modelKey < static_cast<int>(RegisteredModels.size());
+    return modelKey < static_cast<int>(RegisteredModels.size()) && !RegisteredModels[modelKey].isRemoved;
 }
 
 void* sr_decode(void* args)
@@ -261,6 +415,7 @@ void* sr_decode(void* args)
                 v.fileDate = NULL;
             }
             v.err = "invalid model index";
+            v.err_code = "model_error";
             v.isSuc = false;
             Tosave.put(v);
             continue;
@@ -297,6 +452,9 @@ void* sr_decode(void* args)
         }
         else
         {
+            if (v.err.empty())
+                v.err = "decode pictrue error";
+            v.err_code = "io_error";
             v.isSuc = false;
             Tosave.put(v);
         }
@@ -340,6 +498,7 @@ void* sr_encode(void* args)
             {
                 v.err = err;
             }
+            v.err_code = "io_error";
             v.isSuc = false; 
             Tosave.put(v);
         }
@@ -405,6 +564,7 @@ static bool sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
             v.clear_out_image();
             v.clear_in_image();
             v.err = "failed to allocate output buffer";
+            v.err_code = "oom";
             sr_set_error(v.err.c_str());
             v.isSuc = false;
             v.update_proc_ms(start);
@@ -425,6 +585,7 @@ static bool sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = sr_format_process_error(ret, GpuId);
+                    v.err_code = sr_proc_error_to_code(ret);
                     sr_set_error(v.err.c_str());
                     v.isSuc = false;
                     v.update_proc_ms(start);
@@ -440,6 +601,7 @@ static bool sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = "failed to allocate intermediate buffer";
+                    v.err_code = "oom";
                     sr_set_error(v.err.c_str());
                     v.isSuc = false;
                     v.update_proc_ms(start);
@@ -455,6 +617,7 @@ static bool sr_run_inference(Task &v, const SuperResolution* waifu2x, bool tta_m
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = sr_format_process_error(ret, GpuId);
+                    v.err_code = sr_proc_error_to_code(ret);
                     sr_set_error(v.err.c_str());
                     v.isSuc = false;
                     v.update_proc_ms(start);
@@ -512,6 +675,7 @@ void* sr_proc(void* args)
         if (sts < 0 || !waifu2x)
         {
             v.err = sr_get_error();
+            v.err_code = "model_error";
             v.isSuc = false;
             Tosave.put(v);
             continue;
@@ -526,30 +690,8 @@ void* sr_proc(void* args)
 
 void* sr_to_stop(void* args)
 {
-    for (size_t i = 0; i < OtherThreads.size(); i++)
-    {
-        if (OtherThreads[i])
-        {
-            OtherThreads[i]->join();
-            delete OtherThreads[i];
-        }
-    }
-    OtherThreads.clear();
-
-    for (size_t i = 0; i < ProcThreads.size(); i++)
-    {
-        if (ProcThreads[i])
-        {
-            ProcThreads[i]->join();
-            delete ProcThreads[i];
-        }
-    }
-    ProcThreads.clear();
-
-    clear_shared_models();
-
-    sr_clear();
-    ncnn::destroy_gpu_instance();
+    (void)args;
+    sr_finalize_stop();
     return 0;
 }
 
@@ -636,7 +778,7 @@ static void sr_resolve_model_paths(const SrModelInfo& info, SrPath& paramPath, S
 #if _WIN32
     std::wstring wdir = utf8_to_wstring(info.modelDir);
     std::wstring wfile = utf8_to_wstring(info.fileName);
-    std::wstring baseDir = (sr_get_path_size() > 0) ? std::wstring(GlobalModelPath) : std::wstring(DefaultModelPath);
+    std::wstring baseDir = (sr_get_path_size_locked() > 0) ? std::wstring(GlobalModelPath) : std::wstring(DefaultModelPath);
     std::wstring fullDir;
     bool isAbs = (!wdir.empty() && ((wdir.size() >= 2 && wdir[1] == L':') || wdir[0] == L'/' || wdir[0] == L'\\'));
     if (wdir.empty())
@@ -654,7 +796,7 @@ static void sr_resolve_model_paths(const SrModelInfo& info, SrPath& paramPath, S
     paramPath = fullDir.empty() ? (wfile + L".param") : (fullDir + L"/" + wfile + L".param");
     binPath = fullDir.empty() ? (wfile + L".bin") : (fullDir + L"/" + wfile + L".bin");
 #else
-    std::string baseDir = (sr_get_path_size() > 0) ? std::string(GlobalModelPath) : std::string(DefaultModelPath);
+    std::string baseDir = (sr_get_path_size_locked() > 0) ? std::string(GlobalModelPath) : std::string(DefaultModelPath);
     std::string fullDir;
     bool isAbs = (!info.modelDir.empty() && info.modelDir[0] == '/');
     if (info.modelDir.empty())
@@ -691,6 +833,8 @@ static int sr_register_model_locked(
     for (size_t i = 0; i < RegisteredModels.size(); ++i)
     {
         SrModelInfo& existing = RegisteredModels[i];
+        if (existing.isRemoved || existing.isBuiltin != isBuiltin)
+            continue;
         if (existing.name == nameStr && existing.modelDir == dirStr)
         {
             bool changed = (existing.fileName != fileStr
@@ -737,7 +881,7 @@ static int sr_find_model_index_by_name_locked(const char* name)
         return -1;
     for (size_t i = 0; i < RegisteredModels.size(); ++i)
     {
-        if (RegisteredModels[i].name == name)
+        if (!RegisteredModels[i].isRemoved && RegisteredModels[i].name == name)
             return RegisteredModels[i].index;
     }
     return -1;
@@ -802,7 +946,7 @@ static bool sr_model_needs_color_detect(int initModel)
         return false;
     std::lock_guard<std::mutex> lock(g_load_model);
     ensure_builtin_models_registered_locked();
-    if (modelKey >= static_cast<int>(RegisteredModels.size()))
+    if (modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
         return false;
     const SrModelInfo& info = RegisteredModels[modelKey];
     return info.colorTargetModelIndex > 0 || info.grayTargetModelIndex > 0;
@@ -884,7 +1028,7 @@ static int sr_resolve_model_index_locked(int initModel, int inHeight, bool isGra
     for (int depth = 0; depth < 4; ++depth)
     {
         int modelKey = sr_model_index_to_key(curIndex);
-        if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()))
+        if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
             return curIndex;
 
         const SrModelInfo& info = RegisteredModels[modelKey];
@@ -1155,11 +1299,51 @@ int sr_register_model(
     return sr_register_model_locked(modelName, modelDir, scale, prepadding, engine, noise, fileName, isBuiltin);
 }
 
+int sr_unregister_model(int modelIndex)
+{
+    int modelKey = sr_model_index_to_key(modelIndex);
+    if (modelKey < 0)
+    {
+        sr_set_error("invalid model index");
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(g_load_model);
+    ensure_builtin_models_registered_locked();
+    if (modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
+    {
+        sr_set_error("invalid model index");
+        return -1;
+    }
+    if (RegisteredModels[modelKey].isBuiltin)
+    {
+        sr_set_error("cannot unregister builtin model");
+        return -1;
+    }
+    RegisteredModels[modelKey].isRemoved = true;
+    auto cached = SharedModels.find(modelKey);
+    if (cached != SharedModels.end())
+    {
+        SharedModelsLru.erase(cached->second.lruIt);
+        SharedModels.erase(cached);
+    }
+    return 0;
+}
+
 std::vector<SrModelInfo> sr_get_model_list()
 {
     std::lock_guard<std::mutex> lock(g_load_model);
     ensure_builtin_models_registered_locked();
-    return RegisteredModels;
+    std::vector<SrModelInfo> active;
+    active.reserve(RegisteredModels.size());
+    for (size_t i = 0; i < RegisteredModels.size(); ++i)
+    {
+        if (!RegisteredModels[i].isRemoved)
+        {
+            active.push_back(RegisteredModels[i]);
+        }
+    }
+    return active;
 }
 
 std::string sr_get_model_name(int initModel)
@@ -1169,7 +1353,7 @@ std::string sr_get_model_name(int initModel)
         return std::string();
     std::lock_guard<std::mutex> lock(g_load_model);
     ensure_builtin_models_registered_locked();
-    if (modelKey < static_cast<int>(RegisteredModels.size()))
+    if (modelKey < static_cast<int>(RegisteredModels.size()) && !RegisteredModels[modelKey].isRemoved)
     {
         if (sr_is_tta_model_index(initModel))
         {
@@ -1189,26 +1373,109 @@ int sr_resolve_model_index(int initModel, int inHeight, bool isGrayscale)
     return sr_resolve_model_index_locked(initModel, inHeight, isGrayscale);
 }
 
+SrLifecycleState sr_get_lifecycle_state()
+{
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    return g_lifecycle_state;
+}
+
+bool sr_is_init()
+{
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    return g_lifecycle_state == SrLifecycleState::INITED || g_lifecycle_state == SrLifecycleState::READY;
+}
+
+bool sr_is_init_set()
+{
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    return g_lifecycle_state == SrLifecycleState::READY;
+}
+
+int sr_get_gpu_info(std::vector<std::string>& outNames)
+{
+    SrLifecycleCallGuard guard(false);
+    if (!guard.acquired)
+    {
+        return -1;
+    }
+    int gpu_count = ncnn::get_gpu_count();
+    outNames.clear();
+    if (gpu_count > 0)
+    {
+        outNames.reserve(static_cast<size_t>(gpu_count));
+        for (int i = 0; i < gpu_count; ++i)
+        {
+            const char* name = ncnn::get_gpu_info(i).device_name();
+            outNames.push_back(name ? name : "");
+        }
+    }
+    return 0;
+}
+
+int sr_get_gpu_core_num(int gpuId)
+{
+    SrLifecycleCallGuard guard(false);
+    if (!guard.acquired)
+    {
+        return 0;
+    }
+    int gpu_count = ncnn::get_gpu_count();
+    if (gpu_count <= 0 || gpuId < 0 || gpuId >= gpu_count)
+    {
+        return 0;
+    }
+    return ncnn::get_gpu_info(gpuId).compute_queue_count();
+}
+
+int sr_get_cpu_core_num()
+{
+    SrLifecycleCallGuard guard(false);
+    if (!guard.acquired)
+    {
+        return 0;
+    }
+    return ncnn::get_cpu_count();
+}
+
 int sr_init()
 {
+    {
+        std::unique_lock<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_cv.wait(lock, []() {
+            return !g_lifecycle_transitioning && g_lifecycle_state != SrLifecycleState::STOPPING;
+        });
+        if (g_lifecycle_state == SrLifecycleState::INITED || g_lifecycle_state == SrLifecycleState::READY)
+        {
+            return 0;
+        }
+        g_lifecycle_transitioning = true;
+    }
+
 #if _WIN32
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
 #endif
     IsExitFlag = false;
-    return ncnn::create_gpu_instance();
+    int sts = ncnn::create_gpu_instance();
+    g_gpu_instance_created = (sts == 0);
+
+    {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_state = SrLifecycleState::INITED;
+        g_lifecycle_transitioning = false;
+    }
+    g_lifecycle_cv.notify_all();
+    return sts;
 }
 
 int sr_get_path_size()
 {
-#if _WIN32
-    return wcslen(GlobalModelPath);
-#else
-    return strlen(GlobalModelPath);
-#endif
+    std::lock_guard<std::mutex> lock(g_load_model);
+    return static_cast<int>(sr_get_path_size_locked());
 }
 
 int sr_init_default_path(const SrChar* modelPath2)
 {
+    std::lock_guard<std::mutex> lock(g_load_model);
 #if _WIN32
     if (modelPath2)
     {
@@ -1229,48 +1496,90 @@ int sr_init_default_path(const SrChar* modelPath2)
 
 int sr_init_path(const SrChar* modelPath2)
 {
+    std::lock_guard<std::mutex> lock(g_load_model);
 #if _WIN32
     if (modelPath2)
     {
-        memset(GlobalModelPath, 0, sizeof(GlobalModelPath));
-        wcsncpy(GlobalModelPath, modelPath2, 1023);
-        GlobalModelPath[1023] = L'\0';
+        SrChar nextPath[1024] = {0};
+        wcsncpy(nextPath, modelPath2, 1023);
+        nextPath[1023] = L'\0';
+        if (wcscmp(GlobalModelPath, nextPath) != 0)
+        {
+            memcpy(GlobalModelPath, nextPath, sizeof(GlobalModelPath));
+            clear_shared_models_locked();
+        }
     }
 #else
     if (modelPath2)
     {
-        memset(GlobalModelPath, 0, sizeof(GlobalModelPath));
-        strncpy(GlobalModelPath, modelPath2, 1023);
-        GlobalModelPath[1023] = '\0';
+        SrChar nextPath[1024] = {0};
+        strncpy(nextPath, modelPath2, 1023);
+        nextPath[1023] = '\0';
+        if (strcmp(GlobalModelPath, nextPath) != 0)
+        {
+            memcpy(GlobalModelPath, nextPath, sizeof(GlobalModelPath));
+            clear_shared_models_locked();
+        }
     }
 #endif
     return 0;
 }
 
 int sr_set_thread_num(int decodeThreadNum, int procThreadNum, int encodeThreadNum) {
-    if (decodeThreadNum < 0 || decodeThreadNum > 128 || procThreadNum < 0 || procThreadNum > 128 || encodeThreadNum < 0 || encodeThreadNum > 128) 
-    { 
+    if (decodeThreadNum < 0 || decodeThreadNum > 128 || procThreadNum < 0 || procThreadNum > 128 || encodeThreadNum < 0 || encodeThreadNum > 128)
+    {
         sr_set_error("invalid thread num params");
-        return -1; 
-    };
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    if (g_lifecycle_transitioning || g_lifecycle_state != SrLifecycleState::INITED)
+    {
+        sr_set_error("invalid lifecycle state for setThreadNum");
+        return -1;
+    }
     TotalJobsProc = procThreadNum;
     TotalJobsDecode = decodeThreadNum;
     TotalJobsEncode = encodeThreadNum;
+    g_sync_only_mode = (decodeThreadNum == 0 && procThreadNum == 0 && encodeThreadNum == 0);
     return 0;
 }
 
 
 int sr_init_set(int gpuId2, int cpuNum)
 {
-    if (cpuNum < 0 || cpuNum > 128) 
-    { 
+    if (cpuNum < 0 || cpuNum > 128)
+    {
         sr_set_error("invalid cpu num params");
-        return -1; 
+        return -1;
+    }
+
+    bool syncOnly = false;
+    {
+        std::unique_lock<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_cv.wait(lock, []() { return !g_lifecycle_transitioning; });
+        if (g_lifecycle_state == SrLifecycleState::READY)
+        {
+            return 0;
+        }
+        if (g_lifecycle_state != SrLifecycleState::INITED)
+        {
+            sr_set_error("sr_vulkan not init");
+            return -1;
+        }
+        g_lifecycle_transitioning = true;
+        syncOnly = g_sync_only_mode;
+    }
+
+    auto rollbackTransition = []() {
+        {
+            std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+            g_lifecycle_transitioning = false;
+        }
+        g_lifecycle_cv.notify_all();
     };
 
     int jobs_proc = cpuNum;
 
-    //if (gpuId2 == 0) gpuId2 = ncnn::get_default_gpu_index();
     int cpu_count = std::max(1, ncnn::get_cpu_count());
     int gpu_count = ncnn::get_gpu_count();
     if (gpu_count == 0) gpuId2 = -1;
@@ -1278,25 +1587,32 @@ int sr_init_set(int gpuId2, int cpuNum)
     if (gpuId2 < -1 || gpuId2 >= gpu_count)
     {
         sr_set_error("invalid gpu device index params");
+        rollbackTransition();
         return -1;
     }
-    
-    // std::signal(SIGINT, signal_handler);
 
-    if (TotalJobsDecode <= 0) { TotalJobsDecode = 1; }
-    if (TotalJobsEncode <= 0) { TotalJobsEncode = 1; }
+    if (syncOnly)
+    {
+        TotalJobsDecode = 0;
+        TotalJobsProc = 0;
+        TotalJobsEncode = 0;
+    }
+    else
+    {
+        if (TotalJobsDecode <= 0) { TotalJobsDecode = 1; }
+        if (TotalJobsEncode <= 0) { TotalJobsEncode = 1; }
+        if (TotalJobsProc <= 0) { TotalJobsProc = 1; }
+    }
 
     if (gpuId2 == -1)
     {
         jobs_proc = std::min(jobs_proc, cpu_count);
         if (jobs_proc <= 0) { jobs_proc = std::max(1, cpu_count / 2); }
         NumThreads = jobs_proc;
-        if (TotalJobsProc <= 0) { TotalJobsProc = 1; }
     }
     else
     {
-        int gpu_queue_count = ncnn::get_gpu_info(gpuId2).compute_queue_count();
-        if (TotalJobsProc <= 0) { TotalJobsProc = 1; }
+        (void)ncnn::get_gpu_info(gpuId2).compute_queue_count();
         NumThreads = 1;
     }
     sr_init_builtin_models();
@@ -1307,10 +1623,9 @@ int sr_init_set(int gpuId2, int cpuNum)
     GpuId = gpuId2;
     clear_shared_models();
 
-    // waifu2x proc
-    ProcThreads.resize(TotalJobsProc);
+    if (!syncOnly)
     {
-
+        ProcThreads.resize(TotalJobsProc);
         for (int j = 0; j < TotalJobsDecode; j++)
         {
             ncnn::Thread* save_thread = new ncnn::Thread(sr_decode);
@@ -1330,7 +1645,13 @@ int sr_init_set(int gpuId2, int cpuNum)
             ProcThreads[total_jobs_proc_id++] = new ncnn::Thread(sr_proc, (void*)ltp);
         }
     }
-    //sr_printf(stdout, "init success, threadNum:%d\n", TotalJobsProc);
+
+    {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_state = SrLifecycleState::READY;
+        g_lifecycle_transitioning = false;
+    }
+    g_lifecycle_cv.notify_all();
     return 0;
 }
 
@@ -1349,7 +1670,7 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
     int modelKey = sr_model_index_to_key(initModel);
     bool tta = sr_is_tta_model_index(initModel);
 
-    if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()))
+    if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
     {
         sr_set_error("invalid model index");
         return SrError::NotModel;
@@ -1443,6 +1764,21 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
 
 int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize)
 {
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+    {
+        if (data)
+            free((void*)data);
+        sr_set_error("sr_vulkan not init");
+        return -1;
+    }
+    if (g_sync_only_mode)
+    {
+        if (data)
+            free((void*)data);
+        sr_set_error("async queue threads disabled");
+        return -1;
+    }
     Task v;
     AutoTaskId ++;
     v.id = AutoTaskId;
@@ -1454,8 +1790,8 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     v.toW = toW;
     v.scale = scale;
     v.tileSize = tileSize;
-    v.webp_quality = GlobalWebpQuality;
-    v.auto_transfom = GlobalAutoTransform;
+    v.webp_quality = GlobalWebpQuality.load();
+    v.auto_transfom = GlobalAutoTransform.load();
     if ((toH <= 0 || toW <= 0) && scale <= 0)
     {
         if (v.fileDate)
@@ -1487,6 +1823,12 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
 
 int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result)
 {
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+    {
+        sr_set_error("sr_vulkan not init");
+        return -1;
+    }
     if ((toH <= 0 || toW <= 0) && scale <= 0)
     {
         sr_set_error("invalid scale params");
@@ -1513,13 +1855,14 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     v.toW = toW;
     v.scale = scale;
     v.tileSize = tileSize;
-    v.webp_quality = GlobalWebpQuality;
-    v.auto_transfom = GlobalAutoTransform;
+    v.webp_quality = GlobalWebpQuality.load();
+    v.auto_transfom = GlobalAutoTransform.load();
     v.save_format = saveFormat;
 
     if (!is_valid_model_index(v.modelIndex))
     {
         v.err = "invalid model index";
+        v.err_code = "model_error";
         v.isSuc = false;
         sr_fill_task_result(v, result, true);
         return 1;
@@ -1535,6 +1878,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     {
         if (v.err.empty())
             v.err = "decode pictrue error";
+        v.err_code = "io_error";
         v.isSuc = false;
         v.update_all_ms();
         sr_fill_task_result(v, result, true);
@@ -1580,6 +1924,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
         if (sts < 0 || !waifu2x)
         {
             v.err = sr_get_error();
+            v.err_code = "model_error";
             v.isSuc = false;
             v.update_all_ms();
             sr_fill_task_result(v, result, true);
@@ -1614,6 +1959,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
             v.err = err;
         if (v.err.empty())
             v.err = "encode pictrue error";
+        v.err_code = "io_error";
         v.isSuc = false;
     }
     sr_fill_task_result(v, result, true);
@@ -1622,6 +1968,12 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
 
 int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result)
 {
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+    {
+        sr_set_error("sr_vulkan not init");
+        return -1;
+    }
     if (!data || width <= 0 || height <= 0)
     {
         sr_set_error("invalid raw image dimensions");
@@ -1677,6 +2029,7 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
     if (!is_valid_model_index(v.modelIndex))
     {
         v.err = "invalid model index";
+        v.err_code = "model_error";
         v.isSuc = false;
         sr_fill_task_result(v, result, true);
         return 1;
@@ -1688,6 +2041,7 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
     {
         delete inMat;
         v.err = "out of memory allocating raw input";
+        v.err_code = "oom";
         v.isSuc = false;
         sr_fill_task_result(v, result, true);
         return 1;
@@ -1727,6 +2081,7 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
         if (sts < 0 || !waifu2x)
         {
             v.err = sr_get_error();
+            v.err_code = "model_error";
             v.isSuc = false;
             v.update_all_ms();
             sr_fill_task_result(v, result, true);
@@ -1770,16 +2125,19 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
             else
             {
                 v.err = "out of memory allocating raw output";
+                v.err_code = "oom";
             }
         }
         else
         {
             v.err = "raw output size overflow";
+            v.err_code = "oom";
         }
     }
     else
     {
         v.err = "raw inference produced empty output";
+        v.err_code = "model_error";
     }
 
     v.clear_out_image();
@@ -1802,7 +2160,7 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
     return 1;
 }
 
-int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result)
+int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride)
 {
     std::string saveFormat;
     if (format)
@@ -1822,8 +2180,8 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     v.modelIndex = -1;
     v.toH = toH;
     v.toW = toW;
-    v.webp_quality = GlobalWebpQuality;
-    v.auto_transfom = GlobalAutoTransform;
+    v.webp_quality = GlobalWebpQuality.load();
+    v.auto_transfom = (autoTransformOverride < 0) ? GlobalAutoTransform.load() : (autoTransformOverride != 0);
     v.save_format = saveFormat;
 
     struct timespec decodeStart;
@@ -1836,6 +2194,7 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     {
         if (v.err.empty())
             v.err = "decode pictrue error";
+        v.err_code = "io_error";
         v.isSuc = false;
         v.update_all_ms();
         sr_fill_task_result(v, result, true);
@@ -1871,17 +2230,159 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
             v.err = err;
         if (v.err.empty())
             v.err = "encode pictrue error";
+        v.err_code = "io_error";
         v.isSuc = false;
     }
     sr_fill_task_result(v, result, true);
     return 1;
 }
 
-int sr_stop()
+int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result)
 {
-    sr_clear();
+    result = SrDecodeRawResult();
+    if (!data || size == 0)
     {
+        result.err = "invalid data";
+        result.isSuc = false;
+        return 1;
+    }
+
+    Task v;
+    v.id = 1;
+    v.fileDate = const_cast<unsigned char*>(data);
+    v.fileSize = static_cast<int>(size);
+    v.callBack = 0;
+    v.modelIndex = -1;
+    v.auto_transfom = (autoTransformOverride < 0) ? GlobalAutoTransform.load() : (autoTransformOverride != 0);
+
+    bool isSuc = to_load(v);
+    v.fileDate = NULL;
+
+    if (!isSuc || v.inImage.empty() || !v.inImage.front() || v.inImage.front()->empty())
+    {
+        result.err = v.err.empty() ? "decode image error" : v.err;
+        result.isSuc = false;
+        v.clear_in_image();
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    // Keep only the first frame for raw preview decode
+    ncnn::Mat* first = v.inImage.front();
+    v.inImage.pop_front();
+    v.clear_in_image();
+    v.outImage.push_back(first);
+
+    const int origW = first->w;
+    const int origH = first->h;
+    const int origBitDepth = sr_is_16bit_mat(*first) ? 16 : (v.bitDepth > 0 ? v.bitDepth : 8);
+    const std::string detectedFormat = v.load_format;
+
+    if (maxEdge > 0)
+    {
+        const int maxDim = std::max(origW, origH);
+        if (maxDim > maxEdge)
+        {
+            if (origW >= origH)
+            {
+                v.toW = static_cast<unsigned long>(maxEdge);
+                v.toH = static_cast<unsigned long>(std::max(1, static_cast<int>(std::lround(static_cast<double>(origH) * static_cast<double>(maxEdge) / static_cast<double>(origW)))));
+            }
+            else
+            {
+                v.toH = static_cast<unsigned long>(maxEdge);
+                v.toW = static_cast<unsigned long>(std::max(1, static_cast<int>(std::lround(static_cast<double>(origW) * static_cast<double>(maxEdge) / static_cast<double>(origH)))));
+            }
+            check_to_resize(v);
+        }
+    }
+
+    if (!ensure_8bit_outimage(v) || v.outImage.empty() || !v.outImage.front() || v.outImage.front()->empty())
+    {
+        result.err = "failed to convert decoded image to 8-bit";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    ncnn::Mat* outMat = v.outImage.front();
+    const int outW = outMat->w;
+    const int outH = outMat->h;
+    const int outC = outMat->elempack;
+    if (outW <= 0 || outH <= 0 || (outC != 3 && outC != 4))
+    {
+        result.err = "unsupported decoded channel count";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    const size_t pixels = static_cast<size_t>(outW) * static_cast<size_t>(outH);
+    if (static_cast<size_t>(outH) > SIZE_MAX / static_cast<size_t>(outW) ||
+        pixels > SIZE_MAX / static_cast<size_t>(outC))
+    {
+        result.err = "decoded raw image size overflow";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    const size_t outBytes = pixels * static_cast<size_t>(outC);
+    void* outBuf = malloc(outBytes);
+    if (!outBuf)
+    {
+        result.err = "out of memory allocating decoded raw buffer";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    std::memcpy(outBuf, outMat->data, outBytes);
+    v.clear_out_image();
+    v.iccProfile.clear();
+
+    result.data = outBuf;
+    result.dataSize = outBytes;
+    result.width = outW;
+    result.height = outH;
+    result.channels = outC;
+    result.origWidth = origW;
+    result.origHeight = origH;
+    result.bitDepth = origBitDepth;
+    result.format = detectedFormat;
+    result.err.clear();
+    result.isSuc = true;
+    return 1;
+}
+
+int sr_stop(bool wait)
+{
+    {
+        std::unique_lock<std::mutex> lock(g_lifecycle_mutex);
+        g_lifecycle_cv.wait(lock, []() { return !g_lifecycle_transitioning; });
+        if (g_lifecycle_state == SrLifecycleState::UNINIT)
+        {
+            return 0;
+        }
+        if (g_lifecycle_state == SrLifecycleState::STOPPING)
+        {
+            if (wait)
+            {
+                g_lifecycle_cv.wait(lock, []() { return g_lifecycle_state == SrLifecycleState::UNINIT; });
+            }
+            return 0;
+        }
+        g_lifecycle_state = SrLifecycleState::STOPPING;
         IsExitFlag = true;
+    }
+
+    sr_clear_queues_internal();
+    {
         Task end;
         end.id = -233;
         for (int i = 0; i < TotalJobsDecode; i++)
@@ -1901,42 +2402,56 @@ int sr_stop()
         Tosave.broadcast();
         Toencode.broadcast();
         Todecode.broadcast();
-        //ncnn::Thread t = ncnn::Thread(sr_to_stop);
+    }
+
+    if (wait)
+    {
+        sr_finalize_stop();
+    }
+    else
+    {
         std::thread(sr_to_stop, nullptr).detach();
     }
     return 0;
 }
 
 int sr_clear()
-{   
-    Toencode.clear();
-    Toproc.clear();
-    Todecode.clear();
-    Tosave.clear();
+{
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+    {
+        return 0;
+    }
+    sr_clear_queues_internal();
     return 0;
 }
 
 int sr_set_debug(bool isdebug)
 {
-    IsDebug = isdebug;
+    IsDebug.store(isdebug);
     return 0;
 }
 
 int sr_set_webp_quality(int webp_quality)
 {
-    GlobalWebpQuality = webp_quality;
+    GlobalWebpQuality.store(webp_quality);
     return 0;
 }
 
 int sr_set_auto_transform(bool isAutoTransform)
 {
-    GlobalAutoTransform = isAutoTransform;
+    GlobalAutoTransform.store(isAutoTransform);
     return 0;
 }
 
 int sr_set_realcugan_syncgap(int syncgap)
 {
-    RealcuganSyncgap = syncgap;
+    std::lock_guard<std::mutex> lock(g_load_model);
+    if (RealcuganSyncgap != syncgap)
+    {
+        RealcuganSyncgap = syncgap;
+        clear_shared_models_locked();
+    }
     return 0;
 }
 
@@ -1958,6 +2473,9 @@ int sr_get_model_cache_size()
 
 int sr_remove_wait(std::set<int>& taskIds)
 {
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+        return 0;
     Todecode.remove(taskIds);
     Toproc.remove(taskIds);
     return 0;
@@ -1965,6 +2483,9 @@ int sr_remove_wait(std::set<int>& taskIds)
 
 int sr_remove(std::set<int> &taskIds)
 {
+    SrLifecycleCallGuard guard(true);
+    if (!guard.acquired)
+        return 0;
     Toencode.remove(taskIds);
     Toproc.remove(taskIds);
     Todecode.remove(taskIds);
@@ -1974,7 +2495,7 @@ int sr_remove(std::set<int> &taskIds)
 
 int sr_printf(void* p, const char* fmt, ...)
 {
-    if (IsDebug) {
+    if (IsDebug.load()) {
         FILE* f = (FILE*)p;
         va_list vargs;
         int result;
@@ -1983,12 +2504,12 @@ int sr_printf(void* p, const char* fmt, ...)
         va_end(vargs);
         return result;
     }
-        return 0;
+    return 0;
 }
 
 int sr_printf(void* p, const wchar_t* fmt, ...)
 {
-    if (IsDebug) {
+    if (IsDebug.load()) {
         FILE* f = (FILE*)p;
         va_list vargs;
         int result;

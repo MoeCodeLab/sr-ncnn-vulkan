@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <algorithm>
 #include <queue>
 #include <vector>
@@ -33,7 +34,15 @@ typedef wchar_t SrChar;
 typedef char SrChar;
 #endif
 
-static std::atomic<bool> IsExitFlag(false);
+extern std::atomic<bool> IsExitFlag;
+
+enum class SrLifecycleState : int
+{
+    UNINIT = 0,
+    INITED = 1,
+    READY = 2,
+    STOPPING = 3,
+};
 
 enum SrError {
     NotModel = -20,
@@ -51,6 +60,7 @@ public:
     std::string load_format;
     std::string save_format;
     std::string err;
+    std::string err_code = "ok";
     bool isSuc = true;
 
     int callBack = 0;
@@ -285,6 +295,22 @@ struct SrTaskResult
     double procTick = 0;
     double encodeTick = 0;
     std::string err;
+    std::string errorCode = "ok";
+    bool isSuc = false;
+};
+
+struct SrDecodeRawResult
+{
+    void* data = NULL;
+    size_t dataSize = 0;
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    int origWidth = 0;
+    int origHeight = 0;
+    int bitDepth = 0;
+    std::string format;
+    std::string err;
     bool isSuc = false;
 };
 
@@ -293,14 +319,21 @@ int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, 
 int sr_getData2(SrTaskResult& result, unsigned int timeout = 10);
 int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
 int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
-int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result);
+int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride = -1);
+int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result);
+SrLifecycleState sr_get_lifecycle_state();
+bool sr_is_init();
+bool sr_is_init_set();
+int sr_get_gpu_info(std::vector<std::string>& outNames);
+int sr_get_gpu_core_num(int gpuId);
+int sr_get_cpu_core_num();
 int sr_init();
 int sr_set_thread_num(int decodeThreadNum, int procThreadNum, int encodeThreadNum);
 int sr_init_set(int gpuId2, int threadNum);
 int sr_init_path(const SrChar*);
 int sr_init_default_path(const SrChar*);
 int sr_get_path_size();
-int sr_stop();
+int sr_stop(bool wait = false);
 int sr_clear();
 int sr_set_debug(bool);
 int sr_set_webp_quality(int);
@@ -332,6 +365,7 @@ struct SrModelInfo
     int noise = -1;
     int prepadding = -1;
     bool isBuiltin = false;
+    bool isRemoved = false;
     std::vector<SrHeightModelRule> heightRules;
     int colorTargetModelIndex = -1;
     int grayTargetModelIndex = -1;
@@ -349,17 +383,11 @@ int sr_register_model(
     int noise = -1,
     const char* fileName = NULL,
     bool isBuiltin = false);
+int sr_unregister_model(int modelIndex);
 std::vector<SrModelInfo> sr_get_model_list();
 std::string sr_get_model_name(int initModel);
 int sr_resolve_model_index(int initModel, int inHeight, bool isGrayscale = false);
 int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<const SuperResolution>& outModel);
-
-static std::mutex g_mutex;
-static std::mutex g_load_model;
-
-static std::string ErrMsg;
-static std::vector<ncnn::Thread*> ProcThreads;
-static std::vector<ncnn::Thread*> OtherThreads;
 
 class WriteData
 {

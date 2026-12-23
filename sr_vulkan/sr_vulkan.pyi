@@ -290,8 +290,11 @@ MODEL_JANAI_AUTO_ESRGAN_UP4X_TTA: int = ...
 # Type aliases
 _FORMAT = Literal["", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"]
 _ENGINE = Literal["realesrgan", "waifu2x", "realcugan", "realsr"]
+_ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg"]
 # Deprecated: used only by the deprecated ``load()`` tuple interface.
 _LOAD_RESULT = Tuple[Optional[bytes], str, int, float]
+
+HAS_SYNC_STOP: bool
 
 class ModelInfo(TypedDict):
     """Model metadata dictionary returned by ``getModelList()``."""
@@ -305,6 +308,8 @@ class ModelInfo(TypedDict):
     noise: int
     prepadding: int
     isBuiltin: bool
+    isAutoRoute: bool
+    routeTargets: List[str]
 
 class LoadResult(TypedDict):
     """Result dictionary returned by ``load2()``, ``process()``, and ``convert()``."""
@@ -324,10 +329,23 @@ class LoadResult(TypedDict):
     procTick: float
     encodeTick: float
     error: str
+    errorCode: _ERROR_CODE
 
 class RawProcessResult(LoadResult):
     """Result dictionary returned by ``processRaw()``."""
     channels: int
+
+class DecodeRawResult(TypedDict):
+    """Result dictionary returned by ``decodeRaw()``."""
+    data: Optional[bytes]
+    width: int
+    height: int
+    channels: int
+    origWidth: int
+    origHeight: int
+    bitDepth: int
+    format: str
+    error: str
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +420,12 @@ def initSet(gpuId: int, cpuNum: int = 0, noDefaultPath: int = 0) -> int:
         0 on success (or if already initialized), or -1 on error (check ``getLastError()``).
     """
 
-def stop() -> int:
+def stop(wait: bool = False) -> int:
     """Clear all queues, stop worker threads, release ncnn/Vulkan resources, and reset state.
+
+    Args:
+        wait: If True, synchronously wait for all in-flight synchronous calls, worker
+            threads, and Vulkan/GPU teardown to finish before returning (default False).
 
     Returns:
         0.
@@ -539,6 +561,19 @@ def registerModel(
     Returns:
         Registered ``modelIndex`` (odd int >= 1; TTA mode index is ``modelIndex + 1``),
         or -1 on error (check ``getLastError()``).
+    """
+
+
+def unregisterModel(modelIndex: int) -> int:
+    """Unregister a previously registered custom model and evict it from the shared cache.
+
+    Built-in models cannot be unregistered.
+
+    Args:
+        modelIndex: Model index returned by ``registerModel()`` (normal or TTA index).
+
+    Returns:
+        0 on success, or -1 if invalid or built-in (check ``getLastError()``).
     """
 
 
@@ -751,6 +786,7 @@ def convert(
     format: _FORMAT = "",
     width: int = 0,
     height: int = 0,
+    autoTransform: Optional[bool] = None,
 ) -> Optional[LoadResult]:
     """Synchronously convert image format and/or resize an image.
 
@@ -768,10 +804,33 @@ def convert(
             ``width > 0`` and ``height > 0``).
         height: Target output height in pixels (resizing occurs only when both
             ``width > 0`` and ``height > 0``).
+        autoTransform: Optional per-call EXIF orientation override (None uses global setting).
 
     Returns:
         ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on codec error),
         or None on invalid arguments/format (check ``getLastError()``).
+    """
+
+def decodeRaw(
+    data: Union[bytes, bytearray, memoryview],
+    maxEdge: int = 0,
+    autoTransform: Optional[bool] = None,
+) -> DecodeRawResult:
+    """Statelessly decode an image to contiguous 8-bit RGB/RGBA raw pixels.
+
+    Does not require ``init()`` or ``initSet()`` to be called first. Supports all
+    built-in formats (including JXL and 16-bit PNG), applies EXIF auto-orientation,
+    preserves alpha (3 or 4 channels), downscales proportionally when ``maxEdge > 0``,
+    and converts 16-bit inputs to 8-bit raw pixel bytes.
+
+    Args:
+        data: Input image bytes.
+        maxEdge: Optional maximum width/height edge in pixels (``<= 0`` disables downscaling).
+        autoTransform: Optional per-call EXIF orientation override (None uses global setting).
+
+    Returns:
+        ``DecodeRawResult`` dict where ``data`` is contiguous 8-bit RGB/RGBA bytes (or None
+        on decode error) and ``bitDepth`` reports the source bit depth (8 or 16).
     """
 
 def remove(backIds: Iterable[int]) -> Optional[int]:
@@ -821,7 +880,7 @@ def getVersion() -> str:
     Project: https://github.com/moecodelab/sr-ncnn-vulkan
 
     Returns:
-        Version string (e.g. ``"3.0.0"``).
+        Version string (e.g. ``"3.1.0"``).
     """
 
 # eof

@@ -12,12 +12,12 @@ PyInit_sr_vulkan(void)
 static PyObject*
 sr_py_init(PyObject* self, PyObject* args)
 {
-    if (IsInit)
-    {
-        return PyLong_FromLong(0);
-    }
-    int sts = sr_init();
-    IsInit = true;
+    (void)self;
+    (void)args;
+    int sts = 0;
+    PyThreadState* save = PyEval_SaveThread();
+    sts = sr_init();
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(sts);
 }
 
@@ -74,8 +74,13 @@ sr_py_init_package_path(bool as_default)
             PyErr_Clear();
             return -1;
         }
-        sts = as_default ? sr_init_default_path(path) : sr_init_path(path);
+        std::wstring pathCopy(path);
         PyMem_Free(path);
+        Py_DECREF(rel);
+        PyThreadState* save = PyEval_SaveThread();
+        sts = as_default ? sr_init_default_path(pathCopy.c_str()) : sr_init_path(pathCopy.c_str());
+        PyEval_RestoreThread(save);
+        return sts;
     }
 #else
     const char* path = PyUnicode_AsUTF8(rel);
@@ -85,7 +90,12 @@ sr_py_init_package_path(bool as_default)
         PyErr_Clear();
         return -1;
     }
-    sts = as_default ? sr_init_default_path(path) : sr_init_path(path);
+    std::string pathCopy(path);
+    Py_DECREF(rel);
+    PyThreadState* save = PyEval_SaveThread();
+    sts = as_default ? sr_init_default_path(pathCopy.c_str()) : sr_init_path(pathCopy.c_str());
+    PyEval_RestoreThread(save);
+    return sts;
 #endif
     Py_DECREF(rel);
     return sts;
@@ -127,8 +137,7 @@ sr_py_parse_back_ids(PyObject* bufobj, std::set<int>& taskIds)
 static PyObject*
 sr_py_set_thread_num(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInit) return PyLong_FromLong(-1);  
-    if (IsInitSet) return PyLong_FromLong(-1);  
+    if (!sr_is_init() || sr_is_init_set()) return PyLong_FromLong(-1);
     int  decodeNum = 0;
     int  procNum = 0;
     int  encodeNum = 0;
@@ -141,15 +150,17 @@ sr_py_set_thread_num(PyObject* self, PyObject* args, PyObject* kwargs)
         sr_set_error("invalid params");
         return PyLong_FromLong(-2);
     }
+    PyThreadState* save = PyEval_SaveThread();
     sts = sr_set_thread_num(decodeNum, procNum, encodeNum);
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(sts);
 }
 
 static PyObject*
 sr_py_init_set(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInit) return PyLong_FromLong(-1);
-    if (IsInitSet) return PyLong_FromLong(0);
+    if (!sr_is_init()) return PyLong_FromLong(-1);
+    if (sr_is_init_set()) return PyLong_FromLong(0);
     int  gpuId = 0;
     int  cpuNum = 0;
     int  noSetDefaultPath = 0;
@@ -171,8 +182,9 @@ sr_py_init_set(PyObject* self, PyObject* args, PyObject* kwargs)
             return PyLong_FromLong(-1);
         }
     }
+    PyThreadState* save = PyEval_SaveThread();
     sts = sr_init_set(gpuId, cpuNum);
-    if (!sts) IsInitSet = true;
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(sts);
 }
 
@@ -225,7 +237,9 @@ sr_py_set_realcugan_syncgap(PyObject* self, PyObject* args)
         sr_set_error("realcugan syncgap must be in 1..3");
         return PyLong_FromLong(-1);
     }
+    PyThreadState* save = PyEval_SaveThread();
     sr_set_realcugan_syncgap(syncgap);
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(0);
 }
 
@@ -263,11 +277,15 @@ sr_py_get_model_cache_size(PyObject* self, PyObject* args)
 static PyObject*
 sr_py_clear(PyObject* self, PyObject* args)
 {
-    if (!IsInitSet)
+    (void)self;
+    (void)args;
+    if (!sr_is_init_set())
     {
         return PyLong_FromLong(0);
     }
+    PyThreadState* save = PyEval_SaveThread();
     sr_clear();
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(0);
 }
 
@@ -319,14 +337,60 @@ sr_py_get_model_list(PyObject* self, PyObject* args)
     (void)self;
     (void)args;
     std::vector<SrModelInfo> models = sr_get_model_list();
+    std::map<int, std::string> indexToName;
+    for (size_t i = 0; i < models.size(); ++i)
+    {
+        indexToName[models[i].index] = models[i].name;
+    }
+
     PyObject* pyList = PyList_New(static_cast<Py_ssize_t>(models.size()));
     if (!pyList)
         return NULL;
     for (size_t i = 0; i < models.size(); ++i)
     {
         const SrModelInfo& m = models[i];
+        bool isAutoRoute = (!m.heightRules.empty() || m.colorTargetModelIndex > 0 || m.grayTargetModelIndex > 0);
+        std::vector<std::string> targets;
+        std::set<std::string> seen;
+        auto addTarget = [&](int targetIdx) {
+            if (targetIdx <= 0)
+                return;
+            auto it = indexToName.find(targetIdx);
+            if (it != indexToName.end() && seen.insert(it->second).second)
+            {
+                targets.push_back(it->second);
+            }
+        };
+        if (m.colorTargetModelIndex > 0 || m.grayTargetModelIndex > 0)
+        {
+            addTarget(m.colorTargetModelIndex);
+            addTarget(m.grayTargetModelIndex);
+        }
+        for (size_t r = 0; r < m.heightRules.size(); ++r)
+        {
+            addTarget(m.heightRules[r].targetModelIndex);
+        }
+
+        PyObject* pyTargets = PyList_New(static_cast<Py_ssize_t>(targets.size()));
+        if (!pyTargets)
+        {
+            Py_DECREF(pyList);
+            return NULL;
+        }
+        for (size_t t = 0; t < targets.size(); ++t)
+        {
+            PyObject* s = PyUnicode_FromString(targets[t].c_str());
+            if (!s)
+            {
+                Py_DECREF(pyTargets);
+                Py_DECREF(pyList);
+                return NULL;
+            }
+            PyList_SET_ITEM(pyTargets, static_cast<Py_ssize_t>(t), s);
+        }
+
         PyObject* dict = Py_BuildValue(
-            "{s:i,s:i,s:s,s:s,s:s,s:s,s:i,s:i,s:i,s:O}",
+            "{s:i,s:i,s:s,s:s,s:s,s:s,s:i,s:i,s:i,s:O,s:O,s:N}",
             "index", m.index,
             "ttaIndex", m.index + 1,
             "name", m.name.c_str(),
@@ -336,7 +400,9 @@ sr_py_get_model_list(PyObject* self, PyObject* args)
             "scale", m.scale,
             "noise", m.noise,
             "prepadding", m.prepadding,
-            "isBuiltin", m.isBuiltin ? Py_True : Py_False
+            "isBuiltin", m.isBuiltin ? Py_True : Py_False,
+            "isAutoRoute", isAutoRoute ? Py_True : Py_False,
+            "routeTargets", pyTargets
         );
         if (!dict)
         {
@@ -387,6 +453,25 @@ sr_py_register_model(PyObject* self, PyObject* args, PyObject* kwargs)
 }
 
 static PyObject*
+sr_py_unregister_model(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    (void)self;
+    int modelIndex = 0;
+    char* kwarg_names[] = { (char*)"modelIndex", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "i", kwarg_names, &modelIndex))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        return PyLong_FromLong(-1);
+    }
+    int sts = 0;
+    PyThreadState* save = PyEval_SaveThread();
+    sts = sr_unregister_model(modelIndex);
+    PyEval_RestoreThread(save);
+    return PyLong_FromLong(sts);
+}
+
+static PyObject*
 sr_py_set_path(PyObject* self, PyObject* args)
 {
     int sts = 0;
@@ -407,8 +492,11 @@ sr_py_set_path(PyObject* self, PyObject* args)
             sr_set_error("invalid path");
             Py_RETURN_NONE;
         }
-        sts = sr_init_path(modelPath);
+        std::wstring pathCopy(modelPath);
         PyMem_Free(modelPath);
+        PyThreadState* save = PyEval_SaveThread();
+        sts = sr_init_path(pathCopy.c_str());
+        PyEval_RestoreThread(save);
         return PyLong_FromLong(sts);
     }
 #else
@@ -421,7 +509,10 @@ sr_py_set_path(PyObject* self, PyObject* args)
     }
     if (modelPath)
     {
-        sts = sr_init_path(modelPath);
+        std::string pathCopy(modelPath);
+        PyThreadState* save = PyEval_SaveThread();
+        sts = sr_init_path(pathCopy.c_str());
+        PyEval_RestoreThread(save);
         return PyLong_FromLong(sts);
     }
 #endif
@@ -438,7 +529,7 @@ sr_py_set_path(PyObject* self, PyObject* args)
 static PyObject*
 sr_py_remove_wait(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet)
+    if (!sr_is_init_set())
     {
         Py_RETURN_NONE;
     }
@@ -457,14 +548,16 @@ sr_py_remove_wait(PyObject* self, PyObject* args, PyObject* kwargs)
         sr_set_error("invalid backIds");
         Py_RETURN_NONE;
     }
+    PyThreadState* save = PyEval_SaveThread();
     sr_remove_wait(taskIds);
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(0);
 }
 
 static PyObject*
 sr_py_remove(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet)
+    if (!sr_is_init_set())
     {
         Py_RETURN_NONE;
     }
@@ -483,7 +576,9 @@ sr_py_remove(PyObject* self, PyObject* args, PyObject* kwargs)
         sr_set_error("invalid backIds");
         Py_RETURN_NONE;
     }
+    PyThreadState* save = PyEval_SaveThread();
     sr_remove(taskIds);
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(0);
 }
 
@@ -491,7 +586,7 @@ sr_py_remove(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet)
+    if (!sr_is_init_set())
     {
         sr_set_error("sr_vulkan not init");
         return PyLong_FromLong(-1);
@@ -560,7 +655,7 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
     if (include_channels)
     {
         dict = Py_BuildValue(
-            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s}",
+            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s,s:s}",
             "data", (char*)result.out, (Py_ssize_t)result.outSize,
             "format", result.format.c_str(),
             "inFormat", result.inFormat.c_str(),
@@ -577,13 +672,14 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
             "decodeTick", result.decodeTick,
             "procTick", result.procTick,
             "encodeTick", result.encodeTick,
-            "error", result.err.c_str()
+            "error", result.err.c_str(),
+            "errorCode", result.errorCode.c_str()
         );
     }
     else
     {
         dict = Py_BuildValue(
-            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s}",
+            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s,s:s}",
             "data", (char*)result.out, (Py_ssize_t)result.outSize,
             "format", result.format.c_str(),
             "inFormat", result.inFormat.c_str(),
@@ -599,16 +695,34 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
             "decodeTick", result.decodeTick,
             "procTick", result.procTick,
             "encodeTick", result.encodeTick,
-            "error", result.err.c_str()
+            "error", result.err.c_str(),
+            "errorCode", result.errorCode.c_str()
         );
     }
     return dict;
 }
 
 static PyObject*
+sr_build_decode_raw_dict(const SrDecodeRawResult& result)
+{
+    return Py_BuildValue(
+        "{s:y#,s:i,s:i,s:i,s:i,s:i,s:i,s:s,s:s}",
+        "data", (char*)result.data, (Py_ssize_t)result.dataSize,
+        "width", result.width,
+        "height", result.height,
+        "channels", result.channels,
+        "origWidth", result.origWidth,
+        "origHeight", result.origHeight,
+        "bitDepth", result.bitDepth,
+        "format", result.format.c_str(),
+        "error", result.err.c_str()
+    );
+}
+
+static PyObject*
 sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet)
+    if (!sr_is_init_set())
     {
         sr_set_error("sr_vulkan not init");
         Py_RETURN_NONE;
@@ -673,7 +787,7 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet)
+    if (!sr_is_init_set())
     {
         sr_set_error("sr_vulkan not init");
         Py_RETURN_NONE;
@@ -749,13 +863,28 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
     const char* format = "";
     int width = 0;
     int height = 0;
+    PyObject* autoTransformObj = Py_None;
 
-    char* kwarg_names[] = { (char*)"data", (char*)"format", (char*)"width", (char*)"height", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|zii", kwarg_names, &view, &format, &width, &height))
+    char* kwarg_names[] = { (char*)"data", (char*)"format", (char*)"width", (char*)"height", (char*)"autoTransform", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|ziiO", kwarg_names, &view, &format, &width, &height, &autoTransformObj))
     {
         PyErr_Clear();
         sr_set_error("invalid params");
         Py_RETURN_NONE;
+    }
+
+    int autoTransformOverride = -1;
+    if (autoTransformObj && autoTransformObj != Py_None)
+    {
+        int truth = PyObject_IsTrue(autoTransformObj);
+        if (truth < 0)
+        {
+            PyBuffer_Release(&view);
+            PyErr_Clear();
+            sr_set_error("invalid autoTransform");
+            Py_RETURN_NONE;
+        }
+        autoTransformOverride = truth ? 1 : 0;
     }
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
@@ -773,7 +902,8 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
         format,
         static_cast<unsigned long>(width > 0 ? width : 0),
         static_cast<unsigned long>(height > 0 ? height : 0),
-        result
+        result,
+        autoTransformOverride
     );
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
@@ -790,23 +920,87 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
 }
 
 static PyObject*
+sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    (void)self;
+    Py_buffer view;
+    std::memset(&view, 0, sizeof(view));
+    int maxEdge = 0;
+    PyObject* autoTransformObj = Py_None;
+
+    char* kwarg_names[] = { (char*)"data", (char*)"maxEdge", (char*)"autoTransform", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iO", kwarg_names, &view, &maxEdge, &autoTransformObj))
+    {
+        PyErr_Clear();
+        SrDecodeRawResult errRes;
+        errRes.err = "invalid params";
+        sr_set_error(errRes.err.c_str());
+        return sr_build_decode_raw_dict(errRes);
+    }
+
+    int autoTransformOverride = -1;
+    if (autoTransformObj && autoTransformObj != Py_None)
+    {
+        int truth = PyObject_IsTrue(autoTransformObj);
+        if (truth < 0)
+        {
+            PyBuffer_Release(&view);
+            PyErr_Clear();
+            SrDecodeRawResult errRes;
+            errRes.err = "invalid autoTransform";
+            sr_set_error(errRes.err.c_str());
+            return sr_build_decode_raw_dict(errRes);
+        }
+        autoTransformOverride = truth ? 1 : 0;
+    }
+
+    if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
+    {
+        PyBuffer_Release(&view);
+        SrDecodeRawResult errRes;
+        errRes.err = "invalid data";
+        sr_set_error(errRes.err.c_str());
+        return sr_build_decode_raw_dict(errRes);
+    }
+
+    SrDecodeRawResult result;
+    PyThreadState* save = PyEval_SaveThread();
+    sr_decode_raw(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<unsigned int>(view.len),
+        maxEdge,
+        autoTransformOverride,
+        result
+    );
+    PyEval_RestoreThread(save);
+    PyBuffer_Release(&view);
+
+    PyObject* dict = sr_build_decode_raw_dict(result);
+    if (result.data) free(result.data);
+    return dict;
+}
+
+static PyObject*
 sr_py_get_info(PyObject* self, PyObject* args)
 {
-    if (!IsInit)
+    (void)self;
+    (void)args;
+    std::vector<std::string> gpuNames;
+    int sts = 0;
+    PyThreadState* save = PyEval_SaveThread();
+    sts = sr_get_gpu_info(gpuNames);
+    PyEval_RestoreThread(save);
+    if (sts < 0)
     {
         Py_RETURN_NONE;
     }
-    int gpu_count = ncnn::get_gpu_count();
-    PyObject* pyList = PyList_New(gpu_count);
-    if (gpu_count <= 0)
+    PyObject* pyList = PyList_New(static_cast<Py_ssize_t>(gpuNames.size()));
+    if (!pyList)
+        return NULL;
+    for (size_t i = 0; i < gpuNames.size(); i++)
     {
-        return pyList;
-    }
-    for (int i = 0; i < gpu_count; i++)
-    {
-        const char* name = ncnn::get_gpu_info(i).device_name();
-        PyObject* item = Py_BuildValue("s", name);
-        PyList_SetItem(pyList, i, item);
+        PyObject* item = Py_BuildValue("s", gpuNames[i].c_str());
+        PyList_SetItem(pyList, static_cast<Py_ssize_t>(i), item);
     }
     return pyList;
 }
@@ -815,10 +1009,7 @@ sr_py_get_info(PyObject* self, PyObject* args)
 static PyObject*
 sr_py_get_gpu_core(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInit)
-    {
-        return PyLong_FromLong(0);
-    }
+    (void)self;
     int gpuId = 0;
     char* kwarg_names[] = { (char*)"gpuId", NULL };
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i", kwarg_names, &gpuId))
@@ -827,28 +1018,22 @@ sr_py_get_gpu_core(PyObject* self, PyObject* args, PyObject* kwargs)
         sr_set_error("invalid params");
         Py_RETURN_NONE;
     }
-
-    int gpu_count = ncnn::get_gpu_count();
-    if (gpu_count <= 0)
-    {
-        return PyLong_FromLong(0);
-    }
-    if (gpuId < 0 || gpuId >= gpu_count) {
-        return PyLong_FromLong(0);
-    }
-
-    int gpu_queue_count = ncnn::get_gpu_info(gpuId).compute_queue_count();
+    int gpu_queue_count = 0;
+    PyThreadState* save = PyEval_SaveThread();
+    gpu_queue_count = sr_get_gpu_core_num(gpuId);
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(gpu_queue_count);
 }
 
 static PyObject*
 sr_py_get_cpu_core(PyObject* self, PyObject* args)
 {
-    if (!IsInit)
-    {
-        return PyLong_FromLong(0);
-    }
-    int cpu_queue_count = ncnn::get_cpu_count();
+    (void)self;
+    (void)args;
+    int cpu_queue_count = 0;
+    PyThreadState* save = PyEval_SaveThread();
+    cpu_queue_count = sr_get_cpu_core_num();
+    PyEval_RestoreThread(save);
     return PyLong_FromLong(cpu_queue_count);
 }
 
@@ -857,7 +1042,7 @@ sr_py_get_cpu_core(PyObject* self, PyObject* args)
 static PyObject*
 sr_py_load(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet) 
+    if (!sr_is_init_set()) 
     { 
         sr_set_error("sr_vulkan not init");
         Py_RETURN_NONE; 
@@ -892,7 +1077,7 @@ sr_py_load(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_load2(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInitSet)
+    if (!sr_is_init_set())
     {
         sr_set_error("sr_vulkan not init");
         Py_RETURN_NONE;
@@ -924,19 +1109,17 @@ sr_py_load2(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_stop(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    if (!IsInit)
+    (void)self;
+    int waitFlag = 0;
+    char* kwarg_names[] = { (char*)"wait", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|p", kwarg_names, &waitFlag))
     {
-        return PyLong_FromLong(0);
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        return PyLong_FromLong(-1);
     }
-    //Py_ssize_t block = 0;
-    //char* kwarg_names[] = { (char*)"block", NULL };
-    //if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i", kwarg_names, &block))
-    //    Py_RETURN_NONE;
-    IsInit = false;
-    IsInitSet = false;
-    PyThreadState* save;
-    save = PyEval_SaveThread();
-    int sts = sr_stop();
+    PyThreadState* save = PyEval_SaveThread();
+    int sts = sr_stop(waitFlag != 0);
     PyEval_RestoreThread(save);
     return PyLong_FromLong(sts);
 }

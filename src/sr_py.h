@@ -21,6 +21,9 @@ static PyObject*
 sr_py_register_model(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
+sr_py_unregister_model(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
 sr_py_set_thread_num(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
@@ -65,6 +68,9 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs);
 static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs);
 
+static PyObject*
+sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs);
+
 // Deprecated: use sr_py_load2() instead.
 static PyObject*
 sr_py_load(PyObject* self, PyObject* args, PyObject* kwargs);
@@ -104,10 +110,11 @@ static PyMethodDef SrMethods[] = {
      "setThreadNum(decodeNum, procNum, encodeNum) -> int\n\n"
      "Set worker thread counts for decode, proc, and encode stages.\n"
      "Must be called after init() and before initSet().\n"
+     "Pass (0, 0, 0) to enable sync-only mode without background queue threads.\n"
      "Args:\n"
-     "    decodeNum: Number of decode threads (0..128; 0 uses default 1).\n"
-     "    procNum: Number of inference threads (0..128; 0 uses default 1).\n"
-     "    encodeNum: Number of encode threads (0..128; 0 uses default 1).\n"
+     "    decodeNum: Number of decode threads (0..128; 0 uses default 1 unless all three are 0).\n"
+     "    procNum: Number of inference threads (0..128; 0 uses default 1 unless all three are 0).\n"
+     "    encodeNum: Number of encode threads (0..128; 0 uses default 1 unless all three are 0).\n"
      "Returns:\n"
      "    0 on success, -1 if not initialized / already initSet / out of range, -2 on invalid args.\n"},
     {"initSet", (PyCFunction)sr_py_init_set, METH_VARARGS | METH_KEYWORDS,
@@ -204,7 +211,7 @@ static PyMethodDef SrMethods[] = {
      "    Dict with load2()-compatible keys plus 'channels' and 'bitDepth', where 'data' is raw RGB/RGBA bytes,\n"
      "    or None if not initialized or invalid args.\n"},
     {"convert", (PyCFunction)sr_py_convert, METH_VARARGS | METH_KEYWORDS,
-     "convert(data, format='', width=0, height=0) -> dict | None\n\n"
+     "convert(data, format='', width=0, height=0, autoTransform=None) -> dict | None\n\n"
      "Synchronously convert image format and/or resize an image (does not require init/initSet),\n"
      "returning a load2()-compatible dict.\n"
      "Args:\n"
@@ -213,9 +220,21 @@ static PyMethodDef SrMethods[] = {
      "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl'.\n"
      "    width: Optional target width in pixels (resize occurs only when both width > 0 and height > 0).\n"
      "    height: Optional target height in pixels (resize occurs only when both width > 0 and height > 0).\n"
+     "    autoTransform: Optional per-call EXIF orientation override (None uses global setting).\n"
      "Returns:\n"
      "    Dict with the same keys as load2() ('data' is None and 'error' is non-empty on codec error),\n"
      "    or None on invalid arguments/format (check getLastError()).\n"},
+    {"decodeRaw", (PyCFunction)sr_py_decode_raw, METH_VARARGS | METH_KEYWORDS,
+     "decodeRaw(data, maxEdge=0, autoTransform=None) -> dict\n\n"
+     "Statelessly decode an image to contiguous 8-bit RGB/RGBA raw pixel bytes without init/initSet.\n"
+     "Supports all built-in formats (including JXL, 16-bit PNG, EXIF auto-orient) and preserves alpha.\n"
+     "Args:\n"
+     "    data: Input image bytes.\n"
+     "    maxEdge: Optional maximum width/height edge in pixels (<= 0 disables downscaling).\n"
+     "    autoTransform: Optional per-call EXIF orientation override (None uses global setting).\n"
+     "Returns:\n"
+     "    Dict with keys 'data' (bytes | None), 'width', 'height', 'channels' (3 or 4),\n"
+     "    'origWidth', 'origHeight', 'bitDepth', 'format', and 'error'.\n"},
     {"getGpuInfo", (PyCFunction)sr_py_get_info, METH_VARARGS,
      "getGpuInfo() -> list[str] | None\n\n"
      "Get the list of available Vulkan GPU device names.\n"
@@ -290,6 +309,7 @@ static PyMethodDef SrMethods[] = {
      "        'procTick' (float): Inference stage time in seconds.\n"
      "        'encodeTick' (float): Encode stage time in seconds.\n"
      "        'error' (str): Per-task error message (empty string on success).\n"
+     "        'errorCode' (str): Structured error code ('ok', 'oom', 'device_lost', 'model_error', 'io_error', 'invalid_arg').\n"
      "    Or None if not initialized, stopped, or no result is ready in non-blocking mode.\n"},
     {"getLastError", (PyCFunction)sr_py_get_error, METH_VARARGS,
      "getLastError() -> str\n\n"
@@ -297,8 +317,11 @@ static PyMethodDef SrMethods[] = {
      "Returns:\n"
      "    Error message string (empty string if no error).\n"},
     {"stop", (PyCFunction)sr_py_stop, METH_VARARGS | METH_KEYWORDS,
-     "stop() -> int\n\n"
+     "stop(wait=False) -> int\n\n"
      "Clear all queues, signal worker threads to exit, release ncnn/Vulkan resources, and reset state.\n"
+     "Args:\n"
+     "    wait: If True, synchronously wait for all in-flight sync calls, worker threads, and GPU teardown\n"
+     "        to finish before returning (default False).\n"
      "Returns:\n"
      "    0.\n"},
     {"getVersion", sr_py_version, METH_VARARGS,
@@ -331,7 +354,7 @@ static PyMethodDef SrMethods[] = {
      "getModelList() -> list[dict]\n\n"
      "Return metadata dicts for all registered models (built-in and custom).\n"
      "Each dict contains: 'index', 'ttaIndex', 'name', 'modelDir', 'fileName',\n"
-     "'engine', 'scale', 'noise', 'prepadding', 'isBuiltin'.\n"},
+     "'engine', 'scale', 'noise', 'prepadding', 'isBuiltin', 'isAutoRoute', 'routeTargets'.\n"},
     {"registerModel", (PyCFunction)sr_py_register_model, METH_VARARGS | METH_KEYWORDS,
      "registerModel(modelName, modelDir, scale, prepadding=-1, engine='realesrgan', noise=-1, fileName='') -> int\n\n"
      "Register a super-resolution ncnn model (<fileName>.param and <fileName>.bin).\n"
@@ -348,6 +371,14 @@ static PyMethodDef SrMethods[] = {
      "    fileName: Optional model filename without .param/.bin extension (default '' uses modelName).\n"
      "Returns:\n"
      "    Registered modelIndex (odd int >= 1; TTA index is modelIndex + 1), or -1 on error (check getLastError()).\n"},
+    {"unregisterModel", (PyCFunction)sr_py_unregister_model, METH_VARARGS | METH_KEYWORDS,
+     "unregisterModel(modelIndex) -> int\n\n"
+     "Unregister a previously registered custom model and evict it from the shared model cache.\n"
+     "Built-in models cannot be unregistered.\n"
+     "Args:\n"
+     "    modelIndex: Model index returned by registerModel() (normal or TTA index).\n"
+     "Returns:\n"
+     "    0 on success, or -1 if invalid or built-in (check getLastError()).\n"},
     {NULL, NULL, 0, NULL}        /* Sentinel */
 };
 
@@ -369,6 +400,11 @@ static int sr_vulkan_exec(PyObject *m) {
         if (PyModule_AddIntConstant(m, modelNameTTa, info.index + 1) < 0) {
             return -1;
         }
+    }
+    Py_INCREF(Py_True);
+    if (PyModule_AddObject(m, "HAS_SYNC_STOP", Py_True) < 0) {
+        Py_DECREF(Py_True);
+        return -1;
     }
     return 0;
 }
@@ -394,7 +430,5 @@ static struct PyModuleDef sr_vulkan_module = {
 };
 
 
-static bool IsInit = false;
-static bool IsInitSet = false;
-static const char* Version = "3.0.0";
+static const char* Version = "3.1.0";
 #endif 

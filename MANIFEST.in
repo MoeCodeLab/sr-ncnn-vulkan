@@ -10,6 +10,7 @@ include LICENSE
 
 recursive-include sr_vulkan *.pyd
 recursive-include sr_vulkan *.pyi
+include sr_vulkan/py.typed
 recursive-include sr_vulkan *.so
 recursive-include sr_vulkan *.bin
 recursive-include sr_vulkan *.param
