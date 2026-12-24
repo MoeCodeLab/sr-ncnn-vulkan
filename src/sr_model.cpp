@@ -204,6 +204,12 @@ static bool sr_engine_supports_cpu(SrEngine engine)
     return true;
 }
 
+ncnn::Mutex& sr_spirv_compile_mutex()
+{
+    static ncnn::Mutex lock;
+    return lock;
+}
+
 static std::unique_ptr<SuperResolution> sr_create_engine(
     SrEngine engine, int gpuId, bool tta_mode, int num_threads, const char* name)
 {
@@ -927,7 +933,17 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
     }
 #endif
 
-    uint32_t heap_budget = (gpuId == -1) ? 4000 : ncnn::get_gpu_device(gpuId)->get_heap_budget();
+    uint32_t heap_budget = 4000;
+    if (gpuId != -1)
+    {
+        const ncnn::VulkanDevice* dev = ncnn::get_gpu_device(gpuId);
+        if (!dev)
+        {
+            sr_set_error("failed to acquire Vulkan GPU device");
+            return SrError::NotModel;
+        }
+        heap_budget = dev->get_heap_budget();
+    }
     evict_shared_models_for_insert();
 
     std::unique_ptr<SuperResolution> model = sr_create_engine(info.engine, gpuId, tta, numThreads, info.name.c_str());

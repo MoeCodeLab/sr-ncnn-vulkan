@@ -1,27 +1,24 @@
 
-# Include the README
-include *.md build_mac.sh
-
-# Include the license file
+# Include project metadata and build scripts
+include *.md pyproject.toml build.ps1 build.sh build_mac.sh
 include LICENSE
 
-# Include the data files
-#recursive-include data *
-
-recursive-include sr_vulkan *.pyd
-recursive-include sr_vulkan *.pyi
+# Package Python sources, typing stubs, and marker
+recursive-include sr_vulkan *.py *.pyi
 include sr_vulkan/py.typed
-recursive-include sr_vulkan *.so
-recursive-include sr_vulkan *.bin
-recursive-include sr_vulkan *.param
-recursive-include src *
-recursive-include VulkanSDK *
-recursive-include test *
 
+# Core C/C++ sources and CMake build definitions (excluding heavy third-party submodules & binaries)
+include src/CMakeLists.txt src/*.cmake src/*.h src/*.c src/*.cpp
+recursive-include test *.py *.md
+
+prune VulkanSDK
+prune src/ncnn
+prune src/libjxl
+prune src/libwebp
+prune src/libpng
+prune src/libjpeg-turbo
+prune src/zlib-ng
 prune test/sr-tmp
 prune test/integration/results
 prune test/integration/__pycache__
-prune src/ncnn/examples
-prune src/libjxl/testdata
-prune src/libjxl/third_party/brotli/js
-prune src/libjxl/third_party/brotli/tests
+global-exclude *.pyd *.so *.pyc __pycache__

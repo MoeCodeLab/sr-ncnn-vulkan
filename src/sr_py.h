@@ -3,7 +3,13 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <mutex>
 #include "sr_main.h"
+
+static void sr_py_atexit_handler(void)
+{
+    sr_stop(true);
+}
 
 static PyObject*
 sr_py_init(PyObject* self, PyObject* args);
@@ -406,6 +412,10 @@ static int sr_vulkan_exec(PyObject *m) {
         Py_DECREF(Py_True);
         return -1;
     }
+    static std::once_flag atexit_flag;
+    std::call_once(atexit_flag, []() {
+        Py_AtExit(sr_py_atexit_handler);
+    });
     return 0;
 }
 

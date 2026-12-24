@@ -266,6 +266,96 @@ class VideoModuleTests(unittest.TestCase):
         self.assertTrue(res["cancelled"])
         self.assertEqual(res["frames"], 1)
 
+    def test_probe_video_skips_attached_pic_cover_stream(self):
+        payload = {
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "width": 1000,
+                    "height": 1000,
+                    "disposition": {"attached_pic": 1},
+                },
+                {
+                    "index": 1,
+                    "codec_type": "video",
+                    "width": 1280,
+                    "height": 720,
+                    "avg_frame_rate": "30/1",
+                    "nb_frames": "60",
+                    "pix_fmt": "yuv420p",
+                    "disposition": {"attached_pic": 0},
+                },
+            ],
+            "format": {"duration": "2.0"},
+        }
+        completed = subprocess.CompletedProcess(
+            ["ffprobe"], 0, stdout=json.dumps(payload).encode("utf-8"), stderr=b""
+        )
+        with patch("sr_vulkan.video._resolve_ffprobe", return_value="ffprobe"), \
+                patch("sr_vulkan.video.subprocess.run", return_value=completed):
+            info = video.probe_video("ffmpeg", "in.mkv")
+
+        self.assertEqual(info["width"], 1280)
+        self.assertEqual(info["height"], 720)
+        self.assertEqual(info.get("videoStreamIndex"), 1)
+
+    def test_upscale_video_hw_encoder_omits_default_crf_and_rejects_truncated_frame(self):
+        in_w, in_h = 4, 2
+        frames_in = b"\x11" * (in_w * in_h * 3)
+        cmds = []
+
+        def fake_popen(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if len(cmds) == 1:
+                return _FakePipeProcess(stdout_data=frames_in)
+            return _FakePipeProcess()
+
+        fake_sr = SimpleNamespace(
+            MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X=41,
+            getModelList=lambda: [{"index": 41, "ttaIndex": 42, "scale": 2}],
+            processRaw=lambda data, w, h, c, m, **kw: {
+                "data": b"\x22" * (kw["outWidth"] * kw["outHeight"] * 3),
+                "procTick": 0.005,
+                "error": "",
+            },
+            getLastError=lambda: "",
+        )
+        fake_info = video.VideoInfo(
+            width=in_w, height=in_h, fps=30.0, fpsStr="30/1", totalFrames=1, duration=1 / 30.0,
+            pixFmt="yuv420p", bitDepth=8, colorPrimaries="", colorTrc="", colorSpace="",
+            colorRange="", isHdr=False, hasAudio=False, hasSubtitles=False, rotation=0,
+        )
+        fake_info["videoStreamIndex"] = 1  # type: ignore[typeddict-unknown-key]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "out.mp4"
+            with patch("sr_vulkan.video.probe_video", return_value=fake_info), \
+                    patch("sr_vulkan.video.subprocess.Popen", side_effect=fake_popen):
+                video.upscale_video("ffmpeg", "in.mp4", out_path, vcodec="hevc_nvenc", sr_module=fake_sr)
+
+            self.assertIn("-map", cmds[0])
+            self.assertIn("0:1", cmds[0])
+            self.assertNotIn("-crf", cmds[1])
+
+            with patch("sr_vulkan.video.probe_video", return_value=fake_info):
+                with self.assertRaises(ValueError):
+                    video.upscale_video("ffmpeg", "in.mp4", out_path, width=16, sr_module=fake_sr)
+
+            truncated = frames_in + b"\x00\x01"
+            cmds.clear()
+
+            def fake_popen_trunc(cmd, **kwargs):
+                cmds.append(list(cmd))
+                if len(cmds) == 1:
+                    return _FakePipeProcess(stdout_data=truncated)
+                return _FakePipeProcess()
+
+            with patch("sr_vulkan.video.probe_video", return_value=fake_info), \
+                    patch("sr_vulkan.video.subprocess.Popen", side_effect=fake_popen_trunc):
+                with self.assertRaises(RuntimeError):
+                    video.upscale_video("ffmpeg", "in.mp4", out_path, sr_module=fake_sr)
+
 
 if __name__ == "__main__":
     unittest.main()

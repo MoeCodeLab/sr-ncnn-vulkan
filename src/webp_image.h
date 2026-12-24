@@ -22,7 +22,16 @@ static inline bool is_webp_data(const void* data, int size)
 
 static inline bool webp_init_config(WebPConfig& config, int webp_quality)
 {
-    float quality = static_cast<float>(webp_quality < 0 ? 0 : (webp_quality > 100 ? 100 : webp_quality));
+    if (webp_quality >= 100)
+    {
+        if (!WebPConfigInit(&config))
+            return false;
+        config.lossless = 1;
+        config.quality = 75.0f;
+        config.method = 4;
+        return WebPValidateConfig(&config) != 0;
+    }
+    float quality = static_cast<float>(webp_quality < 0 ? 0 : webp_quality);
     if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, quality))
         return false;
     config.lossless = 0;
@@ -309,13 +318,15 @@ bool load_webp(Task& v)
     return true;
 }
 
-size_t webp_encode(ncnn::Mat& outimage, unsigned int toW, unsigned int toH, int webp_quality, uint8_t** out)
+size_t webp_encode(ncnn::Mat& outimage, int webp_quality, uint8_t** out)
 {
     if (!out)
         return 0;
     *out = nullptr;
 
     if (outimage.empty() || outimage.w <= 0 || outimage.h <= 0)
+        return 0;
+    if (outimage.w > WEBP_MAX_DIMENSION || outimage.h > WEBP_MAX_DIMENSION)
         return 0;
     if (outimage.elemsize != 3 && outimage.elemsize != 4)
         return 0;
@@ -328,7 +339,7 @@ size_t webp_encode(ncnn::Mat& outimage, unsigned int toW, unsigned int toH, int 
     if (!WebPPictureInit(&pic))
         return 0;
 
-    pic.use_argb = 0;
+    pic.use_argb = config.lossless ? 1 : 0;
     pic.width = outimage.w;
     pic.height = outimage.h;
 
@@ -340,16 +351,6 @@ size_t webp_encode(ncnn::Mat& outimage, unsigned int toW, unsigned int toH, int 
     {
         WebPPictureFree(&pic);
         return 0;
-    }
-
-    if (toW > 0 && toH > 0 &&
-        (static_cast<unsigned int>(outimage.w) != toW || static_cast<unsigned int>(outimage.h) != toH))
-    {
-        if (!WebPPictureRescale(&pic, static_cast<int>(toW), static_cast<int>(toH)))
-        {
-            WebPPictureFree(&pic);
-            return 0;
-        }
     }
 
     WebPMemoryWriter wrt;
@@ -382,8 +383,13 @@ bool webp_save_ani(Task& v)
         return false;
     }
 
-    int canvas_w = (v.toW > 0 && v.toH > 0) ? static_cast<int>(v.toW) : first_ptr->w;
-    int canvas_h = (v.toW > 0 && v.toH > 0) ? static_cast<int>(v.toH) : first_ptr->h;
+    int canvas_w = first_ptr->w;
+    int canvas_h = first_ptr->h;
+    if (canvas_w > WEBP_MAX_DIMENSION || canvas_h > WEBP_MAX_DIMENSION)
+    {
+        v.err = "webp dimension exceeds 16383 limit";
+        return false;
+    }
 
     WebPConfig config;
     if (!webp_init_config(config, v.webp_quality))
@@ -492,9 +498,14 @@ bool webp_save(Task& v)
     ncnn::Mat& outimage = *out_ptr;
     if (outimage.elemsize != 3 && outimage.elemsize != 4)
         return false;
+    if (outimage.w > WEBP_MAX_DIMENSION || outimage.h > WEBP_MAX_DIMENSION)
+    {
+        v.err = "webp dimension exceeds 16383 limit";
+        return false;
+    }
 
     uint8_t* output = nullptr;
-    size_t length = webp_encode(outimage, v.toW, v.toH, v.webp_quality, &output);
+    size_t length = webp_encode(outimage, v.webp_quality, &output);
     if (length == 0 || !output)
         return false;
 

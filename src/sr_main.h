@@ -170,7 +170,8 @@ public:
         condition.signal();
     }
 
-    void get(Task& v, int timeout = 0)
+    // Returns 1 if a task was popped, 0 if non-blocking and empty, -1 if stopped.
+    int get(Task& v, int timeout = 0)
     {
         lock.lock();
         if (timeout == 0)
@@ -181,23 +182,29 @@ public:
             }
         }
         else {
+            if (IsExitFlag)
+            {
+                lock.unlock();
+                return -1;
+            }
             if (tasks.size() == 0)
             {
                 lock.unlock();
                 condition.signal();
-                return;
+                return 0;
             }
         }
         if(IsExitFlag)
         {
             lock.unlock();
-            return;
+            return -1;
         }
 
         v = tasks.front();
         tasks.pop();
         lock.unlock();
         condition.signal();
+        return 1;
     }
 
     void clear()

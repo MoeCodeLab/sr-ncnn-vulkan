@@ -14,6 +14,12 @@ bool sr_is_valid_save_format(const std::string& fmt)
         !fmt.compare("bmp") || !fmt.compare("apng") || !fmt.compare("jxl");
 }
 
+bool sr_format_is_single_frame(const std::string& fmt)
+{
+    return !fmt.compare("jpg") || !fmt.compare("jpeg") ||
+        !fmt.compare("png") || !fmt.compare("bmp");
+}
+
 bool sr_image_load(Task& v)
 {
     return to_load(v);
@@ -24,9 +30,9 @@ bool sr_image_save(Task& v)
     return to_save(v);
 }
 
-void sr_image_resize(Task& v)
+bool sr_image_resize(Task& v)
 {
-    check_to_resize(v);
+    return check_to_resize(v);
 }
 
 bool sr_image_ensure_8bit(Task& v)
@@ -112,7 +118,7 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     std::transform(saveFormat.begin(), saveFormat.end(), saveFormat.begin(), ::tolower);
     if (!sr_is_valid_save_format(saveFormat))
     {
-        sr_set_error("invalid pictrue format");
+        sr_set_error("invalid picture format");
         return -1;
     }
 
@@ -137,7 +143,7 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     if (!isSuc)
     {
         if (v.err.empty())
-            v.err = "decode pictrue error";
+            v.err = "decode picture error";
         v.err_code = "io_error";
         v.isSuc = false;
         v.update_all_ms();
@@ -149,6 +155,15 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     {
         v.inWidth = v.inImage.front()->w;
         v.inHeight = v.inImage.front()->h;
+        if (sr_format_is_single_frame(v.save_format) && v.inImage.size() > 1)
+        {
+            ncnn::Mat* firstFrame = v.inImage.front();
+            v.inImage.pop_front();
+            v.clear_in_image();
+            v.inImage.push_back(firstFrame);
+            if (v.inFrame.size() > 1)
+                v.inFrame.resize(1);
+        }
         v.isAnimated = (v.inImage.size() > 1);
     }
 
@@ -169,12 +184,10 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
 
     if (!saveSuc)
     {
-        const char* err = stbi_failure_reason();
-        if (err && v.err.empty())
-            v.err = err;
         if (v.err.empty())
-            v.err = "encode pictrue error";
-        v.err_code = "io_error";
+            v.err = "encode picture error";
+        if (v.err_code.empty() || v.err_code == "ok")
+            v.err_code = "io_error";
         v.isSuc = false;
     }
     sr_fill_task_result(v, result, true);
@@ -238,7 +251,14 @@ int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int
                 v.toH = static_cast<unsigned long>(maxEdge);
                 v.toW = static_cast<unsigned long>(std::max(1, static_cast<int>(std::lround(static_cast<double>(origW) * static_cast<double>(maxEdge) / static_cast<double>(origH)))));
             }
-            check_to_resize(v);
+            if (!check_to_resize(v))
+            {
+                result.err = v.err.empty() ? "failed to resize decoded image" : v.err;
+                result.isSuc = false;
+                v.clear_out_image();
+                v.iccProfile.clear();
+                return 1;
+            }
         }
     }
 

@@ -6,8 +6,63 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+
+static constexpr uint64_t SR_MAX_OUTPUT_DIM = 65536ULL;
+static constexpr uint64_t SR_MAX_OUTPUT_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr int SR_MAX_SCALE_RUN_COUNT = 4;
+
+static bool sr_compute_target_dims(int inW, int inH, float scale, unsigned long& toW, unsigned long& toH, std::string& err)
+{
+    if (inW <= 0 || inH <= 0)
+    {
+        err = "invalid input dimensions";
+        return false;
+    }
+    if (toH <= 0 || toW <= 0)
+    {
+        if (!std::isfinite(scale) || scale <= 0.0f)
+        {
+            err = "invalid scale params";
+            return false;
+        }
+        double targetW = std::ceil(static_cast<double>(scale) * static_cast<double>(inW));
+        double targetH = std::ceil(static_cast<double>(scale) * static_cast<double>(inH));
+        if (!std::isfinite(targetW) || !std::isfinite(targetH) ||
+            targetW < 1.0 || targetH < 1.0 ||
+            targetW > static_cast<double>(SR_MAX_OUTPUT_DIM) ||
+            targetH > static_cast<double>(SR_MAX_OUTPUT_DIM))
+        {
+            err = "target output dimensions exceed maximum supported limit";
+            return false;
+        }
+        toW = static_cast<unsigned long>(targetW);
+        toH = static_cast<unsigned long>(targetH);
+    }
+    if (toW > SR_MAX_OUTPUT_DIM || toH > SR_MAX_OUTPUT_DIM)
+    {
+        err = "target output dimensions exceed maximum supported limit";
+        return false;
+    }
+    return true;
+}
+
+static void sr_trim_frames_for_single_frame_format(Task& v)
+{
+    if (sr_format_is_single_frame(v.save_format) && v.inImage.size() > 1)
+    {
+        ncnn::Mat* first = v.inImage.front();
+        v.inImage.pop_front();
+        v.clear_in_image();
+        v.inImage.push_back(first);
+        if (v.inFrame.size() > 1)
+            v.inFrame.resize(1);
+    }
+    v.isAnimated = (v.inImage.size() > 1);
+}
 
 static TaskQueue Todecode;
 static TaskQueue Toproc;
@@ -62,10 +117,17 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
         ncnn::Mat& inimage = **in;
         if (in == v.inImage.begin())
         {
-            if (v.toH <= 0 || v.toW <= 0)
+            std::string dimErr;
+            if (!sr_compute_target_dims(inimage.w, inimage.h, v.scale, v.toW, v.toH, dimErr))
             {
-                v.toH = static_cast<unsigned long>(ceil(v.scale * inimage.h));
-                v.toW = static_cast<unsigned long>(ceil(v.scale * inimage.w));
+                v.clear_out_image();
+                v.clear_in_image();
+                v.err = dimErr;
+                v.err_code = "invalid_params";
+                sr_set_error(v.err.c_str());
+                v.isSuc = false;
+                v.update_proc_ms(start);
+                return false;
             }
 
             scale_run_count = 1;
@@ -76,14 +138,53 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
             }
             else if (v.toH > 0 && v.toW > 0 && inimage.h > 0 && inimage.w > 0)
             {
-                scale_run_count = std::max(int(ceil(v.toW * 1.0 / inimage.w)), scale_run_count);
-                scale_run_count = std::max(int(ceil(v.toH * 1.0 / inimage.h)), scale_run_count);
-                scale_run_count = static_cast<int>(ceil(log(scale_run_count) / log(waifu2x->scale)));
+                double ratioW = static_cast<double>(v.toW) / static_cast<double>(inimage.w);
+                double ratioH = static_cast<double>(v.toH) / static_cast<double>(inimage.h);
+                double maxRatio = std::max(1.0, std::max(ratioW, ratioH));
+                scale_run_count = static_cast<int>(std::ceil(std::log(maxRatio) / std::log(static_cast<double>(waifu2x->scale))));
                 scale_run_count = std::max(scale_run_count, 1);
+                if (scale_run_count > SR_MAX_SCALE_RUN_COUNT)
+                {
+                    v.clear_out_image();
+                    v.clear_in_image();
+                    v.err = "target output scale requires too many inference passes";
+                    v.err_code = "invalid_params";
+                    sr_set_error(v.err.c_str());
+                    v.isSuc = false;
+                    v.update_proc_ms(start);
+                    return false;
+                }
             }
         }
-        int toW = static_cast<int>(inimage.w * pow(waifu2x->scale, scale_run_count));
-        int toH = static_cast<int>(inimage.h * pow(waifu2x->scale, scale_run_count));
+        uint64_t outW64 = static_cast<uint64_t>(inimage.w);
+        uint64_t outH64 = static_cast<uint64_t>(inimage.h);
+        const uint64_t modelScale = static_cast<uint64_t>(std::max(1, waifu2x->scale));
+        bool dimOverflow = false;
+        for (int s = 0; s < scale_run_count; ++s)
+        {
+            outW64 *= modelScale;
+            outH64 *= modelScale;
+            if (outW64 > SR_MAX_OUTPUT_DIM || outH64 > SR_MAX_OUTPUT_DIM ||
+                outW64 > static_cast<uint64_t>(INT_MAX) || outH64 > static_cast<uint64_t>(INT_MAX) ||
+                outW64 * outH64 > SR_MAX_OUTPUT_BYTES / std::max<uint64_t>(1ULL, static_cast<uint64_t>(inimage.elemsize)))
+            {
+                dimOverflow = true;
+                break;
+            }
+        }
+        if (dimOverflow)
+        {
+            v.clear_out_image();
+            v.clear_in_image();
+            v.err = "target output dimensions exceed maximum supported limit";
+            v.err_code = "invalid_params";
+            sr_set_error(v.err.c_str());
+            v.isSuc = false;
+            v.update_proc_ms(start);
+            return false;
+        }
+        int toW = static_cast<int>(outW64);
+        int toH = static_cast<int>(outH64);
         ncnn::Mat* outimage = new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, inimage.elempack);
         if (outimage->empty())
         {
@@ -239,18 +340,25 @@ static void* sr_decode(void* args)
             {
                 v.inWidth = v.inImage.front()->w;
                 v.inHeight = v.inImage.front()->h;
-                v.isAnimated = (v.inImage.size() > 1);
+                sr_trim_frames_for_single_frame_format(v);
             }
             if (v.modelIndex < 0 && !v.inImage.empty())
             {
-                if (v.toH <= 0 || v.toW <= 0)
+                std::string dimErr;
+                if (!sr_compute_target_dims(v.inImage.front()->w, v.inImage.front()->h, v.scale, v.toW, v.toH, dimErr))
                 {
-                    v.toW = static_cast<unsigned long>(ceil(v.scale * v.inImage.front()->w));
-                    v.toH = static_cast<unsigned long>(ceil(v.scale * v.inImage.front()->h));
+                    v.clear_in_image();
+                    v.err = dimErr;
+                    v.err_code = "invalid_params";
+                    v.isSuc = false;
+                    Tosave.put(v);
                 }
-                v.outImage = v.inImage;
-                v.inImage.clear();
-                Toencode.put(v);
+                else
+                {
+                    v.outImage = v.inImage;
+                    v.inImage.clear();
+                    Toencode.put(v);
+                }
             }
             else
             {
@@ -260,7 +368,7 @@ static void* sr_decode(void* args)
         else
         {
             if (v.err.empty())
-                v.err = "decode pictrue error";
+                v.err = "decode picture error";
             v.err_code = "io_error";
             v.isSuc = false;
             Tosave.put(v);
@@ -302,12 +410,10 @@ static void* sr_encode(void* args)
         }
         else
         {
-            const char* err = sr_image_last_error();
-            if (err && v.err.empty())
-            {
-                v.err = err;
-            }
-            v.err_code = "io_error";
+            if (v.err.empty())
+                v.err = "encode picture error";
+            if (v.err_code.empty() || v.err_code == "ok")
+                v.err_code = "io_error";
             v.isSuc = false;
             Tosave.put(v);
         }
@@ -426,14 +532,12 @@ int sr_getData2(SrTaskResult& result, unsigned int timeout)
     }
     Task v;
 
-    Tosave.get(v, timeout);
-    if (v.id == 0)
+    int qrc = Tosave.get(v, timeout);
+    if (qrc == 0)
     {
-        sr_set_error("sr_vulkan already stop");
-        return -1;
+        return 0;
     }
-
-    if (v.id == -233)
+    if (qrc < 0 || v.id == 0 || v.id == -233)
     {
         sr_set_error("sr_vulkan already stop");
         return -1;
@@ -517,7 +621,7 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
         free(v.fileDate);
         v.fileDate = NULL;
     }
-    sr_set_error("invalid pictrue format");
+    sr_set_error("invalid picture format");
     return -1;
 }
 
@@ -541,7 +645,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     std::transform(saveFormat.begin(), saveFormat.end(), saveFormat.begin(), ::tolower);
     if (!sr_is_valid_save_format(saveFormat))
     {
-        sr_set_error("invalid pictrue format");
+        sr_set_error("invalid picture format");
         return -1;
     }
 
@@ -577,7 +681,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     if (!isSuc)
     {
         if (v.err.empty())
-            v.err = "decode pictrue error";
+            v.err = "decode picture error";
         v.err_code = "io_error";
         v.isSuc = false;
         v.update_all_ms();
@@ -589,15 +693,21 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     {
         v.inWidth = v.inImage.front()->w;
         v.inHeight = v.inImage.front()->h;
-        v.isAnimated = (v.inImage.size() > 1);
+        sr_trim_frames_for_single_frame_format(v);
     }
 
     if (v.modelIndex < 0 && !v.inImage.empty())
     {
-        if (v.toH <= 0 || v.toW <= 0)
+        std::string dimErr;
+        if (!sr_compute_target_dims(v.inImage.front()->w, v.inImage.front()->h, v.scale, v.toW, v.toH, dimErr))
         {
-            v.toW = static_cast<unsigned long>(ceil(v.scale * v.inImage.front()->w));
-            v.toH = static_cast<unsigned long>(ceil(v.scale * v.inImage.front()->h));
+            v.clear_in_image();
+            v.err = dimErr;
+            v.err_code = "invalid_params";
+            v.isSuc = false;
+            v.update_all_ms();
+            sr_fill_task_result(v, result, true);
+            return 1;
         }
         v.outImage = v.inImage;
         v.inImage.clear();
@@ -628,12 +738,10 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
 
     if (!saveSuc)
     {
-        const char* err = sr_image_last_error();
-        if (err && v.err.empty())
-            v.err = err;
         if (v.err.empty())
-            v.err = "encode pictrue error";
-        v.err_code = "io_error";
+            v.err = "encode picture error";
+        if (v.err_code.empty() || v.err_code == "ok")
+            v.err_code = "io_error";
         v.isSuc = false;
     }
     sr_fill_task_result(v, result, true);
@@ -725,10 +833,15 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
 
     if (v.modelIndex < 0)
     {
-        if (v.toH <= 0 || v.toW <= 0)
+        std::string dimErr;
+        if (!sr_compute_target_dims(width, height, v.scale, v.toW, v.toH, dimErr))
         {
-            v.toW = static_cast<unsigned long>(ceil(v.scale * width));
-            v.toH = static_cast<unsigned long>(ceil(v.scale * height));
+            v.clear_in_image();
+            v.err = dimErr;
+            v.err_code = "invalid_params";
+            v.isSuc = false;
+            sr_fill_task_result(v, result, true);
+            return 1;
         }
         v.outImage = v.inImage;
         v.inImage.clear();
@@ -747,7 +860,15 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
 
     struct timespec encodeStart;
     timespec_get(&encodeStart, TIME_UTC);
-    sr_image_resize(v);
+    if (!sr_image_resize(v))
+    {
+        v.clear_out_image();
+        v.update_encode_ms(encodeStart);
+        v.update_all_ms();
+        v.isSuc = false;
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
 
     void* outBuf = NULL;
     size_t outBytes = 0;

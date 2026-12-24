@@ -235,9 +235,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
         {
             std::vector<uint32_t> spirv;
-            static ncnn::Mutex lock;
             {
-                ncnn::MutexLockGuard guard(lock);
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                 compile_spirv_module(realcugan_preproc_comp_data, sizeof(realcugan_preproc_comp_data), net.opt, spirv);
             }
 
@@ -248,9 +247,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
         {
             std::vector<uint32_t> spirv;
-            static ncnn::Mutex lock;
             {
-                ncnn::MutexLockGuard guard(lock);
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                 compile_spirv_module(realcugan_preproc_tta_comp_data, sizeof(realcugan_preproc_tta_comp_data), net.opt, spirv);
             }
 
@@ -261,9 +259,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
         {
             std::vector<uint32_t> spirv;
-            static ncnn::Mutex lock;
             {
-                ncnn::MutexLockGuard guard(lock);
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                 compile_spirv_module(realcugan_postproc_comp_data, sizeof(realcugan_postproc_comp_data), net.opt, spirv);
             }
 
@@ -274,9 +271,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
         {
             std::vector<uint32_t> spirv;
-            static ncnn::Mutex lock;
             {
-                ncnn::MutexLockGuard guard(lock);
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                 compile_spirv_module(realcugan_postproc_tta_comp_data, sizeof(realcugan_postproc_tta_comp_data), net.opt, spirv);
             }
 
@@ -287,9 +283,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
         {
             std::vector<uint32_t> spirv;
-            static ncnn::Mutex lock;
             {
-                ncnn::MutexLockGuard guard(lock);
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                 compile_spirv_module(realcugan_4x_postproc_comp_data, sizeof(realcugan_4x_postproc_comp_data), net.opt, spirv);
             }
 
@@ -300,9 +295,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
         {
             std::vector<uint32_t> spirv;
-            static ncnn::Mutex lock;
             {
-                ncnn::MutexLockGuard guard(lock);
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                 compile_spirv_module(realcugan_4x_postproc_tta_comp_data, sizeof(realcugan_4x_postproc_tta_comp_data), net.opt, spirv);
             }
 
@@ -318,9 +312,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
             {
                 std::vector<uint32_t> spirv;
-                static ncnn::Mutex lock;
                 {
-                    ncnn::MutexLockGuard guard(lock);
+                    ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                     compile_spirv_module(realcugan_preproc_comp_data, sizeof(realcugan_preproc_comp_data), opt_f32io, spirv);
                 }
                 realcugan_preproc_f32 = new ncnn::Pipeline(vkdev);
@@ -329,9 +322,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
             }
             {
                 std::vector<uint32_t> spirv;
-                static ncnn::Mutex lock;
                 {
-                    ncnn::MutexLockGuard guard(lock);
+                    ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                     compile_spirv_module(realcugan_preproc_tta_comp_data, sizeof(realcugan_preproc_tta_comp_data), opt_f32io, spirv);
                 }
                 realcugan_preproc_tta_f32 = new ncnn::Pipeline(vkdev);
@@ -340,9 +332,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
             }
             {
                 std::vector<uint32_t> spirv;
-                static ncnn::Mutex lock;
                 {
-                    ncnn::MutexLockGuard guard(lock);
+                    ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                     compile_spirv_module(realcugan_postproc_comp_data, sizeof(realcugan_postproc_comp_data), opt_f32io, spirv);
                 }
                 realcugan_postproc_f32 = new ncnn::Pipeline(vkdev);
@@ -351,9 +342,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
             }
             {
                 std::vector<uint32_t> spirv;
-                static ncnn::Mutex lock;
                 {
-                    ncnn::MutexLockGuard guard(lock);
+                    ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                     compile_spirv_module(realcugan_postproc_tta_comp_data, sizeof(realcugan_postproc_tta_comp_data), opt_f32io, spirv);
                 }
                 realcugan_postproc_tta_f32 = new ncnn::Pipeline(vkdev);
@@ -362,9 +352,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
             }
             {
                 std::vector<uint32_t> spirv;
-                static ncnn::Mutex lock;
                 {
-                    ncnn::MutexLockGuard guard(lock);
+                    ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                     compile_spirv_module(realcugan_4x_postproc_comp_data, sizeof(realcugan_4x_postproc_comp_data), opt_f32io, spirv);
                 }
                 realcugan_4x_postproc_f32 = new ncnn::Pipeline(vkdev);
@@ -373,9 +362,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
             }
             {
                 std::vector<uint32_t> spirv;
-                static ncnn::Mutex lock;
                 {
-                    ncnn::MutexLockGuard guard(lock);
+                    ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
                     compile_spirv_module(realcugan_4x_postproc_tta_comp_data, sizeof(realcugan_4x_postproc_tta_comp_data), opt_f32io, spirv);
                 }
                 realcugan_4x_postproc_tta_f32 = new ncnn::Pipeline(vkdev);

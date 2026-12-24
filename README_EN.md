@@ -219,9 +219,8 @@ if res and res["data"]:
 else:
     print("Task failed:", res["error"] if res else sr.getLastError())
 
-# 4. Release resources (stop() shuts down worker threads asynchronously)
-sr.stop()
-time.sleep(1)
+# 4. Release resources (wait=True blocks until worker threads and GPU state are released)
+sr.stop(wait=True)
 ```
 
 ---
@@ -263,8 +262,7 @@ if res and res["data"]:
 else:
     print("Task failed:", res["error"] if res else sr.getLastError())
 
-sr.stop()
-time.sleep(1)
+sr.stop(wait=True)
 ```
 
 ---
@@ -323,8 +321,7 @@ try:
     )
     print("\nDone:", res)
 finally:
-    sr.stop()
-    time.sleep(1)
+    sr.stop(wait=True)
 ```
 
 ---
@@ -392,8 +389,7 @@ if res and res["data"]:
     with open(f"custom_out.{res['format']}", "wb") as f:
         f.write(res["data"])
 
-sr.stop()
-time.sleep(1)
+sr.stop(wait=True)
 ```
 
 ---

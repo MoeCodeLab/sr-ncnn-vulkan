@@ -16,7 +16,7 @@
 - **支持 16-bit 图片与 ICC 保留**：
   - PNG / APNG / JXL 支持 16-bit 输入输出；导出 JPG / WebP / BMP 时自动转为 8-bit
   - PNG / APNG / JXL / JPEG / WebP 支持保留原有的 RGB ICC 色彩配置文件
-- **丰富模型与动态注册**：内置 Waifu2x、Real-CUGAN、RealSR、Real-ESRGAN、APISR、ClearReality、Ani4K v2、Nomos8k、AnimeJaNai / IllustrationJaNai / MangaJaNai、OpenModelDB 等 86 组权重与自动路由预设（标准 & TTA），并支持通过 `registerModel()` 动态加载第三方 ncnn 模型
+- **丰富模型与动态注册**：内置 Waifu2x、Real-CUGAN、RealSR、Real-ESRGAN、APISR、ClearReality、Ani4K v2、Nomos8k、AnimeJaNai / IllustrationJaNai / MangaJaNai、OpenModelDB 等 93 组权重与自动路由预设（89 组具体权重 + 4 组自动路由，共 186 个标准 & TTA 枚举），并支持通过 `registerModel()` 动态加载第三方 ncnn 模型
 - **多种调用方式**：
   - **同步超分**：`process()` 单图直出、`processRaw()` 原始 RGB/RGBA 像素零编解码直出
   - **异步流水线**：`add()` + `load2()` 多线程并发批量处理
@@ -219,9 +219,8 @@ if res and res["data"]:
 else:
     print("超分失败:", res["error"] if res else sr.getLastError())
 
-# 4. 释放资源（stop() 为异步停止工作线程）
-sr.stop()
-time.sleep(1)
+# 4. 释放资源（推荐 wait=True 同步等待退出，进程结束时亦会自动同步清理）
+sr.stop(wait=True)
 ```
 
 ---
@@ -263,8 +262,7 @@ if res and res["data"]:
 else:
     print("任务失败:", res["error"] if res else sr.getLastError())
 
-sr.stop()
-time.sleep(1)
+sr.stop(wait=True)
 ```
 
 ---
@@ -323,8 +321,7 @@ try:
     )
     print("\n完成:", res)
 finally:
-    sr.stop()
-    time.sleep(1)
+    sr.stop(wait=True)
 ```
 
 ---
@@ -392,8 +389,7 @@ if res and res["data"]:
     with open(f"custom_out.{res['format']}", "wb") as f:
         f.write(res["data"])
 
-sr.stop()
-time.sleep(1)
+sr.stop(wait=True)
 ```
 
 ---

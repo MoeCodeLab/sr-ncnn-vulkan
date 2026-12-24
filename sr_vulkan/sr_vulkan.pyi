@@ -436,28 +436,27 @@ def stop(wait: bool = False) -> int:
 # Configuration & models
 # ---------------------------------------------------------------------------
 
-def setDebug(isDebug: Union[bool, int]) -> int:
+def setDebug(isDebug: Union[bool, int], /) -> int:
     """Enable or disable debug logging to stdout/stderr (positional argument only).
 
     Args:
         isDebug: True/1 to enable debug logs, False/0 to disable (default False).
 
     Returns:
-        0 on success.
+        0 on success, or -1 on invalid argument.
     """
 
-def setWebpQuality(quality: int) -> int:
+def setWebpQuality(quality: int, /) -> int:
     """Set WebP output encoding quality (positional argument only).
 
     Args:
-        quality: Quality from 1 (smaller output, lower quality) to 100 (best quality,
-            default 100).
+        quality: Quality from 1 to 99 (lossy WebP) or 100 (lossless WebP, default 100).
 
     Returns:
         0 on success, or -1 if ``quality`` is outside 1..100.
     """
 
-def setAutoTransform(flag: bool) -> int:
+def setAutoTransform(flag: bool, /) -> int:
     """Enable or disable automatic EXIF orientation transform on decode (positional argument only).
 
     Args:
@@ -468,7 +467,7 @@ def setAutoTransform(flag: bool) -> int:
         0 on success, or -1 on invalid argument.
     """
 
-def setRealcuganSyncgap(syncgap: int) -> int:
+def setRealcuganSyncgap(syncgap: int, /) -> int:
     """Set Real-CUGAN tile syncgap mode (positional argument only).
 
     Args:
@@ -499,7 +498,7 @@ def getModelCacheSize() -> int:
         Current LRU cache capacity (default 6; 0 means caching is disabled).
     """
 
-def setModelPath(path: Optional[str] = None) -> int:
+def setModelPath(path: Optional[str] = None, /) -> int:
     """Set the custom root directory for model files (positional argument only).
 
     Args:
@@ -508,10 +507,10 @@ def setModelPath(path: Optional[str] = None) -> int:
             uses the ``sr_vulkan`` package directory.
 
     Returns:
-        0 on success.
+        0 on success, or -1 on invalid argument or path resolution failure.
     """
 
-def getModelName(modelIndex: int) -> Optional[str]:
+def getModelName(modelIndex: int, /) -> Optional[str]:
     """Get the model name for a built-in or registered custom model index (positional argument only).
 
     Args:
@@ -528,7 +527,7 @@ def getModelList() -> List[ModelInfo]:
     Returns:
         List of ``ModelInfo`` dicts with keys ``index``, ``ttaIndex``, ``name``,
         ``modelDir``, ``fileName``, ``engine``, ``scale``, ``noise``,
-        ``prepadding``, and ``isBuiltin``.
+        ``prepadding``, ``isBuiltin``, ``isAutoRoute``, and ``routeTargets``.
     """
 
 def registerModel(
@@ -777,6 +776,8 @@ def load2(block: int = 0) -> Optional[LoadResult]:
             - ``"procTick"`` (``float``): Inference stage time in seconds.
             - ``"encodeTick"`` (``float``): Encode stage time in seconds.
             - ``"error"`` (``str``): Per-task error message (empty string on success).
+            - ``"errorCode"`` (``str``): Machine-readable error code (``"ok"``, ``"oom"``,
+              ``"device_lost"``, ``"model_error"``, ``"io_error"``, ``"invalid_params"``).
 
         Returns None if not initialized, stopped, or no result is ready in non-blocking mode.
     """

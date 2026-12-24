@@ -13,6 +13,8 @@ std::atomic<bool> IsExitFlag(false);
 static std::mutex g_mutex;
 static std::mutex g_lifecycle_mutex;
 static std::condition_variable g_lifecycle_cv;
+static std::mutex g_stop_thread_mutex;
+static std::thread g_stop_thread;
 static SrLifecycleState g_lifecycle_state = SrLifecycleState::UNINIT;
 static bool g_lifecycle_transitioning = false;
 static int g_active_sync_calls = 0;
@@ -168,6 +170,24 @@ static void sr_finalize_stop()
     g_lifecycle_cv.notify_all();
 }
 
+static void sr_join_pending_stop_thread()
+{
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(g_stop_thread_mutex);
+        if (g_stop_thread.joinable())
+        {
+            if (g_stop_thread.get_id() == std::this_thread::get_id())
+                return;
+            toJoin = std::move(g_stop_thread);
+        }
+    }
+    if (toJoin.joinable())
+    {
+        toJoin.join();
+    }
+}
+
 static void* sr_to_stop(void* args)
 {
     (void)args;
@@ -252,6 +272,8 @@ int sr_init()
         }
         g_lifecycle_transitioning = true;
     }
+
+    sr_join_pending_stop_thread();
 
 #if _WIN32
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -390,6 +412,11 @@ int sr_stop(bool wait)
         g_lifecycle_cv.wait(lock, []() { return !g_lifecycle_transitioning; });
         if (g_lifecycle_state == SrLifecycleState::UNINIT)
         {
+            lock.unlock();
+            if (wait)
+            {
+                sr_join_pending_stop_thread();
+            }
             return 0;
         }
         if (g_lifecycle_state == SrLifecycleState::STOPPING)
@@ -397,6 +424,8 @@ int sr_stop(bool wait)
             if (wait)
             {
                 g_lifecycle_cv.wait(lock, []() { return g_lifecycle_state == SrLifecycleState::UNINIT; });
+                lock.unlock();
+                sr_join_pending_stop_thread();
             }
             return 0;
         }
@@ -406,6 +435,7 @@ int sr_stop(bool wait)
         encodeJobs = TotalJobsEncode;
     }
 
+    sr_join_pending_stop_thread();
     sr_pipeline_signal_stop(decodeJobs, encodeJobs);
 
     if (wait)
@@ -414,7 +444,8 @@ int sr_stop(bool wait)
     }
     else
     {
-        std::thread(sr_to_stop, nullptr).detach();
+        std::lock_guard<std::mutex> lock(g_stop_thread_mutex);
+        g_stop_thread = std::thread(sr_to_stop, nullptr);
     }
     return 0;
 }

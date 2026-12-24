@@ -32,6 +32,10 @@ private:
     ncnn::Pipeline* waifu2x_preproc_tta_f32;
     ncnn::Pipeline* waifu2x_postproc_tta_f32;
     ncnn::Layer* bicubic_2x;
+    ncnn::Layer* bicubic_3x;
+    ncnn::Layer* bicubic_4x;
+    int input_blob_index;
+    int output_blob_index;
 };
 
 #endif // WAIFU2X_H

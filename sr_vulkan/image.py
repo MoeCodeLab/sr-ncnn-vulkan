@@ -46,7 +46,17 @@ def _infer_format(output_path: Path, explicit_format: Optional[str]) -> str:
     return _EXT_TO_FORMAT.get(output_path.suffix.lower(), "")
 
 
+_SOFTWARE_GPU_MARKERS = ("LLVM", "MICROSOFT BASIC RENDER DRIVER", "SWIFTSHADER")
+
+
+def _is_software_gpu(name: str) -> bool:
+    upper = (name or "").upper()
+    return any(marker in upper for marker in _SOFTWARE_GPU_MARKERS)
+
+
 def _resolve_model_native_scale(sr_mod: Any, model_index: int) -> float:
+    if model_index < 0:
+        return 1.0
     if hasattr(sr_mod, "getModelList"):
         try:
             for item in sr_mod.getModelList():
@@ -71,7 +81,7 @@ def _ensure_initialized(
 
     gpu_infos = sr_mod.getGpuInfo()
     if gpu_id is None:
-        use_cpu = status < 0 or not gpu_infos or (len(gpu_infos) == 1 and "LLVM" in gpu_infos[0])
+        use_cpu = status < 0 or not gpu_infos or (len(gpu_infos) == 1 and _is_software_gpu(gpu_infos[0]))
         if use_cpu:
             threads = cpu_num if cpu_num > 0 else sr_mod.getCpuCoreNum()
             code = sr_mod.initSet(-1, threads)
@@ -129,6 +139,9 @@ def upscale_image(
     Returns:
         ``ImageUpscaleResult`` dictionary with output path, dimensions, bit depth, and timings.
     """
+    if width < 0 or height < 0 or (width > 0) != (height > 0):
+        raise ValueError("width and height must both be > 0 when specified")
+
     if sr_module is None:
         from . import sr_vulkan as sr_module
 

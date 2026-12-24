@@ -305,7 +305,7 @@ sr_py_set_debug(PyObject* self, PyObject* args)
     {
         PyErr_Clear();
         sr_set_error("invalid params");
-        Py_RETURN_NONE;
+        return PyLong_FromLong(-1);
     }
     sr_set_debug(bool(isDebug));
     return PyLong_FromLong(0);
@@ -481,7 +481,7 @@ sr_py_set_path(PyObject* self, PyObject* args)
     {
         PyErr_Clear();
         sr_set_error("invalid params");
-        Py_RETURN_NONE;
+        return PyLong_FromLong(-1);
     }
     if (pyModelPathObj && pyModelPathObj != Py_None)
     {
@@ -490,7 +490,7 @@ sr_py_set_path(PyObject* self, PyObject* args)
         {
             PyErr_Clear();
             sr_set_error("invalid path");
-            Py_RETURN_NONE;
+            return PyLong_FromLong(-1);
         }
         std::wstring pathCopy(modelPath);
         PyMem_Free(modelPath);
@@ -505,7 +505,7 @@ sr_py_set_path(PyObject* self, PyObject* args)
     {
         PyErr_Clear();
         sr_set_error("invalid params");
-        Py_RETURN_NONE;
+        return PyLong_FromLong(-1);
     }
     if (modelPath)
     {
@@ -521,7 +521,7 @@ sr_py_set_path(PyObject* self, PyObject* args)
     if (sts < 0)
     {
         sr_set_error("failed to resolve default model path");
-        Py_RETURN_NONE;
+        return PyLong_FromLong(-1);
     }
     return PyLong_FromLong(sts);
 }
@@ -591,8 +591,8 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
         sr_set_error("sr_vulkan not init");
         return PyLong_FromLong(-1);
     }
-    const char* b = NULL;
-    Py_ssize_t size;
+    Py_buffer view;
+    memset(&view, 0, sizeof(view));
     int sts = 1;
     int callBack = 0;
     int modelIndex = 0;
@@ -600,44 +600,57 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
     int width = 0;
     int high = 0;
     int tileSize = 0;
-    float scale = 0;
+    float scale = 0.0f;
 
     char* kwarg_names[] = { (char*)"data",(char*)"modelIndex",(char*)"backId",(char*)"scale", (char*)"format", (char *)"tileSize", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#iif|si", kwarg_names, &b, &size, &modelIndex, &callBack, &scale, &format, &tileSize))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iif|si", kwarg_names, &view, &modelIndex, &callBack, &scale, &format, &tileSize))
     {
         PyErr_Clear();
+        memset(&view, 0, sizeof(view));
+        modelIndex = 0;
+        callBack = 0;
+        scale = 0.0f;
+        width = 0;
+        high = 0;
+        format = NULL;
+        tileSize = 0;
         char* kwarg_names2[] = { (char*)"data",(char*)"modelIndex",(char*)"backId", (char*)"width", (char*)"height",(char*)"format", (char*)"tileSize", NULL};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#iiii|si", kwarg_names2, &b, &size, &modelIndex, &callBack, &width, &high, &format, &tileSize))
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iiii|si", kwarg_names2, &view, &modelIndex, &callBack, &width, &high, &format, &tileSize))
         {
             PyErr_Clear();
             sr_set_error("invalid params");
             return PyLong_FromLong(-2);
         }
+        scale = 0.0f;
     }
-        
-    if (!b || size <= 0 || static_cast<size_t>(size) > static_cast<size_t>(INT_MAX))
+
+    if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
+        PyBuffer_Release(&view);
         sr_set_error("invalid data");
         return PyLong_FromLong(-3);
     }
-    unsigned char* data = NULL;
 
-    PyThreadState* save;
-    save = PyEval_SaveThread();
-    data = (unsigned char*)malloc(static_cast<size_t>(size));
+    const size_t dataSize = static_cast<size_t>(view.len);
+    unsigned char* data = (unsigned char*)malloc(dataSize);
     if (!data)
     {
-        PyEval_RestoreThread(save);
+        PyBuffer_Release(&view);
         sr_set_error("out of memory");
         return PyLong_FromLong(-3);
     }
-    memcpy(data, b, static_cast<size_t>(size));
+    memcpy(data, view.buf, dataSize);
+    std::string fmtCopy(format ? format : "");
+    PyBuffer_Release(&view);
+
+    PyThreadState* save;
+    save = PyEval_SaveThread();
     sts = sr_addData(
         data,
-        static_cast<unsigned int>(size),
+        static_cast<unsigned int>(dataSize),
         callBack,
         modelIndex,
-        format,
+        fmtCopy.empty() ? NULL : fmtCopy.c_str(),
         static_cast<unsigned long>(width > 0 ? width : 0),
         static_cast<unsigned long>(high > 0 ? high : 0),
         scale,
@@ -741,6 +754,13 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*if|si", kwarg_names, &view, &modelIndex, &scale, &format, &tileSize))
     {
         PyErr_Clear();
+        memset(&view, 0, sizeof(view));
+        modelIndex = 0;
+        scale = 0.0f;
+        width = 0;
+        height = 0;
+        format = NULL;
+        tileSize = 0;
         char* kwarg_names2[] = { (char*)"data", (char*)"modelIndex", (char*)"width", (char*)"height", (char*)"format", (char*)"tileSize", NULL };
         if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iii|si", kwarg_names2, &view, &modelIndex, &width, &height, &format, &tileSize))
         {
@@ -748,6 +768,7 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
             sr_set_error("invalid params");
             Py_RETURN_NONE;
         }
+        scale = 0.0f;
     }
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
@@ -1016,7 +1037,7 @@ sr_py_get_gpu_core(PyObject* self, PyObject* args, PyObject* kwargs)
     {
         PyErr_Clear();
         sr_set_error("invalid params");
-        Py_RETURN_NONE;
+        return PyLong_FromLong(-1);
     }
     int gpu_queue_count = 0;
     PyThreadState* save = PyEval_SaveThread();

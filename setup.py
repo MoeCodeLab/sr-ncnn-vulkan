@@ -1,8 +1,6 @@
 import setuptools, sys, os
-from shutil import copyfile, copytree, rmtree
+from setuptools import Extension
 from setuptools.command.build_ext import build_ext
-import subprocess
-from distutils.core import Extension
 import platform
 import logging
 import pathlib
@@ -25,19 +23,20 @@ class CMakeExtension(Extension):
         
         
 class BuildExt(build_ext):
-    def run(self):
-        for ext in self.extensions:
-            if isinstance(ext, CMakeExtension):
-                self.build_cmake(ext)
-        super().run()
+    def build_extension(self, ext):
+        if isinstance(ext, CMakeExtension):
+            self.build_cmake(ext)
+        else:
+            super().build_extension(ext)
 
     def build_cmake(self, ext):
         cwd = pathlib.Path().absolute()
 
         build_temp = f"{pathlib.Path(self.build_temp)}/{ext.name}"
         os.makedirs(build_temp, exist_ok=True)
-        extdir = pathlib.Path(self.get_ext_fullpath(ext.name))
-        extdir.mkdir(parents=True, exist_ok=True)
+        extdir = pathlib.Path(self.get_ext_fullpath(ext.name)).parent.absolute()
+        out_dir = extdir / "sr_vulkan"
+        out_dir.mkdir(parents=True, exist_ok=True)
         all_build_args = []
         
         if Plat == "darwin" and ("arm64" in platform.machine() or IsMacosBuildUniversal2):
@@ -48,12 +47,13 @@ class BuildExt(build_ext):
                 ] 
                 
         config = "Debug" if self.debug else "Release"
-        print("out_file, {}".format(str(extdir.parent.absolute()) + "/sr_vulkan/"))
+        out_dir_str = str(out_dir)
+        print("out_file, {}".format(out_dir_str))
         cmake_args = [
-            "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + str(extdir.parent.absolute()) + "/sr_vulkan/",
-            "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=" + str(extdir.parent.absolute()) + "/sr_vulkan/",
-            "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=" + str(extdir.parent.absolute()) + "/sr_vulkan/",
-            "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE="+ str(extdir.parent.absolute()) + "/sr_vulkan/",
+            "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + out_dir_str,
+            "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=" + out_dir_str,
+            "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=" + out_dir_str,
+            "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE=" + out_dir_str,
             "-DCMAKE_BUILD_TYPE=" + config,
         ]
         if Plat == "darwin":
@@ -108,16 +108,15 @@ setuptools.setup(
     classifiers=[
         "Operating System :: OS Independent",
         "Programming Language :: Python :: 3",
-        'Programming Language :: Python :: 3.6',
-        'Programming Language :: Python :: 3.7',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
-        'Programming Language :: Python :: 3.11',
-        'Programming Language :: Python :: 3.12',
+        "Programming Language :: Python :: 3.8",
+        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
         "License :: OSI Approved :: MIT License",
     ],
-    python_requires = ">=3.6",
+    python_requires=">=3.8",
     include_package_data=True,
     entry_points={
         "pyinstaller40": [

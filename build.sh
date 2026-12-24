@@ -1,6 +1,6 @@
 LIB_NAME=sr-vulkan
-$TAG_NAME='v3.1.0'
-PACKAGE_PREFIX=${LIB_NAME}-${TAG_NAME}}
+TAG_NAME='v3.1.0'
+PACKAGE_PREFIX=${LIB_NAME}-${TAG_NAME}
 PACKAGENAME=${PACKAGE_PREFIX}-ubuntu
 oldPath=`pwd`
 # Vulkan SDK
@@ -35,19 +35,19 @@ mkdir -p build && cd build
 cmake -DCMAKE_BUILD_TYPE=Release \
       -DVulkan_LIBRARY="$oldPath/VulkanSDK/linux/libvulkan.so" \
       -DVulkan_INCLUDE_DIR="$oldPath/VulkanSDK/Include" \
-      -DDCMAKE_VERBOSE_MAKEFILE=On \
+      -DCMAKE_VERBOSE_MAKEFILE=ON \
       -DNCNN_VULKAN=ON \
       -DNCNN_BUILD_TOOLS=OFF \
       -DNCNN_BUILD_EXAMPLES=OFF \
-      # -DPYTHON_INCLUDE_DIRS=$PYTHON_INCLUDE_DIRS \
       ../src
-cmake --build .
+cmake --build . -j
 # cp libsr_vulkan.so sr_vulkan.so
 strip -x sr_vulkan.so
 
 # Package
 cd $oldPath
-mkdir -p $PACKAGENAME
-cp README.md LICENSE $PACKAGENAME
-cp build/sr_vulkan.so $PACKAGENAME
-cp -r sr_vulkan/models test $PACKAGENAME
+mkdir -p "$PACKAGENAME/sr_vulkan"
+cp README.md LICENSE "$PACKAGENAME"
+cp sr_vulkan/*.py sr_vulkan/*.pyi sr_vulkan/py.typed "$PACKAGENAME/sr_vulkan/"
+cp build/sr_vulkan.so "$PACKAGENAME/sr_vulkan/"
+cp -r test "$PACKAGENAME"

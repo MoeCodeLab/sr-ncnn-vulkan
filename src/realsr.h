@@ -38,7 +38,11 @@ private:
     ncnn::Pipeline* realsr_postproc_f32;
     ncnn::Pipeline* realsr_preproc_tta_f32;
     ncnn::Pipeline* realsr_postproc_tta_f32;
+    ncnn::Layer* bicubic_2x;
+    ncnn::Layer* bicubic_3x;
     ncnn::Layer* bicubic_4x;
+    int input_blob_index;
+    int output_blob_index;
 };
 
 #endif // REALSR_H

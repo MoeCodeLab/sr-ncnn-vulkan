@@ -175,17 +175,31 @@ enum SrProcessError : int
 
 static inline int sr_classify_vk_error(const ncnn::VulkanDevice* vkdev, int stage_err)
 {
-    if (vkdev && vkdev->vkdevice() && ncnn::vkDeviceWaitIdle)
+    if (vkdev && stage_err == SR_PROC_ERR_VK_SUBMIT)
     {
-        VkResult vkret = ncnn::vkDeviceWaitIdle(vkdev->vkdevice());
-        if (vkret == VK_ERROR_DEVICE_LOST)
-            return SR_PROC_ERR_VK_DEVICE_LOST;
-        if (vkret == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        // Do not call vkDeviceWaitIdle() here: Vulkan requires host external
+        // synchronization on all VkQueues of the VkDevice, which is violated
+        // under concurrent inference threads.
+        if (vkdev->get_heap_budget() == 0)
             return SR_PROC_ERR_OOM;
-        if (vkret == VK_ERROR_OUT_OF_HOST_MEMORY)
-            return SR_PROC_ERR_VK_OUT_OF_HOST_MEMORY;
     }
     return stage_err;
+}
+
+ncnn::Mutex& sr_spirv_compile_mutex();
+
+static inline int sr_find_blob_index(
+    const std::vector<const char*>& names,
+    const std::vector<int>& indexes,
+    const char* preferred)
+{
+    const size_t n = names.size() < indexes.size() ? names.size() : indexes.size();
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (names[i] && preferred && std::strcmp(names[i], preferred) == 0)
+            return indexes[i];
+    }
+    return indexes.empty() ? -1 : indexes[0];
 }
 
 static inline void sr_apply_vk_workarounds(const ncnn::VulkanDevice* vkdev, ncnn::Option& opt)

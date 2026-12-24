@@ -29,12 +29,46 @@ if(USE_SYSTEM_PNG)
 endif()
 
 if(USE_SYSTEM_WEBP)
-    set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
-    find_package(WebP)
-    if(NOT TARGET webp)
-        message(WARNING "webp target not found! USE_SYSTEM_WEBP will be turned off.")
-        set(USE_SYSTEM_WEBP OFF)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(SYSTEM_WEBP QUIET libwebp libwebpdemux libwebpmux)
     endif()
+    if(SYSTEM_WEBP_FOUND)
+        target_include_directories(sr-vulkan PRIVATE ${SYSTEM_WEBP_INCLUDE_DIRS})
+        target_link_directories(sr-vulkan PRIVATE ${SYSTEM_WEBP_LIBRARY_DIRS})
+        set(WebP_LIBRARIES ${SYSTEM_WEBP_LIBRARIES})
+    else()
+        find_package(WebP QUIET)
+        if(TARGET WebP::webp)
+            set(WebP_LIBRARIES WebP::webp WebP::webpdemux WebP::libwebpmux)
+        elseif(TARGET webp)
+            set(WebP_LIBRARIES webp webpdemux webpmux)
+        else()
+            message(WARNING "webp target not found! USE_SYSTEM_WEBP will be turned off.")
+            set(USE_SYSTEM_WEBP OFF)
+        endif()
+    endif()
+endif()
+
+if(USE_SYSTEM_JXL)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(SYSTEM_JXL QUIET libjxl libjxl_threads)
+    endif()
+    if(SYSTEM_JXL_FOUND)
+        target_include_directories(sr-vulkan PRIVATE ${SYSTEM_JXL_INCLUDE_DIRS})
+        target_link_directories(sr-vulkan PRIVATE ${SYSTEM_JXL_LIBRARY_DIRS})
+        set(JXL_LIBRARIES ${SYSTEM_JXL_LIBRARIES})
+    else()
+        message(WARNING "libjxl not found! USE_SYSTEM_JXL will be turned off.")
+        set(USE_SYSTEM_JXL OFF)
+    endif()
+endif()
+
+if(MSVC)
+    set(DEPS_PIC_CMAKE_ARGS -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+else()
+    set(DEPS_PIC_CMAKE_ARGS -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_FLAGS=-fPIC -DCMAKE_C_FLAGS=-fPIC)
 endif()
 
 if(NOT USE_SYSTEM_JPEG)
@@ -63,8 +97,7 @@ if(NOT USE_SYSTEM_JPEG)
             -DWITH_CRT_DLL=ON
             -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
             -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
-            -DCMAKE_CXX_FLAGS="-fPIC"
-            -DCMAKE_C_FLAGS="-fPIC"
+            ${DEPS_PIC_CMAKE_ARGS}
         BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
     )
@@ -111,8 +144,7 @@ if(NOT USE_SYSTEM_ZLIB)
             -DWITH_RUNTIME_CPU_DETECTION=ON
             -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
             -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
-            -DCMAKE_CXX_FLAGS="-fPIC"
-            -DCMAKE_C_FLAGS="-fPIC"
+            ${DEPS_PIC_CMAKE_ARGS}
         BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
     )
@@ -154,8 +186,7 @@ if(NOT USE_SYSTEM_PNG)
                 -DPNG_HARDWARE_OPTIMIZATIONS=ON
                 -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
                 -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
-                -DCMAKE_CXX_FLAGS="-fPIC"
-                -DCMAKE_C_FLAGS="-fPIC"
+                ${DEPS_PIC_CMAKE_ARGS}
             BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
             INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         )
@@ -179,8 +210,7 @@ if(NOT USE_SYSTEM_PNG)
                 -DZLIB_USE_STATIC_LIBS=TRUE
                 -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
                 -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
-                -DCMAKE_CXX_FLAGS="-fPIC"
-                -DCMAKE_C_FLAGS="-fPIC"
+                ${DEPS_PIC_CMAKE_ARGS}
             BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
             INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         )
@@ -233,8 +263,7 @@ if(NOT USE_SYSTEM_WEBP)
             -DWEBP_ENABLE_SWAP_16BIT_CSP=OFF
             -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
             -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
-            -DCMAKE_CXX_FLAGS="-fPIC"
-            -DCMAKE_C_FLAGS="-fPIC"
+            ${DEPS_PIC_CMAKE_ARGS}
         BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
     )
@@ -286,8 +315,7 @@ if(NOT USE_SYSTEM_JXL)
             -DBUILD_TESTING=OFF
             -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
             -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
-            -DCMAKE_CXX_FLAGS="-fPIC"
-            -DCMAKE_C_FLAGS="-fPIC"
+            ${DEPS_PIC_CMAKE_ARGS}
         BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
     )

@@ -21,5 +21,8 @@ AGENTS.md
 PROJECT_DOCS.md
 todo.md
 test/sr-tmp/
+test/integration/results/
 sr_vulkan/sr_vulkan.pyd
-sr-vulan-v3.0.0-windows/
+sr_vulkan/sr_vulkan.so
+sr-vulan-*-*/
+sr-vulkan-*-*/

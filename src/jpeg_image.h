@@ -66,6 +66,7 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
 {
     struct jpeg_decompress_struct cinfo;
     struct safe_jpeg_error_mgr jerr;
+    std::memset(&cinfo, 0, sizeof(cinfo));
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     cinfo.err->error_exit = safe_jpeg_error_exit;
@@ -170,6 +171,7 @@ SR_NOINLINE static bool jpeg_compress_core(int w, int h, int c, const unsigned c
 {
     struct jpeg_compress_struct cinfo;
     struct safe_jpeg_error_mgr jerr;
+    std::memset(&cinfo, 0, sizeof(cinfo));
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     cinfo.err->error_exit = safe_jpeg_error_exit;

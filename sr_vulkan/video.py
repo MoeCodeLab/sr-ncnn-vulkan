@@ -70,8 +70,11 @@ _HIGH_BIT_PIX_FMTS = (
 )
 _HDR_TRCS = ("smpte2084", "arib-std-b67")
 _HW_10BIT_P010_ENCODERS = ("nvenc", "qsv", "vaapi", "amf", "mf")
+_HW_ENCODERS_NO_CRF = ("nvenc", "qsv", "vaapi", "amf", "mf", "videotoolbox", "v4l2m2m", "rkmpp", "omx")
+_HW_ENCODERS_NO_PRESET = ("vaapi", "videotoolbox", "amf", "v4l2m2m", "rkmpp", "omx")
 _UNKNOWN_COLOR_VALUES = ("", "unknown", "unspecified", "reserved")
 _MP4_LIKE_EXTENSIONS = frozenset({".mp4", ".m4v", ".mov"})
+_UNSET: Any = object()
 
 
 def _subprocess_kwargs() -> Dict[str, Any]:
@@ -260,17 +263,25 @@ def probe_video(
     fmt_info = payload.get("format") or {}
 
     video_stream = None
+    fallback_video_stream = None
     has_audio = False
     has_subtitles = False
     for stream in streams:
         ctype = stream.get("codec_type")
-        if ctype == "video" and video_stream is None:
-            video_stream = stream
+        if ctype == "video":
+            disposition = stream.get("disposition") or {}
+            is_attached_pic = int(disposition.get("attached_pic") or 0) == 1
+            if fallback_video_stream is None:
+                fallback_video_stream = stream
+            if not is_attached_pic and video_stream is None:
+                video_stream = stream
         elif ctype == "audio":
             has_audio = True
         elif ctype == "subtitle":
             has_subtitles = True
 
+    if video_stream is None:
+        video_stream = fallback_video_stream
     if video_stream is None:
         raise RuntimeError(f"No video stream found in: {input_str}")
 
@@ -316,7 +327,7 @@ def probe_video(
     color_space = str(video_stream.get("color_space") or "")
     color_range = str(video_stream.get("color_range") or "")
 
-    return VideoInfo(
+    info_dict = VideoInfo(
         width=width,
         height=height,
         fps=fps,
@@ -334,6 +345,12 @@ def probe_video(
         hasSubtitles=has_subtitles,
         rotation=rotation,
     )
+    if video_stream.get("index") is not None:
+        try:
+            info_dict["videoStreamIndex"] = int(video_stream["index"])  # type: ignore[typeddict-unknown-key]
+        except (TypeError, ValueError):
+            pass
+    return info_dict
 
 
 def _read_exact(stream: Any, size: int) -> bytes:
@@ -400,8 +417,8 @@ def upscale_video(
     tile_size: int = 0,
     bit_depth: Union[int, str] = "auto",
     vcodec: Optional[str] = None,
-    crf: Optional[int] = 18,
-    preset: Optional[str] = "medium",
+    crf: Optional[int] = _UNSET,  # type: ignore[assignment]
+    preset: Optional[str] = _UNSET,  # type: ignore[assignment]
     pix_fmt: Optional[str] = None,
     copy_audio: bool = True,
     copy_subtitles: bool = True,
@@ -433,6 +450,9 @@ def upscale_video(
     if in_w <= 0 or in_h <= 0:
         raise RuntimeError(f"Invalid probed video dimensions: {in_w}x{in_h}")
 
+    if width < 0 or height < 0 or (width > 0) != (height > 0):
+        raise ValueError("width and height must both be > 0 when specified")
+
     if width > 0 and height > 0:
         out_w, out_h = int(width), int(height)
     else:
@@ -461,8 +481,11 @@ def upscale_video(
     dec_cmd: List[str] = [ffmpeg_str, "-hide_banner", "-v", "error"]
     if extra_input_args:
         dec_cmd.extend(str(a) for a in extra_input_args)
+    video_stream_index = info.get("videoStreamIndex")
+    map_spec = f"0:{video_stream_index}" if video_stream_index is not None else "0:v:0"
     dec_cmd.extend([
         "-i", input_str,
+        "-map", map_spec,
         "-r", info["fpsStr"],
         "-f", "rawvideo",
         "-pix_fmt", pipe_pix_fmt,
@@ -485,11 +508,17 @@ def upscale_video(
         sub_codec = "mov_text" if Path(output_str).suffix.lower() in _MP4_LIKE_EXTENSIONS else "copy"
         enc_cmd.extend(["-map", "1:s?", "-c:s", sub_codec])
 
+    out_vcodec_l = out_vcodec.lower()
+    is_hw_no_crf = any(hw in out_vcodec_l for hw in _HW_ENCODERS_NO_CRF)
+    is_hw_no_preset = any(hw in out_vcodec_l for hw in _HW_ENCODERS_NO_PRESET)
+    effective_preset = (None if is_hw_no_preset else "medium") if preset is _UNSET else preset
+    effective_crf = (None if is_hw_no_crf else 18) if crf is _UNSET else crf
+
     enc_cmd.extend(["-c:v", out_vcodec, "-pix_fmt", out_pix_fmt])
-    if preset:
-        enc_cmd.extend(["-preset", str(preset)])
-    if crf is not None:
-        enc_cmd.extend(["-crf", str(crf)])
+    if effective_preset:
+        enc_cmd.extend(["-preset", str(effective_preset)])
+    if effective_crf is not None:
+        enc_cmd.extend(["-crf", str(effective_crf)])
 
     for flag, val in (
         ("-color_primaries", info["colorPrimaries"]),
@@ -544,8 +573,13 @@ def upscale_video(
         assert dec_proc.stdout is not None and enc_proc.stdin is not None
         while True:
             raw_in = _read_exact(dec_proc.stdout, in_frame_bytes)
-            if len(raw_in) < in_frame_bytes:
+            if len(raw_in) == 0:
                 break
+            if len(raw_in) < in_frame_bytes:
+                raise RuntimeError(
+                    f"FFmpeg decoder produced truncated frame at frame {frames_done}: "
+                    f"expected {in_frame_bytes} bytes, got {len(raw_in)} bytes"
+                )
 
             res = sr_module.processRaw(
                 raw_in,

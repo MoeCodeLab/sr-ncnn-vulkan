@@ -26,7 +26,10 @@
 #include "jxl_image.h"
 #include "common_image.h"
 
-static void check_to_resize(Task& v)
+static constexpr unsigned long SR_MAX_RESIZE_DIM = 65536UL;
+static constexpr uint64_t SR_MAX_RESIZE_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+static bool check_to_resize(Task& v)
 {
     std::list<ncnn::Mat*>::iterator it;
 
@@ -39,26 +42,43 @@ static void check_to_resize(Task& v)
 
         if ((v.toW > 0 && v.toH > 0) && (v.toW != (unsigned long)inimage->w || v.toH != (unsigned long)inimage->h))
         {
+            if (v.toW > SR_MAX_RESIZE_DIM || v.toH > SR_MAX_RESIZE_DIM ||
+                static_cast<uint64_t>(v.toW) * static_cast<uint64_t>(v.toH) * static_cast<uint64_t>(inimage->elemsize) > SR_MAX_RESIZE_BYTES)
+            {
+                v.err = "target resize dimensions exceed maximum supported limit";
+                v.err_code = "invalid_params";
+                return false;
+            }
             ncnn::Mat* new_mat = new ncnn::Mat();
             new_mat->create((int)v.toW, (int)v.toH, (size_t)inimage->elemsize, inimage->elempack);
             if (new_mat->empty())
             {
                 delete new_mat;
-                continue;
+                v.err = "failed to allocate resized image buffer";
+                v.err_code = "oom";
+                return false;
             }
             int alpha_channel = (inimage->elempack == 4) ? 3 : STBIR_ALPHA_CHANNEL_NONE;
             stbir_datatype dtype = sr_is_16bit_mat(*inimage) ? STBIR_TYPE_UINT16 : STBIR_TYPE_UINT8;
-            stbir_resize(inimage->data, inimage->w, inimage->h, 0, new_mat->data, (int)v.toW, (int)v.toH, 0, dtype, inimage->elempack, alpha_channel, 0,
+            int resize_ok = stbir_resize(inimage->data, inimage->w, inimage->h, 0, new_mat->data, (int)v.toW, (int)v.toH, 0, dtype, inimage->elempack, alpha_channel, 0,
                 STBIR_EDGE_CLAMP, STBIR_EDGE_CLAMP,
-                STBIR_FILTER_BOX, STBIR_FILTER_BOX,
+                STBIR_FILTER_DEFAULT, STBIR_FILTER_DEFAULT,
                 STBIR_COLORSPACE_SRGB, nullptr
             );
+            if (!resize_ok)
+            {
+                delete new_mat;
+                v.err = "image resize failed";
+                v.err_code = "io_error";
+                return false;
+            }
 
             inimage->release();
             delete inimage;
             *it = new_mat;
         }
     }
+    return true;
 }
 
 static bool ensure_8bit_outimage(Task& v)
@@ -134,26 +154,30 @@ bool to_save(Task &v)
 {
     if (!v.save_format.compare("bmp"))
     {
-        check_to_resize(v);
+        if (!check_to_resize(v))
+            return false;
         if (!ensure_8bit_outimage(v))
             return false;
         return bmp_save(v);
     }
     else if (!v.save_format.compare("png"))
     {
-        check_to_resize(v);
+        if (!check_to_resize(v))
+            return false;
         return png_save(v);
     }
     else if (!v.save_format.compare("jpg") || !v.save_format.compare("jpeg"))
     {
-        check_to_resize(v);
+        if (!check_to_resize(v))
+            return false;
         if (!ensure_8bit_outimage(v))
             return false;
         return jpg_save(v);
     }
     else if (!v.save_format.compare("webp"))
     {
-        check_to_resize(v);
+        if (!check_to_resize(v))
+            return false;
         if (!ensure_8bit_outimage(v))
             return false;
         if (v.outImage.size() <= 1)
@@ -163,12 +187,14 @@ bool to_save(Task &v)
     }
     else if (!v.save_format.compare("apng"))
     {
-        check_to_resize(v);
+        if (!check_to_resize(v))
+            return false;
         return apng_save(v);
     }
     else if (!v.save_format.compare("jxl"))
     {
-        check_to_resize(v);
+        if (!check_to_resize(v))
+            return false;
         return jxl_save(v);
     }
     return false;
@@ -315,10 +341,10 @@ bool to_load(Task& v)
     if(!isSuc)
     {
         isSuc = stbi_xload(v);
-        if (!isSuc) 
+        if (!isSuc && v.err.empty()) 
         {
             const char* err = stbi_failure_reason();
-            if (err)
+            if (err && err[0] != '\0')
             {
                 v.err = err;
             }

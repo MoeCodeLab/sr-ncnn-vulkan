@@ -1,8 +1,4 @@
 import setuptools, sys, os
-from shutil import copyfile, copytree, rmtree
-from setuptools.command.build_ext import build_ext
-import subprocess
-from distutils.core import Extension
 
 this_directory = os.path.abspath(os.path.dirname(__file__))
 with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
@@ -28,13 +24,15 @@ setuptools.setup(
     classifiers=[
         "Operating System :: OS Independent",
         "Programming Language :: Python :: 3",
-        'Programming Language :: Python :: 3.6',
-        'Programming Language :: Python :: 3.7',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
-        'Programming Language :: Python :: 3.11',
-        'Programming Language :: Python :: 3.12',
+        "Programming Language :: Python :: 3.8",
+        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
+        "Programming Language :: Python :: 3.15",
+        "Programming Language :: Python :: 3.16",
         "License :: OSI Approved :: MIT License",
     ],
     entry_points={
@@ -42,9 +40,10 @@ setuptools.setup(
             "hook-dirs = sr_vulkan:get_hook_dirs"
         ]
     },
-    python_requires = ">=3.6",
+    python_requires=">=3.8",
     include_package_data=True,
 )
-# python setup2.py bdist_wheel --plat-name=win-amd64 --python-tag=cp36.cp37.cp38.cp39.cp310.cp311.cp312.cp313
-# python3 setup2.py bdist_wheel --plat-name=manylinux_2_31_aarch64 --python-tag=cp39
-# python3 setup2.py bdist_wheel --plat-name=macosx_10_9_universal2 --python-tag=cp36.cp37.cp38.cp39.cp310.cp311.cp312.cp313
+# NOTE: sr_vulkan does not use Py_LIMITED_API (abi3); package one wheel per CPython minor version:
+# python setup2.py bdist_wheel --plat-name=win-amd64 --python-tag=cp311 --abi-tag=cp311
+# python3 setup2.py bdist_wheel --plat-name=manylinux_2_31_aarch64 --python-tag=cp311 --abi-tag=cp311
+# python3 setup2.py bdist_wheel --plat-name=macosx_10_9_universal2 --python-tag=cp311 --abi-tag=cp311

@@ -43,14 +43,11 @@ fi
 export VULKAN_SDK=`pwd`/MoltenVK/MoltenVK
 
 PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
-echo $PY_INC
--DPython3_EXECUTABLE="$(which python3)" \
--DPython3_INCLUDE_DIR="/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Headers" \
+echo "$PY_INC"
 
 OPENMP_INCLUDE=`pwd`/openmp-11.0.0.src/build/install/include
 OPENMP_LIB=`pwd`/openmp-11.0.0.src/build/install/lib/libomp.a
-cp $OPENMP_INCLUDE/* $VULKAN_SDK/../MoltenVK/include
-cp $OPENMP_INCLUDE/* src/ncnn/src/
+cp "$OPENMP_INCLUDE"/* "$VULKAN_SDK/../MoltenVK/include"
 
 # Python x86_64
 # PYTHON_BIN=/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3
@@ -81,8 +78,8 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_OSX_ARCHITECTURES="x86_64" \
       -DCMAKE_SYSTEM_PROCESSOR="x86_64" \
       -DCMAKE_SYSTEM_NAME="Darwin" \
-      -DOpenMP_C_FLAGS="-Xclang -fopenmp" \
-      -DOpenMP_CXX_FLAGS="-Xclang -fopenmp" \
+      -DOpenMP_C_FLAGS="-Xclang -fopenmp -I$OPENMP_INCLUDE" \
+      -DOpenMP_CXX_FLAGS="-Xclang -fopenmp -I$OPENMP_INCLUDE" \
       -DOpenMP_C_LIB_NAMES="libomp"\
       -DOpenMP_CXX_LIB_NAMES="libomp" \
       -DOpenMP_libomp_LIBRARY=$OPENMP_LIB \
@@ -106,8 +103,8 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_OSX_ARCHITECTURES="arm64" \
       -DCMAKE_SYSTEM_PROCESSOR="arm64" \
       -DCMAKE_SYSTEM_NAME="Darwin" \
-      -DOpenMP_C_FLAGS="-Xclang -fopenmp" \
-      -DOpenMP_CXX_FLAGS="-Xclang -fopenmp" \
+      -DOpenMP_C_FLAGS="-Xclang -fopenmp -I$OPENMP_INCLUDE" \
+      -DOpenMP_CXX_FLAGS="-Xclang -fopenmp -I$OPENMP_INCLUDE" \
       -DOpenMP_C_LIB_NAMES="libomp" \
       -DOpenMP_CXX_LIB_NAMES="libomp" \
       -DOpenMP_libomp_LIBRARY=$OPENMP_LIB \
@@ -121,7 +118,8 @@ strip -x sr_vulkan.so
 
 # Package
 cd $oldPath
-mkdir -p $PACKAGENAME
-cp README.md LICENSE $PACKAGENAME
-lipo -create build/sr_vulkan.so build_arm64/sr_vulkan.so -o $PACKAGENAME/sr_vulkan.so
+mkdir -p "$PACKAGENAME/sr_vulkan"
+cp README.md LICENSE "$PACKAGENAME"
+cp sr_vulkan/*.py sr_vulkan/*.pyi sr_vulkan/py.typed "$PACKAGENAME/sr_vulkan/"
+lipo -create build/sr_vulkan.so build_arm64/sr_vulkan.so -o "$PACKAGENAME/sr_vulkan/sr_vulkan.so"
 

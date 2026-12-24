@@ -114,6 +114,50 @@ class ImageHelperTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             upscale_image("nonexistent_input_file_xyz.jpg", "out.png", auto_init=False, sr_module=SimpleNamespace())
 
+    def test_upscale_image_skip_model_preserves_1x_scale_and_validates_partial_dims(self):
+        calls = []
+        fake_sr = SimpleNamespace(
+            init=lambda: 0,
+            setModelPath=lambda p: 0,
+            getGpuInfo=lambda: ["Microsoft Basic Render Driver"],
+            getCpuCoreNum=lambda: 6,
+            initSet=lambda gpu, cpu=0: (calls.append(("initSet", gpu, cpu)) or 0),
+            getModelList=lambda: [],
+            process=lambda data, model, **kw: (
+                calls.append(("process", model, kw))
+                or {
+                    "data": b"OUT_WEBP",
+                    "format": "webp",
+                    "inFormat": "png",
+                    "inWidth": 32,
+                    "inHeight": 24,
+                    "outWidth": 32,
+                    "outHeight": 24,
+                    "bitDepth": 8,
+                    "modelIndex": model,
+                    "isAnimated": False,
+                    "tick": 0.01,
+                    "decodeTick": 0.005,
+                    "procTick": 0.0,
+                    "encodeTick": 0.005,
+                    "error": "",
+                }
+            ),
+            getLastError=lambda: "",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.png"
+            dst = Path(tmp) / "out.webp"
+            src.write_bytes(b"PNG")
+
+            with self.assertRaises(ValueError):
+                upscale_image(src, dst, width=100, auto_init=False, sr_module=fake_sr)
+
+            upscale_image(src, dst, model_index=-1, sr_module=fake_sr)
+            self.assertEqual(calls[0], ("initSet", -1, 6))
+            self.assertEqual(calls[1][1], -1)
+            self.assertEqual(calls[1][2]["scale"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

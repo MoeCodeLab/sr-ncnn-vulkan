@@ -1,4 +1,4 @@
-$LIB_NAME='sr-vulan'
+$LIB_NAME='sr-vulkan'
 $TAG_NAME='v3.1.0'
 $PACKAGE_PREFIX=($LIB_NAME + '-' + $TAG_NAME)
 $PACKAGENAME=($PACKAGE_PREFIX + '-windows')
@@ -53,8 +53,7 @@ mkdir -Force build_win; Set-Location .\build_win\
 cmake `
       -DVulkan_LIBRARY="..\VulkanSDK\windows\vulkan-1.lib" `
       -DVulkan_INCLUDE_DIR="..\VulkanSDK\Include" `
-      -DDCMAKE_BUILD_TYPE="Release" `
-      -DDCMAKE_VERBOSE_MAKEFILE=On `
+      -DCMAKE_BUILD_TYPE="Release" `
       -DNCNN_VULKAN=ON `
       -DNCNN_BUILD_TOOLS=OFF `
       -DNCNN_BUILD_EXAMPLES=OFF `
@@ -70,11 +69,11 @@ $filePath = "sr_vulkan.pyd"
 if (Test-Path -Path $filePath) {
     # Package
     Set-Location $oldPath
-    mkdir -Force "$($PACKAGENAME)"
+    mkdir -Force "$($PACKAGENAME)\sr_vulkan"
     Copy-Item -Force -Verbose -Path "README.md" -Destination "$($PACKAGENAME)"
     Copy-Item -Force -Verbose -Path "LICENSE" -Destination "$($PACKAGENAME)"
-    Copy-Item -Force -Verbose -Path "build_win\Release\sr_vulkan.pyd" -Destination "$($PACKAGENAME)"
-    Copy-Item -Force -Verbose -Recurse -Path "sr_vulkan\models" -Destination "$($PACKAGENAME)"
+    Copy-Item -Force -Verbose -Path "sr_vulkan\*.py", "sr_vulkan\*.pyi", "sr_vulkan\py.typed" -Destination "$($PACKAGENAME)\sr_vulkan"
+    Copy-Item -Force -Verbose -Path "build_win\Release\sr_vulkan.pyd" -Destination "$($PACKAGENAME)\sr_vulkan"
     Copy-Item -Force -Verbose -Recurse -Path "test" -Destination "$($PACKAGENAME)"
 } else {
     Write-Host "sr_vulkan.pyd not found"
