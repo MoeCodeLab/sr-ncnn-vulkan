@@ -1,0 +1,305 @@
+#include "sr_codec.h"
+#include "sr_internal.h"
+#include "other_image.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+
+bool sr_is_valid_save_format(const std::string& fmt)
+{
+    return fmt.empty() || !fmt.compare("jpg") || !fmt.compare("jpeg") ||
+        !fmt.compare("png") || !fmt.compare("webp") ||
+        !fmt.compare("bmp") || !fmt.compare("apng") || !fmt.compare("jxl");
+}
+
+bool sr_image_load(Task& v)
+{
+    return to_load(v);
+}
+
+bool sr_image_save(Task& v)
+{
+    return to_save(v);
+}
+
+void sr_image_resize(Task& v)
+{
+    check_to_resize(v);
+}
+
+bool sr_image_ensure_8bit(Task& v)
+{
+    return ensure_8bit_outimage(v);
+}
+
+const char* sr_image_last_error()
+{
+    return stbi_failure_reason();
+}
+
+bool sr_image_is_grayscale(const Task& v)
+{
+    if (v.inImage.empty() || !v.inImage.front())
+        return false;
+    const ncnn::Mat& img = *v.inImage.front();
+    const int w = img.w;
+    const int h = img.h;
+    const int c = img.elempack;
+    if (w <= 0 || h <= 0 || (c != 3 && c != 4) || !img.data)
+        return false;
+
+    const bool is16 = sr_is_16bit_mat(img);
+    const unsigned char* data8 = static_cast<const unsigned char*>(img.data);
+    const uint16_t* data16 = static_cast<const uint16_t*>(img.data);
+    const size_t totalPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const size_t step = (totalPixels > 65536) ? (totalPixels / 65536) : 1;
+
+    size_t validPixels = 0;
+    size_t coloredPixels = 0;
+    size_t vividPixels = 0;
+
+    for (size_t idx = 0; idx < totalPixels; idx += step)
+    {
+        int r, g, b;
+        if (is16)
+        {
+            const uint16_t* px = data16 + idx * static_cast<size_t>(c);
+            if (c == 4 && (px[3] >> 8) < 16)
+                continue;
+            r = px[0] >> 8;
+            g = px[1] >> 8;
+            b = px[2] >> 8;
+        }
+        else
+        {
+            const unsigned char* px = data8 + idx * static_cast<size_t>(c);
+            if (c == 4 && px[3] < 16)
+                continue;
+            r = px[0];
+            g = px[1];
+            b = px[2];
+        }
+        ++validPixels;
+        int maxv = std::max(r, std::max(g, b));
+        int minv = std::min(r, std::min(g, b));
+        int diff = maxv - minv;
+        if (diff > 24)
+        {
+            ++coloredPixels;
+            if (diff > 48)
+                ++vividPixels;
+        }
+    }
+
+    if (validPixels == 0)
+        return true;
+
+    // Color if >= 1.0% visible pixels have chroma diff > 24 or >= 0.2% have chroma diff > 48
+    if (coloredPixels * 100 >= validPixels)
+        return false;
+    if (vividPixels * 500 >= validPixels)
+        return false;
+    return true;
+}
+
+int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride)
+{
+    std::string saveFormat;
+    if (format)
+        saveFormat = format;
+    std::transform(saveFormat.begin(), saveFormat.end(), saveFormat.begin(), ::tolower);
+    if (!sr_is_valid_save_format(saveFormat))
+    {
+        sr_set_error("invalid pictrue format");
+        return -1;
+    }
+
+    Task v;
+    v.id = 1;
+    v.fileDate = const_cast<unsigned char*>(data);
+    v.fileSize = static_cast<int>(size);
+    v.callBack = 0;
+    v.modelIndex = -1;
+    v.toH = toH;
+    v.toW = toW;
+    v.webp_quality = sr_get_global_webp_quality();
+    v.auto_transfom = (autoTransformOverride < 0) ? sr_get_global_auto_transform() : (autoTransformOverride != 0);
+    v.save_format = saveFormat;
+
+    struct timespec decodeStart;
+    timespec_get(&decodeStart, TIME_UTC);
+    bool isSuc = to_load(v);
+    v.update_decode_ms(decodeStart);
+    v.fileDate = NULL;
+
+    if (!isSuc)
+    {
+        if (v.err.empty())
+            v.err = "decode pictrue error";
+        v.err_code = "io_error";
+        v.isSuc = false;
+        v.update_all_ms();
+        sr_fill_task_result(v, result, true);
+        return 1;
+    }
+
+    if (!v.inImage.empty() && v.inImage.front())
+    {
+        v.inWidth = v.inImage.front()->w;
+        v.inHeight = v.inImage.front()->h;
+        v.isAnimated = (v.inImage.size() > 1);
+    }
+
+    v.outImage = std::move(v.inImage);
+    v.inImage.clear();
+
+    struct timespec encodeStart;
+    timespec_get(&encodeStart, TIME_UTC);
+    bool saveSuc = to_save(v);
+    if (saveSuc && !v.outImage.empty() && v.outImage.front())
+    {
+        v.outWidth = v.outImage.front()->w;
+        v.outHeight = v.outImage.front()->h;
+    }
+    v.clear_out_image();
+    v.update_encode_ms(encodeStart);
+    v.update_all_ms();
+
+    if (!saveSuc)
+    {
+        const char* err = stbi_failure_reason();
+        if (err && v.err.empty())
+            v.err = err;
+        if (v.err.empty())
+            v.err = "encode pictrue error";
+        v.err_code = "io_error";
+        v.isSuc = false;
+    }
+    sr_fill_task_result(v, result, true);
+    return 1;
+}
+
+int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result)
+{
+    result = SrDecodeRawResult();
+    if (!data || size == 0)
+    {
+        result.err = "invalid data";
+        result.isSuc = false;
+        return 1;
+    }
+
+    Task v;
+    v.id = 1;
+    v.fileDate = const_cast<unsigned char*>(data);
+    v.fileSize = static_cast<int>(size);
+    v.callBack = 0;
+    v.modelIndex = -1;
+    v.auto_transfom = (autoTransformOverride < 0) ? sr_get_global_auto_transform() : (autoTransformOverride != 0);
+
+    bool isSuc = to_load(v);
+    v.fileDate = NULL;
+
+    if (!isSuc || v.inImage.empty() || !v.inImage.front() || v.inImage.front()->empty())
+    {
+        result.err = v.err.empty() ? "decode image error" : v.err;
+        result.isSuc = false;
+        v.clear_in_image();
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    // Keep only the first frame for raw preview decode
+    ncnn::Mat* first = v.inImage.front();
+    v.inImage.pop_front();
+    v.clear_in_image();
+    v.outImage.push_back(first);
+
+    const int origW = first->w;
+    const int origH = first->h;
+    const int origBitDepth = sr_is_16bit_mat(*first) ? 16 : (v.bitDepth > 0 ? v.bitDepth : 8);
+    const std::string detectedFormat = v.load_format;
+
+    if (maxEdge > 0)
+    {
+        const int maxDim = std::max(origW, origH);
+        if (maxDim > maxEdge)
+        {
+            if (origW >= origH)
+            {
+                v.toW = static_cast<unsigned long>(maxEdge);
+                v.toH = static_cast<unsigned long>(std::max(1, static_cast<int>(std::lround(static_cast<double>(origH) * static_cast<double>(maxEdge) / static_cast<double>(origW)))));
+            }
+            else
+            {
+                v.toH = static_cast<unsigned long>(maxEdge);
+                v.toW = static_cast<unsigned long>(std::max(1, static_cast<int>(std::lround(static_cast<double>(origW) * static_cast<double>(maxEdge) / static_cast<double>(origH)))));
+            }
+            check_to_resize(v);
+        }
+    }
+
+    if (!ensure_8bit_outimage(v) || v.outImage.empty() || !v.outImage.front() || v.outImage.front()->empty())
+    {
+        result.err = "failed to convert decoded image to 8-bit";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    ncnn::Mat* outMat = v.outImage.front();
+    const int outW = outMat->w;
+    const int outH = outMat->h;
+    const int outC = outMat->elempack;
+    if (outW <= 0 || outH <= 0 || (outC != 3 && outC != 4))
+    {
+        result.err = "unsupported decoded channel count";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    const size_t pixels = static_cast<size_t>(outW) * static_cast<size_t>(outH);
+    if (static_cast<size_t>(outH) > SIZE_MAX / static_cast<size_t>(outW) ||
+        pixels > SIZE_MAX / static_cast<size_t>(outC))
+    {
+        result.err = "decoded raw image size overflow";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    const size_t outBytes = pixels * static_cast<size_t>(outC);
+    void* outBuf = malloc(outBytes);
+    if (!outBuf)
+    {
+        result.err = "out of memory allocating decoded raw buffer";
+        result.isSuc = false;
+        v.clear_out_image();
+        v.iccProfile.clear();
+        return 1;
+    }
+
+    std::memcpy(outBuf, outMat->data, outBytes);
+    v.clear_out_image();
+    v.iccProfile.clear();
+
+    result.data = outBuf;
+    result.dataSize = outBytes;
+    result.width = outW;
+    result.height = outH;
+    result.channels = outC;
+    result.origWidth = origW;
+    result.origHeight = origH;
+    result.bitDepth = origBitDepth;
+    result.format = detectedFormat;
+    result.err.clear();
+    result.isSuc = true;
+    return 1;
+}

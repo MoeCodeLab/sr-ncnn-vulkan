@@ -1,0 +1,15 @@
+#ifndef SR_CODEC_H
+#define SR_CODEC_H
+
+#include "sr_main.h"
+#include <string>
+
+bool sr_is_valid_save_format(const std::string& fmt);
+bool sr_image_load(Task& v);
+bool sr_image_save(Task& v);
+void sr_image_resize(Task& v);
+bool sr_image_ensure_8bit(Task& v);
+bool sr_image_is_grayscale(const Task& v);
+const char* sr_image_last_error();
+
+#endif // SR_CODEC_H
