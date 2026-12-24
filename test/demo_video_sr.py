@@ -4,7 +4,7 @@ Synchronous video super-resolution demo (init -> setModelPath -> initSet -> upsc
 
 from pathlib import Path
 import time
-from sr_vulkan import VideoTaskController, sr_vulkan as sr, upscale_video
+from sr_vulkan import sr_vulkan as sr, upscale_video
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = SCRIPT_DIR / "sr-tmp"
@@ -38,24 +38,10 @@ def main():
         print(f"Device: {'CPU' if use_cpu else gpu_infos[0]} | model: {sr.getModelName(model_index)}")
 
         # 3. 同步流式超分视频（自动识别 8-bit / 10-bit 与色彩元数据，无损拷贝音轨与字幕）
-        #    可通过 VideoTaskController 在其他线程安全调用 pause()/resume()/cancel()
         # 3. Upscale video synchronously (auto-detects 8-bit / 10-bit & color metadata, copies audio/subtitles)
-        #    Use VideoTaskController to pause()/resume()/cancel() safely from another (e.g. GUI) thread.
-        controller = VideoTaskController()
-
-        def on_status(ev):
-            stage = ev["stage"]
-            if stage == "running":
-                total_str = str(ev["totalFrames"]) if ev["totalFrames"] > 0 else "?"
-                eta_str = f"{ev['eta']:.1f}s" if ev["eta"] is not None else "--"
-                print(
-                    f"\r[{stage}] {ev['frames']}/{total_str} ({ev['percent']:.1f}%) "
-                    f"| {ev['fps']:.2f} fps | ETA {eta_str}",
-                    end="",
-                    flush=True,
-                )
-            else:
-                print(f"\n[{stage}] frames={ev['frames']}/{ev['totalFrames']}")
+        def on_progress(done, total, fps):
+            total_str = str(total) if total > 0 else "?"
+            print(f"\rProgress: {done}/{total_str} frames ({fps:.2f} fps)", end="", flush=True)
             return True
 
         res = upscale_video(
@@ -66,9 +52,7 @@ def main():
             scale=2.0,
             bit_depth="auto",
             crf=18,
-            controller=controller,
-            status_callback=on_status,
-            callback_interval=0.1,
+            progress_callback=on_progress,
         )
         print(
             f"\nSaved: {res['outputPath']} | "

@@ -298,14 +298,11 @@ Requires an external `ffmpeg` executable (download from https://www.ffmpeg.org/ 
 
 ```python
 import time
-from sr_vulkan import VideoTaskController, sr_vulkan as sr, upscale_video
+from sr_vulkan import sr_vulkan as sr, upscale_video
 
 sr.init()
 sr.setModelPath("/path/to/models")
 assert sr.initSet(gpuId=0) == 0, sr.getLastError()
-
-# Thread-safe controller: call ctrl.pause() / ctrl.resume() / ctrl.cancel() from a GUI/control thread
-ctrl = VideoTaskController()
 
 try:
     res = upscale_video(
@@ -320,13 +317,9 @@ try:
         preset="medium",
         copy_audio=True,                # stream-copy audio tracks losslessly
         copy_subtitles=True,            # stream-copy subtitle tracks
-        hdr_mode="auto",                # "auto"/"passthrough" preserves color/HDR tags; "sdr" tone-maps HDR to BT.709
-        controller=ctrl,                # pause/resume/cancel safely (paused time excluded from avgFps & ETA)
-        status_callback=lambda ev: (    # structured VideoProgress dict (stage/percent/fps/eta); return False to cancel
-            print(f"\r[{ev['stage']}] {ev['percent']:.1f}% ({ev['fps']:.2f} fps)", end="", flush=True)
+        progress_callback=lambda done, total, fps: (
+            print(f"\rProgress: {done}/{total or '?'} ({fps:.2f} fps)", end="", flush=True)
         ),
-        callback_interval=0.1,          # minimum seconds between running callbacks (prevents UI flooding)
-        cleanup_on_cancel=True,         # automatically remove incomplete output file on cancel
     )
     print("\nDone:", res)
 finally:
@@ -442,7 +435,7 @@ For full type annotations, docstrings, and built-in `MODEL_*` constants, see [sr
 | **Configuration** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
 | **Synchronous SR & Convert** | `process(...)`, `processRaw(...)`, `convert(data, format="", width=0, height=0)` |
 | **Async Task Queue** | `add(...)`, `load2(block=0)`, `load(block=0)` *(deprecated)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
-| **High-Level File & Video Helpers** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `VideoTaskController`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
+| **High-Level File & Video Helpers** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
 | **Diagnostics** | `getLastError()`, `getVersion()` |
 
 ---

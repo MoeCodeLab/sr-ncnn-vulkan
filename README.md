@@ -298,14 +298,11 @@ if res and res["data"]:
 
 ```python
 import time
-from sr_vulkan import VideoTaskController, sr_vulkan as sr, upscale_video
+from sr_vulkan import sr_vulkan as sr, upscale_video
 
 sr.init()
 sr.setModelPath("/path/to/models")
 assert sr.initSet(gpuId=0) == 0, sr.getLastError()
-
-# 线程安全任务控制器：在 GUI / 控制线程中可随时调用 ctrl.pause() / ctrl.resume() / ctrl.cancel()
-ctrl = VideoTaskController()
 
 try:
     res = upscale_video(
@@ -320,13 +317,9 @@ try:
         preset="medium",
         copy_audio=True,                # 无损拷贝音轨
         copy_subtitles=True,            # 拷贝字幕轨
-        hdr_mode="auto",                # "auto"/"passthrough" 保留色彩与 HDR 标签；"sdr" 将 HDR 色调映射为 BT.709
-        controller=ctrl,                # 支持暂停/恢复/取消（暂停时长自动从 avgFps 与 ETA 中扣除）
-        status_callback=lambda ev: (    # 传结构化 VideoProgress 字典（含 stage/percent/fps/eta），返回 False 可取消
-            print(f"\r[{ev['stage']}] {ev['percent']:.1f}% ({ev['fps']:.2f} fps)", end="", flush=True)
+        progress_callback=lambda done, total, fps: (
+            print(f"\r进度: {done}/{total or '?'} ({fps:.2f} fps)", end="", flush=True)
         ),
-        callback_interval=0.1,          # 运行中回调最小间隔（秒），避免高频刷新 UI 卡顿
-        cleanup_on_cancel=True,         # 取消时自动清理残缺输出文件
     )
     print("\n完成:", res)
 finally:
@@ -442,7 +435,7 @@ if resized_res and resized_res["data"]:
 | **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
 | **同步超分与转换** | `process(...)`, `processRaw(...)`, `convert(data, format="", width=0, height=0)` |
 | **异步任务队列** | `add(...)`, `load2(block=0)`, `load(block=0)` *(已过期)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
-| **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `VideoTaskController`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
+| **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
 | **诊断信息** | `getLastError()`, `getVersion()` |
 
 ---
