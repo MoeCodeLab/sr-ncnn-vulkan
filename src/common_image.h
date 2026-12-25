@@ -272,11 +272,16 @@ static bool sr_png_scan_actl(const uint8_t* data, size_t len, uint32_t& num_fram
         const uint8_t* ctype = data + pos + 4;
         if (chunk_len > len - pos - 12)
             break;
-        if (std::memcmp(ctype, "acTL", 4) == 0 && chunk_len >= 8)
+        if (std::memcmp(ctype, "acTL", 4) == 0 && chunk_len == 8)
         {
-            num_frames = sr_read_be32(data + pos + 8);
-            num_plays = sr_read_be32(data + pos + 12);
-            has_actl = true;
+            uint32_t nf = sr_read_be32(data + pos + 8);
+            uint32_t np = sr_read_be32(data + pos + 12);
+            if (nf >= 1u && nf <= 0x7fffffffu && np <= 0x7fffffffu)
+            {
+                num_frames = nf;
+                num_plays = np;
+                has_actl = true;
+            }
         }
         else if (std::memcmp(ctype, "fcTL", 4) == 0)
         {

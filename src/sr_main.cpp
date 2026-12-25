@@ -77,6 +77,41 @@ int sr_get_global_webp_quality()
     return GlobalWebpQuality.load();
 }
 
+static std::atomic<int> GlobalAvifQuality(80);
+static std::atomic<int> GlobalAvifSpeed(6);
+
+int sr_get_global_avif_quality()
+{
+    return GlobalAvifQuality.load();
+}
+
+int sr_get_global_avif_speed()
+{
+    return GlobalAvifSpeed.load();
+}
+
+int sr_set_avif_quality(int quality)
+{
+    if (quality < 1 || quality > 100)
+    {
+        sr_set_error("avif quality must be in range 1..100");
+        return -1;
+    }
+    GlobalAvifQuality.store(quality);
+    return 0;
+}
+
+int sr_set_avif_speed(int speed)
+{
+    if (speed < 0 || speed > 10)
+    {
+        sr_set_error("avif speed must be in range 0..10");
+        return -1;
+    }
+    GlobalAvifSpeed.store(speed);
+    return 0;
+}
+
 bool sr_get_global_auto_transform()
 {
     return GlobalAutoTransform.load();

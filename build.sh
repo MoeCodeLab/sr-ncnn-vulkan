@@ -3,6 +3,8 @@ TAG_NAME='v3.2.0'
 PACKAGE_PREFIX=${LIB_NAME}-${TAG_NAME}
 PACKAGENAME=${PACKAGE_PREFIX}-ubuntu
 oldPath=`pwd`
+command -v perl >/dev/null 2>&1 || { echo "Error: perl is required to build libaom" >&2; exit 1; }
+command -v nasm >/dev/null 2>&1 || command -v yasm >/dev/null 2>&1 || { echo "Error: nasm or yasm is required to build libaom on x86_64" >&2; exit 1; }
 # Vulkan SDK
 # if [ ! -d "1.2.198.1" ];then
 #       wget 'https://sdk.lunarg.com/sdk/download/1.2.198.1/linux/vulkansdk-linux-x86_64-1.2.198.1.tar.gz?Human=true' \

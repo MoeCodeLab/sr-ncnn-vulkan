@@ -93,6 +93,7 @@ private:
     std::string error_;
     std::string errorCode_ = "ok";
 
+    std::vector<uint8_t> iccProfile_;
     std::vector<uint8_t> rawData_;
     std::unique_ptr<IAnimBackend> backend_;
 };

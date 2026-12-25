@@ -5,6 +5,7 @@
 #include <string>
 
 bool sr_is_valid_save_format(const std::string& fmt);
+bool sr_format_is_known_unsupported_save(const std::string& fmt);
 bool sr_format_is_single_frame(const std::string& fmt);
 bool sr_image_load(Task& v);
 bool sr_image_save(Task& v);

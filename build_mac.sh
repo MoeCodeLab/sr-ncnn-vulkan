@@ -4,6 +4,9 @@ TAG_NAME='v3.2.0'
 PACKAGE_PREFIX=${LIB_NAME}-${TAG_NAME}
 PACKAGENAME=${PACKAGE_PREFIX}-macos
 
+command -v perl >/dev/null 2>&1 || { echo "Error: perl is required to build libaom" >&2; exit 1; }
+command -v nasm >/dev/null 2>&1 || command -v yasm >/dev/null 2>&1 || { echo "Error: nasm or yasm is required to build x86_64 libaom (brew install nasm)" >&2; exit 1; }
+
 # OpemMP
 oldPath=`pwd`
 if [ ! -d "openmp-11.0.0.src" ];then

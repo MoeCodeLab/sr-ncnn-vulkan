@@ -126,7 +126,7 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation)
     }
 
     v.isAnimated = (anim_info.frame_count > 1);
-    v.loop_count = (anim_info.frame_count <= 1) ? 1 : static_cast<int>(anim_info.loop_count);
+    v.loop_count = (anim_info.frame_count <= 1) ? 1 : sr_clamp_u32_to_int(anim_info.loop_count);
 
     while (WebPAnimDecoderHasMoreFrames(dec))
     {

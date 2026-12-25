@@ -59,8 +59,8 @@ class BuildExt(build_ext):
         if Plat == "darwin":
             cmake_args += [
                 "-DUSE_STATIC_MOLTENVK=ON",
-                "-DOpenMP_C_FLAGS=\"-Xclang -fopenmp\"",
-                "-DOpenMP_CXX_FLAGS=\"-Xclang -fopenmp\"",
+                "-DOpenMP_C_FLAGS=-Xclang -fopenmp",
+                "-DOpenMP_CXX_FLAGS=-Xclang -fopenmp",
                 "-DOpenMP_C_LIB_NAMES=libomp",
                 "-DOpenMP_CXX_LIB_NAMES=libomp",
                 "-DCMAKE_SKIP_RPATH=TRUE" ,

@@ -56,6 +56,21 @@ static constexpr uint64_t SR_MAX_BATCH_DECODE_BYTES = 2ULL * 1024ULL * 1024ULL *
 int sr_set_max_decode_pixels(uint64_t maxPixels);
 uint64_t sr_get_max_decode_pixels();
 
+static inline void sr_ascii_tolower(std::string& s)
+{
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        unsigned char ch = static_cast<unsigned char>(s[i]);
+        if (ch >= 'A' && ch <= 'Z')
+            s[i] = static_cast<char>(ch + ('a' - 'A'));
+    }
+}
+
+static inline int sr_clamp_u32_to_int(uint32_t v)
+{
+    return (v > static_cast<uint32_t>(INT_MAX)) ? INT_MAX : static_cast<int>(v);
+}
+
 static inline bool sr_check_decode_dims(uint64_t w, uint64_t h, std::string& err, std::string& errCode)
 {
     if (w == 0 || h == 0)
@@ -102,11 +117,18 @@ public:
     float scale = 2;
     int tileSize = 0;
     int webp_quality = 100;
+    int avif_quality = 80;
+    int avif_speed = 6;
     bool auto_transfom = true;
     int bitDepth = 8;
     int inBitDepth = 8;
     int loop_count = 0;
     bool first_frame_only = false;
+    int decode_max_edge = 0;
+    int decode_max_w = 0;
+    int decode_max_h = 0;
+    int orig_width = 0;
+    int orig_height = 0;
     std::vector<uint8_t> iccProfile;
 
     double decode_tick = 0;
@@ -396,6 +418,8 @@ int sr_stop(bool wait = false);
 int sr_clear();
 int sr_set_debug(bool);
 int sr_set_webp_quality(int);
+int sr_set_avif_quality(int);
+int sr_set_avif_speed(int);
 int sr_set_auto_transform(bool);
 int sr_set_realcugan_syncgap(int);
 int sr_set_model_cache_size(int);

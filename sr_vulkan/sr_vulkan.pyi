@@ -288,7 +288,7 @@ MODEL_JANAI_AUTO_ESRGAN_UP2X_TTA: int = ...
 MODEL_JANAI_AUTO_ESRGAN_UP4X_TTA: int = ...
 
 # Type aliases
-_FORMAT = Literal["", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"]
+_FORMAT = Literal["", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl", "avif"]
 _ENGINE = Literal["realesrgan", "waifu2x", "realcugan", "realsr"]
 _ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg", "unsupported"]
 _PIXEL_FORMAT = Literal["auto", "rgb", "rgba", "bgra", "auto_bgra"]
@@ -296,6 +296,7 @@ _PIXEL_FORMAT = Literal["auto", "rgb", "rgba", "bgra", "auto_bgra"]
 _LOAD_RESULT = Tuple[Optional[bytes], str, int, float]
 
 HAS_SYNC_STOP: bool
+HAS_AVIF_ENCODE: bool
 
 class ModelInfo(TypedDict):
     """Model metadata dictionary returned by ``getModelList()``."""
@@ -533,6 +534,26 @@ def setWebpQuality(quality: int, /) -> int:
 
     Returns:
         0 on success, or -1 if ``quality`` is outside 1..100.
+    """
+
+def setAvifQuality(quality: int, /) -> int:
+    """Set AVIF output encoding quality (positional argument only).
+
+    Args:
+        quality: Quality from 1 to 99 (lossy AVIF) or 100 (lossless AVIF, default 80).
+
+    Returns:
+        0 on success, or -1 if ``quality`` is outside 1..100.
+    """
+
+def setAvifSpeed(speed: int, /) -> int:
+    """Set AVIF output encoding speed preset (positional argument only).
+
+    Args:
+        speed: Speed preset from 0 (slowest, best compression) to 10 (fastest, default 6).
+
+    Returns:
+        0 on success, or -1 if ``speed`` is outside 0..10.
     """
 
 def setAutoTransform(flag: bool, /) -> int:
@@ -877,19 +898,21 @@ def convert(
 
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl; preserves 16-bit for png/apng/jxl).
-        format: Optional export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+            apng, jxl, avif; preserves 16-bit for png/apng/jxl and 12-bit for avif).
+        format: Optional export format (``""`` keeps input format; ``gif`` defaults to ``webp``;
+            ``avif`` defaults to ``avif`` when ``HAS_AVIF_ENCODE`` is True else ``webp``).
             Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
-            ``"apng"``, ``"jxl"``.
+            ``"apng"``, ``"jxl"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
         width: Target output width in pixels (resizing occurs only when both
             ``width > 0`` and ``height > 0``).
         height: Target output height in pixels (resizing occurs only when both
             ``width > 0`` and ``height > 0``).
-        autoTransform: Optional per-call EXIF orientation override (None uses global setting).
+        autoTransform: Optional per-call EXIF/container orientation override (None uses global setting).
 
     Returns:
-        ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on codec error),
-        or None on invalid arguments/format (check ``getLastError()``).
+        ``LoadResult`` dict (``data`` is None and ``errorCode`` is ``"unsupported"`` /
+        ``"invalid_arg"`` / ``"io_error"`` / ``"oom"`` on error), or None on invalid
+        Python argument types (check ``getLastError()``).
     """
 
 def decodeRaw(

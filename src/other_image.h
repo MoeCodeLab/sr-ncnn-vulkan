@@ -198,6 +198,14 @@ bool to_save(Task &v)
             return false;
         return jxl_save(v);
     }
+#ifdef SR_ENABLE_AVIF_ENCODE
+    else if (!v.save_format.compare("avif"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        return save_avif(v);
+    }
+#endif
     return false;
 }
 

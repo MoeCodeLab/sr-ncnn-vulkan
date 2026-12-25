@@ -325,6 +325,7 @@ static void* sr_decode(void* args)
             Tosave.put(v);
             continue;
         }
+        v.first_frame_only = sr_format_is_single_frame(v.save_format);
         struct timespec start;
         timespec_get(&start, TIME_UTC);
         bool isSuc = sr_image_load(v);
@@ -596,6 +597,8 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     v.scale = scale;
     v.tileSize = tileSize;
     v.webp_quality = sr_get_global_webp_quality();
+    v.avif_quality = sr_get_global_avif_quality();
+    v.avif_speed = sr_get_global_avif_speed();
     v.auto_transfom = sr_get_global_auto_transform();
     if ((toH <= 0 || toW <= 0) && scale <= 0)
     {
@@ -610,7 +613,7 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
 
     if (format) v.save_format = format;
 
-    std::transform(v.save_format.begin(), v.save_format.end(), v.save_format.begin(), ::tolower);
+    sr_ascii_tolower(v.save_format);
     if (sr_is_valid_save_format(v.save_format))
     {
         Todecode.put(v);
@@ -643,11 +646,24 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     std::string saveFormat;
     if (format)
         saveFormat = format;
-    std::transform(saveFormat.begin(), saveFormat.end(), saveFormat.begin(), ::tolower);
+    sr_ascii_tolower(saveFormat);
     if (!sr_is_valid_save_format(saveFormat))
     {
-        sr_set_error("invalid picture format");
-        return -1;
+        Task errTask;
+        errTask.modelIndex = modelIndex;
+        errTask.isSuc = false;
+        if (sr_format_is_known_unsupported_save(saveFormat))
+        {
+            errTask.err = (saveFormat == "avif") ? "avif encoding is not enabled" : "gif encoding is not supported";
+            errTask.err_code = "unsupported";
+        }
+        else
+        {
+            errTask.err = "invalid picture format";
+            errTask.err_code = "invalid_arg";
+        }
+        sr_fill_task_result(errTask, result, true);
+        return 1;
     }
 
     Task v;
@@ -661,8 +677,11 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     v.scale = scale;
     v.tileSize = tileSize;
     v.webp_quality = sr_get_global_webp_quality();
+    v.avif_quality = sr_get_global_avif_quality();
+    v.avif_speed = sr_get_global_avif_speed();
     v.auto_transfom = sr_get_global_auto_transform();
     v.save_format = saveFormat;
+    v.first_frame_only = sr_format_is_single_frame(saveFormat);
 
     if (!sr_is_valid_model_index(v.modelIndex))
     {

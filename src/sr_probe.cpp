@@ -157,10 +157,10 @@ static bool probe_webp(const uint8_t* data, size_t size, SrProbeResult& out, boo
     out.origWidth = static_cast<int>(w);
     out.origHeight = static_cast<int>(h);
     out.isAnimated = is_anim;
-    out.frameCount = is_anim ? static_cast<int>(frame_count) : 1;
+    out.frameCount = is_anim ? sr_clamp_u32_to_int(frame_count) : 1;
     out.hasAlpha = (flags & ALPHA_FLAG) != 0;
     out.bitDepth = 8;
-    out.loopCount = is_anim ? static_cast<int>(loop_count) : 1;
+    out.loopCount = is_anim ? sr_clamp_u32_to_int(loop_count) : 1;
     out.orientation = orientation;
     return true;
 }
@@ -354,7 +354,7 @@ static bool probe_jxl(const uint8_t* data, size_t size, SrProbeResult& out, bool
     out.frameCount = is_anim ? 0 : 1;
     out.hasAlpha = (info.alpha_bits > 0);
     out.bitDepth = (info.bits_per_sample > 0) ? static_cast<int>(info.bits_per_sample) : 8;
-    out.loopCount = is_anim ? static_cast<int>(info.animation.num_loops) : 1;
+    out.loopCount = is_anim ? sr_clamp_u32_to_int(info.animation.num_loops) : 1;
     out.orientation = (info.orientation >= 1 && info.orientation <= 8) ? static_cast<int>(info.orientation) : 1;
     return true;
 }
@@ -406,6 +406,7 @@ static bool probe_bmp(const uint8_t* data, size_t size, SrProbeResult& out, bool
     int w = 0;
     int h = 0;
     int bpp = 0;
+    bool has_alpha = false;
 
     if (dib_size == 12)
     {
@@ -434,6 +435,33 @@ static bool probe_bmp(const uint8_t* data, size_t size, SrProbeResult& out, bool
         w = raw_w;
         h = (raw_h < 0) ? -raw_h : raw_h;
         bpp = static_cast<int>(sr_read_le16(data + 28));
+        if (bpp == 32)
+        {
+            uint32_t compress = 0;
+            if (size >= 34)
+            {
+                compress = static_cast<uint32_t>(data[30]) |
+                           (static_cast<uint32_t>(data[31]) << 8) |
+                           (static_cast<uint32_t>(data[32]) << 16) |
+                           (static_cast<uint32_t>(data[33]) << 24);
+            }
+            if (dib_size >= 56 && size >= 70)
+            {
+                uint32_t alpha_mask = static_cast<uint32_t>(data[66]) |
+                                      (static_cast<uint32_t>(data[67]) << 8) |
+                                      (static_cast<uint32_t>(data[68]) << 16) |
+                                      (static_cast<uint32_t>(data[69]) << 24);
+                has_alpha = (alpha_mask != 0);
+            }
+            else if (dib_size == 40 && compress == 3)
+            {
+                has_alpha = false;
+            }
+            else
+            {
+                has_alpha = true;
+            }
+        }
     }
     else
     {
@@ -454,7 +482,7 @@ static bool probe_bmp(const uint8_t* data, size_t size, SrProbeResult& out, bool
     out.origHeight = h;
     out.isAnimated = false;
     out.frameCount = 1;
-    out.hasAlpha = (bpp == 32);
+    out.hasAlpha = has_alpha;
     out.bitDepth = 8;
     out.loopCount = 1;
     out.orientation = 1;

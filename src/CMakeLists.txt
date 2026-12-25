@@ -6,6 +6,7 @@ set(CMAKE_POLICY_DEFAULT_CMP0069 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 project(sr-vulkan)
+include(GNUInstallDirs)
 
 set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 11)
@@ -137,5 +138,4 @@ endif()
 target_link_libraries(sr-vulkan ${SR_LINK_LIBRARIES})
 set_target_properties(sr-vulkan PROPERTIES OUTPUT_NAME "sr_vulkan" PREFIX "")
 
-include(GNUInstallDirs)
 install(TARGETS sr-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_LIBDIR})

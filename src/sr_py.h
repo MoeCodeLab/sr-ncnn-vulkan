@@ -40,6 +40,12 @@ static PyObject*
 sr_py_set_webp_quality(PyObject* self, PyObject* args);
 
 static PyObject*
+sr_py_set_avif_quality(PyObject* self, PyObject* args);
+
+static PyObject*
+sr_py_set_avif_speed(PyObject* self, PyObject* args);
+
+static PyObject*
 sr_py_set_auto_transform(PyObject* self, PyObject* args);
 
 static PyObject*
@@ -148,6 +154,20 @@ static PyMethodDef SrMethods[] = {
      "    quality: Quality from 1 (smaller output, lower quality) to 100 (best quality, default 100).\n"
      "Returns:\n"
      "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
+    {"setAvifQuality", (PyCFunction)sr_py_set_avif_quality, METH_VARARGS,
+     "setAvifQuality(quality) -> int\n\n"
+     "Set AVIF output encoding quality (positional argument only).\n"
+     "Args:\n"
+     "    quality: Quality from 1 to 100 (100 = lossless, default 80).\n"
+     "Returns:\n"
+     "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
+    {"setAvifSpeed", (PyCFunction)sr_py_set_avif_speed, METH_VARARGS,
+     "setAvifSpeed(speed) -> int\n\n"
+     "Set AVIF output encoding speed preset (positional argument only).\n"
+     "Args:\n"
+     "    speed: Speed from 0 (slowest, best compression) to 10 (fastest, default 6).\n"
+     "Returns:\n"
+     "    0 on success, -1 if speed is out of range (0..10) or invalid.\n"},
     {"setAutoTransform", (PyCFunction)sr_py_set_auto_transform, METH_VARARGS,
      "setAutoTransform(flag) -> int\n\n"
      "Enable or disable automatic EXIF orientation transform on decode (positional argument only).\n"
@@ -228,15 +248,15 @@ static PyMethodDef SrMethods[] = {
      "Synchronously convert image format and/or resize an image (does not require init/initSet),\n"
      "returning a load2()-compatible dict.\n"
      "Args:\n"
-     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl; 8/16-bit).\n"
-     "    format: Optional export format ('' keeps input format; gif defaults to webp).\n"
-     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl'.\n"
+     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl, avif; 8/10/12/16-bit).\n"
+     "    format: Optional export format ('' keeps input format; gif defaults to webp; avif defaults to avif if HAS_AVIF_ENCODE else webp).\n"
+     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl', and 'avif' (when HAS_AVIF_ENCODE is True).\n"
      "    width: Optional target width in pixels (resize occurs only when both width > 0 and height > 0).\n"
      "    height: Optional target height in pixels (resize occurs only when both width > 0 and height > 0).\n"
-     "    autoTransform: Optional per-call EXIF orientation override (None uses global setting).\n"
+     "    autoTransform: Optional per-call EXIF/container orientation override (None uses global setting).\n"
      "Returns:\n"
-     "    Dict with the same keys as load2() ('data' is None and 'error' is non-empty on codec error),\n"
-     "    or None on invalid arguments/format (check getLastError()).\n"},
+     "    Dict with the same keys as load2() ('data' is None and 'errorCode' is 'unsupported'/'invalid_arg'/'io_error'/'oom' on error),\n"
+     "    or None on Python argument-type failure.\n"},
     {"decodeRaw", (PyCFunction)sr_py_decode_raw, METH_VARARGS | METH_KEYWORDS,
      "decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat='auto') -> dict\n\n"
      "Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit raw pixels without init/initSet.\n"
@@ -445,6 +465,19 @@ static int sr_vulkan_exec(PyObject *m) {
         Py_DECREF(Py_True);
         return -1;
     }
+#ifdef SR_ENABLE_AVIF_ENCODE
+    Py_INCREF(Py_True);
+    if (PyModule_AddObject(m, "HAS_AVIF_ENCODE", Py_True) < 0) {
+        Py_DECREF(Py_True);
+        return -1;
+    }
+#else
+    Py_INCREF(Py_False);
+    if (PyModule_AddObject(m, "HAS_AVIF_ENCODE", Py_False) < 0) {
+        Py_DECREF(Py_False);
+        return -1;
+    }
+#endif
     static std::once_flag atexit_flag;
     std::call_once(atexit_flag, []() {
         Py_AtExit(sr_py_atexit_handler);

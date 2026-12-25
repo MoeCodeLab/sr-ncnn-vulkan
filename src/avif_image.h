@@ -29,9 +29,14 @@ static inline bool sr_is_avif_candidate(const uint8_t* data, size_t size, bool& 
     if (std::memcmp(data + 4, "ftyp", 4) != 0)
         return false;
 
-    uint32_t box_size = sr_read_be32(data);
-    if (box_size < 16 || box_size > size)
+    uint32_t raw_box_size = sr_read_be32(data);
+    uint32_t box_size = 0;
+    if (raw_box_size == 0)
         box_size = static_cast<uint32_t>(std::min<size_t>(size, 64u));
+    else if (raw_box_size < 12)
+        return false;
+    else
+        box_size = static_cast<uint32_t>(std::min<size_t>(raw_box_size, std::min<size_t>(size, 64u)));
 
     const uint8_t* major = data + 8;
     if (std::memcmp(major, "heic", 4) == 0 || std::memcmp(major, "heix", 4) == 0 ||
@@ -121,6 +126,8 @@ static inline int sr_avif_normalize_loop_count(int image_count, int repetition_c
         return 1;
     if (repetition_count < 0)
         return 0; // AVIF_REPETITION_COUNT_INFINITE (-1) or UNKNOWN (-2) -> infinite
+    if (repetition_count >= INT_MAX)
+        return INT_MAX;
     return repetition_count + 1;
 }
 
@@ -128,12 +135,13 @@ static inline void sr_avif_configure_decoder(avifDecoder* dec, bool for_probe = 
 {
     dec->maxThreads = 1;
     dec->strictFlags = AVIF_STRICT_DISABLED;
-    dec->imageDimensionLimit = AVIF_DEFAULT_IMAGE_DIMENSION_LIMIT;
     if (for_probe)
     {
+        dec->imageDimensionLimit = 0;
         dec->imageSizeLimit = AVIF_DEFAULT_IMAGE_SIZE_LIMIT;
         return;
     }
+    dec->imageDimensionLimit = static_cast<uint32_t>(SR_MAX_DECODE_DIM);
     uint64_t max_pixels = sr_get_max_decode_pixels();
     if (max_pixels == 0 || max_pixels > static_cast<uint64_t>(AVIF_DEFAULT_IMAGE_SIZE_LIMIT))
         dec->imageSizeLimit = AVIF_DEFAULT_IMAGE_SIZE_LIMIT;
@@ -446,5 +454,191 @@ static inline bool load_avif(Task& v)
     }
     return true;
 }
+
+#ifdef SR_ENABLE_AVIF_ENCODE
+static inline bool save_avif(Task& v)
+{
+    if (v.outImage.empty())
+    {
+        v.err = "empty outimage";
+        return false;
+    }
+
+    ncnn::Mat* first_ptr = *v.outImage.begin();
+    if (!first_ptr || first_ptr->empty() || first_ptr->w <= 0 || first_ptr->h <= 0 ||
+        (first_ptr->elempack != 3 && first_ptr->elempack != 4))
+    {
+        v.err = "invalid outimage";
+        return false;
+    }
+
+    const int width = first_ptr->w;
+    const int height = first_ptr->h;
+    const int channels = first_ptr->elempack;
+    const bool is16 = sr_is_16bit_mat(*first_ptr);
+    const size_t bytes_per_pixel = is16 ? (static_cast<size_t>(channels) * 2u) : static_cast<size_t>(channels);
+    if (first_ptr->elemsize != bytes_per_pixel)
+    {
+        v.err = "invalid outimage";
+        return false;
+    }
+
+    for (std::list<ncnn::Mat*>::iterator it = v.outImage.begin(); it != v.outImage.end(); ++it)
+    {
+        if (!*it || (*it)->empty() || (*it)->w != width || (*it)->h != height ||
+            (*it)->elempack != channels || (*it)->elemsize != bytes_per_pixel)
+        {
+            v.err = "inconsistent avif frame dimensions";
+            return false;
+        }
+    }
+
+    const bool is_animation = (v.outImage.size() > 1);
+    const int quality = std::max(1, std::min(100, v.avif_quality));
+    const int speed = std::max(0, std::min(10, v.avif_speed));
+    const bool lossless = (quality == 100);
+    const uint32_t avif_depth = is16 ? 12u : 8u;
+    const avifPixelFormat yuv_fmt = lossless ? AVIF_PIXEL_FORMAT_YUV444 : AVIF_PIXEL_FORMAT_YUV420;
+
+    avifEncoder* enc = avifEncoderCreate();
+    if (!enc)
+    {
+        v.err = "failed to create avif encoder";
+        v.err_code = "oom";
+        return false;
+    }
+
+    enc->maxThreads = 2;
+    enc->speed = speed;
+    enc->quality = lossless ? AVIF_QUALITY_LOSSLESS : quality;
+    enc->qualityAlpha = lossless ? AVIF_QUALITY_LOSSLESS : quality;
+    enc->autoTiling = AVIF_TRUE;
+    if (is_animation)
+    {
+        enc->timescale = 1000;
+        enc->repetitionCount = (v.loop_count <= 0) ? AVIF_REPETITION_COUNT_INFINITE : (v.loop_count - 1);
+    }
+
+    avifRWData output = AVIF_DATA_EMPTY;
+    bool ok = true;
+
+    std::list<ncnn::Mat*>::iterator it = v.outImage.begin();
+    std::list<int>::iterator dur_it = v.inFrame.begin();
+    bool first_frame = true;
+
+    for (; it != v.outImage.end(); ++it, first_frame = false)
+    {
+        ncnn::Mat& frame = **it;
+        int duration_ms = 100;
+        if (dur_it != v.inFrame.end())
+        {
+            duration_ms = (*dur_it > 0) ? *dur_it : 1;
+            ++dur_it;
+        }
+
+        avifImage* img = avifImageCreate(static_cast<uint32_t>(width), static_cast<uint32_t>(height), avif_depth, yuv_fmt);
+        if (!img)
+        {
+            v.err = "out of memory allocating avif image";
+            v.err_code = "oom";
+            ok = false;
+            break;
+        }
+
+        img->yuvRange = AVIF_RANGE_FULL;
+        bool has_valid_icc = false;
+        if (first_frame && !v.iccProfile.empty() && sr_is_valid_rgb_icc(v.iccProfile.data(), v.iccProfile.size()))
+        {
+            if (avifImageSetProfileICC(img, v.iccProfile.data(), v.iccProfile.size()) == AVIF_RESULT_OK)
+                has_valid_icc = true;
+        }
+        if (has_valid_icc)
+        {
+            img->colorPrimaries = AVIF_COLOR_PRIMARIES_UNSPECIFIED;
+            img->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_UNSPECIFIED;
+        }
+        else
+        {
+            img->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+            img->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+        }
+        img->matrixCoefficients = lossless ? AVIF_MATRIX_COEFFICIENTS_IDENTITY : AVIF_MATRIX_COEFFICIENTS_BT601;
+
+        avifRGBImage rgb;
+        avifRGBImageSetDefaults(&rgb, img);
+        rgb.format = (channels == 4) ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB;
+        // Input Mat is 16-bit full-range 0..65535 when is16; libavif scales cleanly to 12-bit YUV.
+        rgb.depth = is16 ? 16u : 8u;
+        rgb.alphaPremultiplied = AVIF_FALSE;
+        rgb.maxThreads = 1;
+        if (!lossless && yuv_fmt == AVIF_PIXEL_FORMAT_YUV420)
+            rgb.chromaDownsampling = AVIF_CHROMA_DOWNSAMPLING_SHARP_YUV;
+        rgb.pixels = static_cast<uint8_t*>(frame.data);
+        rgb.rowBytes = static_cast<uint32_t>(static_cast<size_t>(width) * bytes_per_pixel);
+
+        avifResult res = avifImageRGBToYUV(img, &rgb);
+        if (res == AVIF_RESULT_NOT_IMPLEMENTED && rgb.chromaDownsampling == AVIF_CHROMA_DOWNSAMPLING_SHARP_YUV)
+        {
+            rgb.chromaDownsampling = AVIF_CHROMA_DOWNSAMPLING_AUTOMATIC;
+            res = avifImageRGBToYUV(img, &rgb);
+        }
+        if (res != AVIF_RESULT_OK)
+        {
+            v.err = avifResultToString(res);
+            v.err_code = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+            avifImageDestroy(img);
+            ok = false;
+            break;
+        }
+
+        avifAddImageFlags flags = is_animation ? AVIF_ADD_IMAGE_FLAG_NONE : AVIF_ADD_IMAGE_FLAG_SINGLE;
+        uint64_t duration_ts = is_animation ? static_cast<uint64_t>(duration_ms) : 1ULL;
+        res = avifEncoderAddImage(enc, img, duration_ts, flags);
+        avifImageDestroy(img);
+        if (res != AVIF_RESULT_OK)
+        {
+            v.err = avifResultToString(res);
+            v.err_code = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok)
+    {
+        avifResult res = avifEncoderFinish(enc, &output);
+        if (res != AVIF_RESULT_OK || !output.data || output.size == 0 || output.size > static_cast<size_t>(INT_MAX))
+        {
+            v.err = (res != AVIF_RESULT_OK) ? avifResultToString(res) : "empty avif encoded output";
+            v.err_code = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+            ok = false;
+        }
+    }
+
+    avifEncoderDestroy(enc);
+
+    if (!ok)
+    {
+        avifRWDataFree(&output);
+        return false;
+    }
+
+    void* outBuf = malloc(output.size);
+    if (!outBuf)
+    {
+        avifRWDataFree(&output);
+        v.err = "out of memory copying avif output";
+        v.err_code = "oom";
+        return false;
+    }
+    std::memcpy(outBuf, output.data, output.size);
+    v.out = outBuf;
+    v.outSize = static_cast<int>(output.size);
+    v.allOutSize = static_cast<int>(output.size);
+    v.bitDepth = is16 ? 12 : 8;
+    avifRWDataFree(&output);
+    return true;
+}
+#endif // SR_ENABLE_AVIF_ENCODE
 
 #endif // AVIF_IMAGE_H

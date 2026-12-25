@@ -31,6 +31,8 @@ int sr_get_runtime_gpu_id();
 int sr_get_runtime_num_threads();
 bool sr_is_sync_only_mode();
 int sr_get_global_webp_quality();
+int sr_get_global_avif_quality();
+int sr_get_global_avif_speed();
 bool sr_get_global_auto_transform();
 
 void sr_fill_task_result(Task& v, SrTaskResult& result, bool preserve_file_data = false);

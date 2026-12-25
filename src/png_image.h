@@ -247,7 +247,9 @@ static unsigned char* png_alloc_malloc_cb(void* ctx, int width, int height, int 
 static unsigned char* png_alloc_mat_cb(void* ctx, int width, int height, int channels, int bit_depth)
 {
     ncnn::Mat** slot = static_cast<ncnn::Mat**>(ctx);
-    ncnn::Mat* mat = new ncnn::Mat();
+    ncnn::Mat* mat = new (std::nothrow) ncnn::Mat();
+    if (!mat)
+        return NULL;
     size_t elemsize = static_cast<size_t>(channels) * ((bit_depth == 16) ? 2u : 1u);
     mat->create(width, height, elemsize, channels);
     if (mat->empty())

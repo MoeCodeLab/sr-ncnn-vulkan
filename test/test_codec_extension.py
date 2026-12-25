@@ -142,10 +142,162 @@ class TestCodecExtension(unittest.TestCase):
             self.assertEqual(sr.setMaxDecodePixels(0), 0)
         self.assertEqual(sr.decodeRaw(self.bufs["png"])["errorCode"], "ok")
 
-    def test_convert_error_codes(self):
+    def test_convert_error_codes_and_avif_encode(self):
         self.assertEqual(sr.convert(self.bufs["png"], "gif")["errorCode"], "unsupported")
-        self.assertEqual(sr.convert(self.bufs["png"], "avif")["errorCode"], "unsupported")
         self.assertEqual(sr.convert(self.bufs["png"], "xyz")["errorCode"], "invalid_arg")
+
+        self.assertEqual(sr.setAvifQuality(0), -1)
+        self.assertEqual(sr.setAvifQuality(101), -1)
+        self.assertEqual(sr.setAvifSpeed(-1), -1)
+        self.assertEqual(sr.setAvifSpeed(11), -1)
+        self.assertEqual(sr.setAvifSpeed(8), 0)
+
+        if not sr.HAS_AVIF_ENCODE:
+            self.assertEqual(sr.convert(self.bufs["png"], "avif")["errorCode"], "unsupported")
+            return
+
+        # 8-bit lossy & bit-exact lossless AVIF encode
+        self.assertEqual(sr.setAvifQuality(80), 0)
+        c_lossy = sr.convert(self.bufs["png"], "avif")
+        self.assertEqual(c_lossy["errorCode"], "ok")
+        self.assertEqual(c_lossy["format"], "avif")
+        self.assertEqual(c_lossy["bitDepth"], 8)
+
+        self.assertEqual(sr.setAvifQuality(100), 0)
+        c_ll = sr.convert(self.bufs["png"], "avif")
+        self.assertEqual(c_ll["errorCode"], "ok")
+        r_ll = sr.decodeRaw(c_ll["data"], pixelFormat="rgba")
+        self.assertEqual(list(r_ll["data"][:4]), [200, 100, 50, 128])
+
+        # 16-bit PNG -> 12-bit AVIF roundtrip
+        self.assertEqual(sr.setAvifQuality(85), 0)
+        png16 = sr.convert(self.avif_ani12, "png")
+        self.assertEqual(png16["bitDepth"], 16)
+        c_a12 = sr.convert(png16["data"], "avif")
+        self.assertEqual(c_a12["errorCode"], "ok")
+        self.assertEqual(c_a12["bitDepth"], 12)
+        self.assertEqual(sr.probe(c_a12["data"])["bitDepth"], 12)
+
+        # Animated GIF -> AVIS encode
+        self.assertEqual(sr.setAvifQuality(80), 0)
+        c_avis = sr.convert(self.gif_ani, "avif")
+        self.assertEqual(c_avis["errorCode"], "ok")
+        self.assertTrue(c_avis["isAnimated"])
+        p_avis = sr.probe(c_avis["data"])
+        self.assertEqual((p_avis["format"], p_avis["frameCount"], p_avis["loopCount"]), ("avif", 3, 3))
+        sr.setAvifSpeed(6)
+
+    def test_jpeg_dct_downscale_and_p3_cms(self):
+        big_img = Image.new("RGB", (2048, 1024), (60, 140, 220))
+        b = io.BytesIO()
+        big_img.save(b, format="JPEG", quality=95)
+        r_dct = sr.decodeRaw(b.getvalue(), maxWidth=512, pixelFormat="rgb")
+        self.assertEqual(r_dct["errorCode"], "ok")
+        self.assertEqual((r_dct["origWidth"], r_dct["origHeight"]), (2048, 1024))
+        self.assertEqual((r_dct["width"], r_dct["height"]), (512, 256))
+
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        b6 = io.BytesIO()
+        big_img.save(b6, format="JPEG", quality=95, exif=exif.tobytes())
+        r_dct6 = sr.decodeRaw(b6.getvalue(), maxWidth=256, pixelFormat="rgb")
+        self.assertEqual(r_dct6["errorCode"], "ok")
+        self.assertEqual((r_dct6["origWidth"], r_dct6["origHeight"]), (1024, 2048))
+        self.assertEqual((r_dct6["width"], r_dct6["height"]), (256, 512))
+
+        icc_dir = os.path.join(REPO_ROOT, "src", "libjxl", "testdata", "external", "Compact-ICC-Profiles", "profiles")
+        p3_iccs = glob.glob(os.path.join(icc_dir, "*P3*.icc"))
+        srgb_path = os.path.join(icc_dir, "sRGB-v2-micro.icc")
+        if p3_iccs and os.path.exists(srgb_path):
+            with open(srgb_path, "rb") as f:
+                srgb_icc = f.read()
+            with open(p3_iccs[0], "rb") as f:
+                p3_icc = f.read()
+            im = Image.new("RGB", (16, 16), (200, 60, 60))
+            bs = io.BytesIO()
+            im.save(bs, format="PNG", icc_profile=srgb_icc)
+            bp = io.BytesIO()
+            im.save(bp, format="PNG", icc_profile=p3_icc)
+            px_srgb = list(sr.decodeRaw(bs.getvalue(), pixelFormat="rgb")["data"][:3])
+            px_p3 = list(sr.decodeRaw(bp.getvalue(), pixelFormat="rgb")["data"][:3])
+            self.assertEqual(px_srgb, [200, 60, 60])
+            self.assertNotEqual(px_p3, px_srgb)
+            self.assertGreater(px_p3[0], px_srgb[0])
+
+            # Animated P3 WebP/APNG/JXL/AVIF through AnimDecoder must match decodeRaw() P3->sRGB output
+            f1_p3 = Image.new("RGBA", (16, 16), (200, 60, 60, 255))
+            f2_p3 = Image.new("RGBA", (16, 16), (60, 200, 60, 255))
+            bw = io.BytesIO()
+            f1_p3.save(bw, format="WEBP", save_all=True, append_images=[f2_p3], duration=[50, 50], icc_profile=p3_icc)
+            webp_p3 = bw.getvalue()
+            raw_p3 = list(sr.decodeRaw(webp_p3, pixelFormat="rgb")["data"][:3])
+            with sr.AnimDecoder(webp_p3, pixelFormat="rgb") as dec:
+                fr0 = dec.nextFrame()
+                self.assertIsNotNone(fr0)
+                anim_p3 = list(fr0["data"][:3])
+            self.assertEqual(raw_p3, anim_p3)
+
+        # Portrait non-square JPEG with maxEdge (verifies P1-1 exact DCT math)
+        tall_img = Image.new("RGB", (801, 2000), (80, 120, 200))
+        bt = io.BytesIO()
+        tall_img.save(bt, format="JPEG", quality=95)
+        r_tall = sr.decodeRaw(bt.getvalue(), maxEdge=500, pixelFormat="rgb")
+        self.assertEqual((r_tall["origWidth"], r_tall["origHeight"]), (801, 2000))
+        self.assertEqual((r_tall["width"], r_tall["height"]), (200, 500))
+
+    def test_anim_decoder_reinit_and_truncated_repeat(self):
+        # P0-1: Concurrent nextFrame + __init__ re-entry on same instance must not UAF/crash
+        dec = sr.AnimDecoder(self.avif_ani, pixelFormat="bgra")
+        self.assertTrue(dec.isValid)
+        errors = []
+
+        def reader():
+            try:
+                for _ in range(40):
+                    fr = dec.nextFrame()
+                    if fr is None:
+                        dec.reset()
+            except Exception as e:
+                errors.append(e)
+
+        def reiniter():
+            try:
+                for i in range(20):
+                    dec.__init__(self.apng_ani if (i % 2 == 0) else self.gif_ani, pixelFormat="bgra")
+            except Exception as e:
+                errors.append(e)
+
+        t1 = threading.Thread(target=reader)
+        t2 = threading.Thread(target=reiniter)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(errors, [])
+
+        # Re-init with invalid data must wipe stale metadata cleanly
+        dec.__init__(b"not an image")
+        self.assertFalse(dec.isValid)
+        self.assertEqual(dec.format, "")
+        self.assertEqual((dec.width, dec.height, dec.origWidth, dec.origHeight), (0, 0, 0, 0))
+        self.assertEqual(dec.errorCode, "unsupported")
+        dec.close()
+
+        # P0-4: Repeated nextFrame() calls on truncated APNG after io_error must safely return None
+        trunc_apng = self.apng_ani[: int(len(self.apng_ani) * 0.6)]
+        with sr.AnimDecoder(trunc_apng, pixelFormat="bgra") as tdec:
+            if tdec.isValid:
+                saw_err = False
+                for _ in range(10):
+                    fr = tdec.nextFrame()
+                    if fr is None:
+                        break
+                    if fr["errorCode"] != "ok":
+                        saw_err = True
+                        # Calling nextFrame again after error must return None, never crash/UB
+                        self.assertIsNone(tdec.nextFrame())
+                        break
+                self.assertTrue(saw_err or tdec.nextFrame() is None)
 
     def test_avif_golden_corpus(self):
         files = sorted(glob.glob(os.path.join(self.avif_dir, "*.avif")))

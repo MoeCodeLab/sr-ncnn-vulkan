@@ -54,6 +54,8 @@ struct jpeg_decode_out
 {
     int width;
     int height;
+    int orig_width;
+    int orig_height;
     int orientation;
     unsigned char* icc_data;
     size_t icc_len;
@@ -63,6 +65,7 @@ struct jpeg_decode_out
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or inlined destructors.
 SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int len, bool auto_transfom,
                                              uint64_t max_pixels,
+                                             int max_edge, int max_w, int max_h,
                                              jpeg_alloc_fn alloc_fn, void* alloc_ctx,
                                              jpeg_decode_out* out)
 {
@@ -140,6 +143,60 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
         out->oom = true;
         jpeg_destroy_decompress(&cinfo);
         return false;
+    }
+
+    out->orig_width = static_cast<int>(cinfo.image_width);
+    out->orig_height = static_cast<int>(cinfo.image_height);
+
+    // Optional libjpeg-turbo DCT downscaling fast path using exact target dims (no upscaling!)
+    if (max_edge > 0 || max_w > 0 || max_h > 0)
+    {
+        bool swap_wh = auto_transfom && (orientation >= 5 && orientation <= 8);
+        int disp_w = swap_wh ? out->orig_height : out->orig_width;
+        int disp_h = swap_wh ? out->orig_width : out->orig_height;
+        double scale = 1.0;
+        if (max_edge > 0)
+        {
+            int max_dim = (disp_w >= disp_h) ? disp_w : disp_h;
+            if (max_dim > max_edge)
+            {
+                double s = static_cast<double>(max_edge) / static_cast<double>(max_dim);
+                if (s < scale) scale = s;
+            }
+        }
+        if (max_w > 0 && disp_w > max_w)
+        {
+            double s = static_cast<double>(max_w) / static_cast<double>(disp_w);
+            if (s < scale) scale = s;
+        }
+        if (max_h > 0 && disp_h > max_h)
+        {
+            double s = static_cast<double>(max_h) / static_cast<double>(disp_h);
+            if (s < scale) scale = s;
+        }
+        if (scale <= 0.5)
+        {
+            int target_disp_w = static_cast<int>(disp_w * scale + 0.5);
+            int target_disp_h = static_cast<int>(disp_h * scale + 0.5);
+            if (target_disp_w < 1) target_disp_w = 1;
+            if (target_disp_h < 1) target_disp_h = 1;
+            int req_w = swap_wh ? target_disp_h : target_disp_w;
+            int req_h = swap_wh ? target_disp_w : target_disp_h;
+            static const unsigned int kScaleNums[3] = { 1u, 2u, 4u };
+            for (int s = 0; s < 3; ++s)
+            {
+                unsigned int num = kScaleNums[s];
+                unsigned int scaled_w = (cinfo.image_width * num + 7u) / 8u;
+                unsigned int scaled_h = (cinfo.image_height * num + 7u) / 8u;
+                if (scaled_w >= static_cast<unsigned int>(req_w) &&
+                    scaled_h >= static_cast<unsigned int>(req_h))
+                {
+                    cinfo.scale_num = num;
+                    cinfo.scale_denom = 8u;
+                    break;
+                }
+            }
+        }
     }
 
     cinfo.out_color_space = JCS_RGB;
@@ -262,7 +319,9 @@ static unsigned char* jpeg_alloc_malloc_cb(void* ctx, int width, int height)
 static unsigned char* jpeg_alloc_mat_cb(void* ctx, int width, int height)
 {
     ncnn::Mat** slot = static_cast<ncnn::Mat**>(ctx);
-    ncnn::Mat* mat = new ncnn::Mat();
+    ncnn::Mat* mat = new (std::nothrow) ncnn::Mat();
+    if (!mat)
+        return NULL;
     mat->create(width, height, static_cast<size_t>(3), 3);
     if (mat->empty())
     {
@@ -279,9 +338,9 @@ unsigned char* jpeg_load_memery(const unsigned char* buffer, int len, int* w, in
         return NULL;
 
     unsigned char* pixeldata = NULL;
-    jpeg_decode_out out = { 0, 0, 1, NULL, 0, false };
+    jpeg_decode_out out = { 0, 0, 0, 0, 1, NULL, 0, false };
 
-    if (!jpeg_decompress_core(buffer, len, auto_transfom, sr_get_max_decode_pixels(), &jpeg_alloc_malloc_cb, &pixeldata, &out))
+    if (!jpeg_decompress_core(buffer, len, auto_transfom, sr_get_max_decode_pixels(), 0, 0, 0, &jpeg_alloc_malloc_cb, &pixeldata, &out))
     {
         if (out.icc_data)
             free(out.icc_data);
@@ -347,10 +406,12 @@ bool load_jpeg(Task& v)
         return false;
 
     ncnn::Mat* mat = nullptr;
-    jpeg_decode_out out = { 0, 0, 1, NULL, 0, false };
+    jpeg_decode_out out = { 0, 0, 0, 0, 1, NULL, 0, false };
 
     if (!jpeg_decompress_core(static_cast<const unsigned char*>(v.fileDate), v.fileSize,
-                              v.auto_transfom, sr_get_max_decode_pixels(), &jpeg_alloc_mat_cb, &mat, &out))
+                              v.auto_transfom, sr_get_max_decode_pixels(),
+                              v.decode_max_edge, v.decode_max_w, v.decode_max_h,
+                              &jpeg_alloc_mat_cb, &mat, &out))
     {
         if (out.oom)
         {
@@ -394,6 +455,9 @@ bool load_jpeg(Task& v)
         v.iccProfile.assign(out.icc_data, out.icc_data + out.icc_len);
         free(out.icc_data);
     }
+    bool swap_orig = (out.orientation >= 5 && out.orientation <= 8);
+    v.orig_width = swap_orig ? out.orig_height : out.orig_width;
+    v.orig_height = swap_orig ? out.orig_width : out.orig_height;
     v.bitDepth = 8;
     v.inBitDepth = 8;
     v.isAnimated = false;

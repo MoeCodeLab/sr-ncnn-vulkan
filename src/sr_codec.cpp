@@ -1,6 +1,7 @@
 #include "sr_codec.h"
 #include "sr_internal.h"
 #include "other_image.h"
+#include "sr_cms.h"
 
 #include <algorithm>
 #include <cctype>
@@ -11,7 +12,11 @@ bool sr_is_valid_save_format(const std::string& fmt)
 {
     return fmt.empty() || !fmt.compare("jpg") || !fmt.compare("jpeg") ||
         !fmt.compare("png") || !fmt.compare("webp") ||
-        !fmt.compare("bmp") || !fmt.compare("apng") || !fmt.compare("jxl");
+        !fmt.compare("bmp") || !fmt.compare("apng") || !fmt.compare("jxl")
+#ifdef SR_ENABLE_AVIF_ENCODE
+        || !fmt.compare("avif")
+#endif
+        ;
 }
 
 bool sr_format_is_single_frame(const std::string& fmt)
@@ -219,7 +224,7 @@ bool sr_image_is_grayscale(const Task& v)
     return true;
 }
 
-static bool sr_format_is_known_unsupported_save(const std::string& fmt)
+bool sr_format_is_known_unsupported_save(const std::string& fmt)
 {
     return !fmt.compare("gif") || !fmt.compare("avif");
 }
@@ -227,12 +232,7 @@ static bool sr_format_is_known_unsupported_save(const std::string& fmt)
 static bool sr_normalize_pixel_format(const char* pixelFormat, std::string& out)
 {
     out = pixelFormat ? pixelFormat : "auto";
-    for (size_t i = 0; i < out.size(); ++i)
-    {
-        unsigned char ch = static_cast<unsigned char>(out[i]);
-        if (ch >= 'A' && ch <= 'Z')
-            out[i] = static_cast<char>(ch + ('a' - 'A'));
-    }
+    sr_ascii_tolower(out);
     return out == "auto" || out == "rgb" || out == "rgba" || out == "bgra" || out == "auto_bgra";
 }
 
@@ -241,12 +241,7 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     std::string saveFormat;
     if (format)
         saveFormat = format;
-    for (size_t i = 0; i < saveFormat.size(); ++i)
-    {
-        unsigned char ch = static_cast<unsigned char>(saveFormat[i]);
-        if (ch >= 'A' && ch <= 'Z')
-            saveFormat[i] = static_cast<char>(ch + ('a' - 'A'));
-    }
+    sr_ascii_tolower(saveFormat);
     if (!sr_is_valid_save_format(saveFormat))
     {
         Task errTask;
@@ -275,6 +270,8 @@ int sr_convert(const unsigned char* data, unsigned int size, const char* format,
     v.toH = toH;
     v.toW = toW;
     v.webp_quality = sr_get_global_webp_quality();
+    v.avif_quality = sr_get_global_avif_quality();
+    v.avif_speed = sr_get_global_avif_speed();
     v.auto_transfom = (autoTransformOverride < 0) ? sr_get_global_auto_transform() : (autoTransformOverride != 0);
     v.save_format = saveFormat;
     v.first_frame_only = sr_format_is_single_frame(saveFormat);
@@ -368,6 +365,9 @@ int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int
     v.modelIndex = -1;
     v.auto_transfom = (autoTransformOverride < 0) ? sr_get_global_auto_transform() : (autoTransformOverride != 0);
     v.first_frame_only = true;
+    v.decode_max_edge = maxEdge;
+    v.decode_max_w = maxWidth;
+    v.decode_max_h = maxHeight;
 
     bool isSuc = to_load(v);
     v.fileDate = NULL;
@@ -390,8 +390,8 @@ int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int
     v.clear_in_image();
     v.outImage.push_back(first);
 
-    const int origW = first->w;
-    const int origH = first->h;
+    const int origW = (v.orig_width > 0) ? v.orig_width : first->w;
+    const int origH = (v.orig_height > 0) ? v.orig_height : first->h;
     const int origBitDepth = (v.inBitDepth > 0) ? v.inBitDepth : (sr_is_16bit_mat(*first) ? 16 : (v.bitDepth > 0 ? v.bitDepth : 8));
     const std::string detectedFormat = v.load_format;
 
@@ -444,6 +444,13 @@ int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int
         v.clear_out_image();
         v.iccProfile.clear();
         return 1;
+    }
+
+    // Convert wide-gamut embedded RGB ICC profiles (e.g. Display P3, Adobe RGB) to sRGB for display rendering
+    if (!v.iccProfile.empty())
+    {
+        sr_convert_icc_to_srgb_u8(static_cast<uint8_t*>(outMat->data), outW, outH, srcC,
+                                  v.iccProfile.data(), v.iccProfile.size());
     }
 
     std::string finalPixelFmt;

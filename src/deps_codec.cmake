@@ -89,6 +89,8 @@ if(NOT USE_SYSTEM_JPEG)
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DENABLE_SHARED=OFF
@@ -105,8 +107,8 @@ if(NOT USE_SYSTEM_JPEG)
     )
     add_dependencies(sr-vulkan deps-libjpeg-turbo)
 
-    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_INCLUDEDIR}")
-    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_LIBDIR}")
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
     if(WIN32)
         set(JPEG_LIBRARIES jpeg-static)
     else()
@@ -130,6 +132,8 @@ if(NOT USE_SYSTEM_ZLIB)
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DBUILD_SHARED_LIBS=OFF
@@ -153,8 +157,8 @@ if(NOT USE_SYSTEM_ZLIB)
 
     add_dependencies(sr-vulkan deps-zlib-ng)
 
-    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_INCLUDEDIR}")
-    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_LIBDIR}")
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
     if(WIN32)
         set(ZLIB_LIBRARIES zlibstatic)
     else()
@@ -179,6 +183,8 @@ if(NOT USE_SYSTEM_PNG)
                 -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                 -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
                 -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+                -DCMAKE_INSTALL_INCLUDEDIR=include
+                -DCMAKE_INSTALL_LIBDIR=lib
                 -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
                 -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
                 -DPNG_SHARED=OFF
@@ -201,6 +207,8 @@ if(NOT USE_SYSTEM_PNG)
                 -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                 -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
                 -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+                -DCMAKE_INSTALL_INCLUDEDIR=include
+                -DCMAKE_INSTALL_LIBDIR=lib
                 -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
                 -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
                 -DPNG_SHARED=OFF
@@ -222,8 +230,8 @@ if(NOT USE_SYSTEM_PNG)
 
     add_dependencies(sr-vulkan deps-libpng)
 
-    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_INCLUDEDIR}")
-    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_LIBDIR}")
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
     if(WIN32)
         set(PNG_LIBRARIES libpng16_static)
     else()
@@ -247,6 +255,8 @@ if(NOT USE_SYSTEM_WEBP)
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DBUILD_SHARED_LIBS=OFF
@@ -272,8 +282,8 @@ if(NOT USE_SYSTEM_WEBP)
 
     add_dependencies(sr-vulkan deps-libwebp)
 
-    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_INCLUDEDIR}")
-    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_LIBDIR}")
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
     if(WIN32)
         set(WebP_LIBRARIES libwebp libwebpdecoder libwebpdemux libwebpmux libsharpyuv)
     else()
@@ -296,6 +306,8 @@ if(NOT USE_SYSTEM_JXL)
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
@@ -324,8 +336,8 @@ if(NOT USE_SYSTEM_JXL)
 
     add_dependencies(sr-vulkan deps-libjxl)
 
-    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_INCLUDEDIR}")
-    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_LIBDIR}")
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
     if(WIN32)
         set(JXL_LIBRARIES jxl jxl_cms jxl_threads hwy brotlienc brotlidec brotlicommon)
     else()
@@ -360,14 +372,8 @@ if(NOT USE_SYSTEM_AVIF)
 
     include(ExternalProject)
 
-    set(_SR_DEPS_INCDIR "${CMAKE_INSTALL_INCLUDEDIR}")
-    if(NOT _SR_DEPS_INCDIR)
-        set(_SR_DEPS_INCDIR "include")
-    endif()
-    set(_SR_DEPS_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
-    if(NOT _SR_DEPS_LIBDIR)
-        set(_SR_DEPS_LIBDIR "lib")
-    endif()
+    set(_SR_DEPS_INCDIR "include")
+    set(_SR_DEPS_LIBDIR "lib")
 
     find_program(SR_PERL_EXECUTABLE NAMES perl
         HINTS
@@ -381,19 +387,38 @@ if(NOT USE_SYSTEM_AVIF)
     endif()
 
     set(_SR_AOM_EXTRA_ARGS -DPERL_EXECUTABLE=${SR_PERL_EXECUTABLE})
+    set(_SR_NEED_X86_ASM FALSE)
 
     if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _SR_OSX_ARCH_COUNT)
+        if(_SR_OSX_ARCH_COUNT GREATER 1)
+            message(FATAL_ERROR "libaom cannot be built as a multi-arch single target (${CMAKE_OSX_ARCHITECTURES}). Build arm64 and x86_64 separately and combine with lipo (see build_mac.sh).")
+        endif()
         if(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
             list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=arm64)
         elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
-            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=x86_64 -DENABLE_NASM=ON)
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=x86_64)
+            set(_SR_NEED_X86_ASM TRUE)
         endif()
     elseif(WIN32 OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
-        find_program(SR_NASM_EXECUTABLE NAMES nasm HINTS "C:/NASM" "C:/Program Files/NASM")
+        set(_SR_NEED_X86_ASM TRUE)
+    endif()
+
+    if(_SR_NEED_X86_ASM)
+        find_program(SR_NASM_EXECUTABLE NAMES nasm
+            HINTS "C:/NASM" "C:/Program Files/NASM" "/opt/homebrew/bin" "/usr/local/bin"
+        )
         if(SR_NASM_EXECUTABLE)
             list(APPEND _SR_AOM_EXTRA_ARGS -DENABLE_NASM=ON -DCMAKE_ASM_NASM_COMPILER=${SR_NASM_EXECUTABLE})
         else()
-            list(APPEND _SR_AOM_EXTRA_ARGS -DENABLE_NASM=ON)
+            find_program(SR_YASM_EXECUTABLE NAMES yasm
+                HINTS "/opt/homebrew/bin" "/usr/local/bin"
+            )
+            if(SR_YASM_EXECUTABLE)
+                list(APPEND _SR_AOM_EXTRA_ARGS -DCMAKE_ASM_NASM_COMPILER=${SR_YASM_EXECUTABLE})
+            else()
+                message(FATAL_ERROR "nasm or yasm is required to build libaom on x86/x86_64. Please install nasm.")
+            endif()
         endif()
     endif()
 
@@ -415,9 +440,12 @@ if(NOT USE_SYSTEM_AVIF)
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=${_SR_DEPS_INCDIR}
             -DCMAKE_INSTALL_LIBDIR=${_SR_DEPS_LIBDIR}
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
+            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -DENABLE_DOCS=0
             -DENABLE_EXAMPLES=0
@@ -440,8 +468,18 @@ if(NOT USE_SYSTEM_AVIF)
 
     if(WIN32)
         set(_SR_AOM_STATIC_LIB "<INSTALL_DIR>/${_SR_DEPS_LIBDIR}/aom.lib")
+        set(_SR_SHARPYUV_STATIC_LIB "<INSTALL_DIR>/${_SR_DEPS_LIBDIR}/libsharpyuv.lib")
     else()
         set(_SR_AOM_STATIC_LIB "<INSTALL_DIR>/${_SR_DEPS_LIBDIR}/libaom.a")
+        set(_SR_SHARPYUV_STATIC_LIB "<INSTALL_DIR>/${_SR_DEPS_LIBDIR}/libsharpyuv.a")
+    endif()
+
+    set(_SR_AVIF_SHARPYUV_ARGS -DAVIF_LIBSHARPYUV=${_SR_AVIF_SHARPYUV})
+    if(SR_ENABLE_AVIF_ENCODE AND NOT USE_SYSTEM_WEBP)
+        list(APPEND _SR_AVIF_SHARPYUV_ARGS
+            -DLIBSHARPYUV_INCLUDE_DIR=<INSTALL_DIR>/${_SR_DEPS_INCDIR}/webp
+            -DLIBSHARPYUV_LIBRARY=${_SR_SHARPYUV_STATIC_LIB}
+        )
     endif()
 
     ExternalProject_Add(deps-libavif
@@ -452,10 +490,13 @@ if(NOT USE_SYSTEM_AVIF)
             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=${_SR_DEPS_INCDIR}
             -DCMAKE_INSTALL_LIBDIR=${_SR_DEPS_LIBDIR}
             -DCMAKE_PREFIX_PATH=<INSTALL_DIR>
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
+            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -DAVIF_CODEC_AOM=SYSTEM
             -DAVIF_CODEC_AOM_DECODE=ON
@@ -463,7 +504,7 @@ if(NOT USE_SYSTEM_AVIF)
             -DAOM_INCLUDE_DIR=<INSTALL_DIR>/${_SR_DEPS_INCDIR}
             -DAOM_LIBRARY=${_SR_AOM_STATIC_LIB}
             -DAVIF_LIBYUV=OFF
-            -DAVIF_LIBSHARPYUV=${_SR_AVIF_SHARPYUV}
+            ${_SR_AVIF_SHARPYUV_ARGS}
             -DAVIF_BUILD_APPS=OFF
             -DAVIF_BUILD_TESTS=OFF
             -DAVIF_BUILD_EXAMPLES=OFF

@@ -96,7 +96,7 @@ bool load_jxl(Task& v)
                 break;
 
             is_animation = (info.have_animation == JXL_TRUE);
-            jxl_loop_count = is_animation ? static_cast<int>(info.animation.num_loops) : 1;
+            jxl_loop_count = is_animation ? sr_clamp_u32_to_int(info.animation.num_loops) : 1;
             channels = (info.alpha_bits > 0) ? 4 : 3;
             src_bit_depth = (info.bits_per_sample > 0) ? static_cast<int>(info.bits_per_sample) : 8;
             is16 = (info.bits_per_sample > 8);
