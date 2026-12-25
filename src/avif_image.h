@@ -267,6 +267,9 @@ static inline bool load_avif(Task& v)
         return false;
     }
 
+    const int decode_threads = sr_calc_decode_threads(dec->image->width, dec->image->height, SrDecodeCodec::AVIF);
+    dec->maxThreads = decode_threads;
+
     const bool has_alpha = (dec->alphaPresent != AVIF_FALSE);
     const int channels = has_alpha ? 4 : 3;
     const int src_depth = (dec->image->depth > 0) ? static_cast<int>(dec->image->depth) : 8;
@@ -322,13 +325,12 @@ static inline bool load_avif(Task& v)
             break;
         }
 
-        avifRGBImage rgb;
-        avifRGBImageSetDefaults(&rgb, img);
-        rgb.format = has_alpha ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB;
-        // CRITICAL: For 10/12-bit AVIF, force depth=16 so uint16_t is full-range 0..65535.
-        rgb.depth = is16 ? 16u : 8u;
-        rgb.alphaPremultiplied = AVIF_FALSE;
-        rgb.maxThreads = 1;
+        avifCropRect cropRect;
+        sr_avif_compute_crop_rect(img, cropRect);
+        const int crop_w = static_cast<int>(cropRect.width);
+        const int crop_h = static_cast<int>(cropRect.height);
+        const bool no_crop = (cropRect.x == 0 && cropRect.y == 0 &&
+                              cropRect.width == img->width && cropRect.height == img->height);
 
         const size_t full_row_bytes = static_cast<size_t>(img->width) * bytes_per_pixel;
         if (static_cast<size_t>(img->height) > SIZE_MAX / full_row_bytes)
@@ -339,24 +341,6 @@ static inline bool load_avif(Task& v)
             break;
         }
         const size_t full_bytes = full_row_bytes * static_cast<size_t>(img->height);
-        full_rgb_buf.resize(full_bytes);
-        rgb.pixels = full_rgb_buf.data();
-        rgb.rowBytes = static_cast<uint32_t>(full_row_bytes);
-
-        res = avifImageYUVToRGB(img, &rgb);
-        if (res != AVIF_RESULT_OK)
-        {
-            v.err = avifResultToString(res);
-            v.err_code = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
-            ok = false;
-            break;
-        }
-
-        // Step 1: Always apply clap clean aperture crop (independent of autoTransform)
-        avifCropRect cropRect;
-        sr_avif_compute_crop_rect(img, cropRect);
-        const int crop_w = static_cast<int>(cropRect.width);
-        const int crop_h = static_cast<int>(cropRect.height);
 
         ncnn::Mat* frame_mat = new ncnn::Mat();
         frame_mat->create(crop_w, crop_h, bytes_per_pixel, channels);
@@ -369,12 +353,44 @@ static inline bool load_avif(Task& v)
             break;
         }
 
-        if (cropRect.x == 0 && cropRect.y == 0 && cropRect.width == img->width && cropRect.height == img->height)
+        avifRGBImage rgb;
+        avifRGBImageSetDefaults(&rgb, img);
+        rgb.format = has_alpha ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB;
+        // CRITICAL: For 10/12-bit AVIF, force depth=16 so uint16_t is full-range 0..65535.
+        rgb.depth = is16 ? 16u : 8u;
+        rgb.alphaPremultiplied = AVIF_FALSE;
+        const uint64_t img_pixels = static_cast<uint64_t>(img->width) * static_cast<uint64_t>(img->height);
+        rgb.maxThreads = (img_pixels >= 2000000ULL) ? std::min(2, decode_threads) : 1;
+        rgb.rowBytes = static_cast<uint32_t>(full_row_bytes);
+
+        if (no_crop)
         {
-            std::memcpy(frame_mat->data, full_rgb_buf.data(), full_bytes);
+            // Zero-copy directly into frame_mat->data
+            rgb.pixels = static_cast<uint8_t*>(frame_mat->data);
+            res = avifImageYUVToRGB(img, &rgb);
+            if (res != AVIF_RESULT_OK)
+            {
+                delete frame_mat;
+                v.err = avifResultToString(res);
+                v.err_code = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+                ok = false;
+                break;
+            }
         }
         else
         {
+            full_rgb_buf.resize(full_bytes);
+            rgb.pixels = full_rgb_buf.data();
+            res = avifImageYUVToRGB(img, &rgb);
+            if (res != AVIF_RESULT_OK)
+            {
+                delete frame_mat;
+                v.err = avifResultToString(res);
+                v.err_code = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+                ok = false;
+                break;
+            }
+
             const size_t crop_row_bytes = static_cast<size_t>(crop_w) * bytes_per_pixel;
             const uint8_t* src_base = full_rgb_buf.data() +
                 static_cast<size_t>(cropRect.y) * full_row_bytes +

@@ -17,5 +17,8 @@ bool sr_resize_u8_pixels(const uint8_t* src, int srcW, int srcH, uint8_t* dst, i
 bool sr_convert_pixel_format_u8(const uint8_t* src, int w, int h, int srcC,
                                 const std::string& reqPixelFmt,
                                 std::vector<uint8_t>& outBuf, int& outC, std::string& finalPixelFmt);
+bool sr_convert_pixel_format_into(const uint8_t* src, SrPixFmt srcFmt,
+                                  uint8_t* dst, SrPixFmt dstFmt,
+                                  int w, int h);
 
 #endif // SR_CODEC_H

@@ -3,6 +3,12 @@ import setuptools, sys, os
 this_directory = os.path.abspath(os.path.dirname(__file__))
 with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
     long_description = f.read()
+readme_path = os.path.join(this_directory, "README.md")
+if os.path.exists(readme_path):
+    with open(readme_path, encoding="utf-8") as f:
+        long_description = f.read()
+else:
+    long_description = ""
 Version = "3.2.0"
 
 Plat = sys.platform
@@ -41,7 +47,10 @@ setuptools.setup(
         ]
     },
     python_requires=">=3.8",
-    include_package_data=True,
+    include_package_data=False,
+    package_data={
+        "sr_vulkan": ["*.pyd", "*.so", "*.pyi", "py.typed", "*.bin", "*.param"],
+    },
 )
 # NOTE: sr_vulkan does not use Py_LIMITED_API (abi3); package one wheel per CPython minor version:
 # python setup2.py bdist_wheel --plat-name=win-amd64 --python-tag=cp311 --abi-tag=cp311

@@ -227,8 +227,9 @@ bool stbi_xload(Task &v)
     {
         int gif_w = 0, gif_h = 0, gif_frames = 0, gif_loop = 1;
         bool gif_alpha = false;
+        bool gif_has_dispose_prev = false;
         if (sr_gif_scan_info(static_cast<const uint8_t*>(v.fileDate), static_cast<size_t>(v.fileSize),
-                             gif_w, gif_h, gif_frames, gif_loop, gif_alpha))
+                             gif_w, gif_h, gif_frames, gif_loop, gif_alpha, &gif_has_dispose_prev))
         {
             if (!sr_check_decode_dims(static_cast<uint64_t>(gif_w), static_cast<uint64_t>(gif_h), v.err, v.err_code))
             {
@@ -252,79 +253,107 @@ bool stbi_xload(Task &v)
         v.isAnimated = (gif_frames > 1);
         v.loop_count = gif_loop;
 
-        if (v.first_frame_only)
+        // Streaming GIF decode directly into ncnn::Mat* (1x peak RAM, avoids stbi__load_gif_main O(N^2) realloc & int32 overflow)
         {
             stbi__gif g;
             std::memset(&g, 0, sizeof(g));
-            stbi_uc* u = stbi__gif_load_next(&s, &g, &c, 4, 0);
-            if (u == reinterpret_cast<stbi_uc*>(&s))
-                u = 0;
-            if (!u || g.w <= 0 || g.h <= 0)
+            std::vector<uint8_t> two_back;
+            bool has_two_back = false;
+            uint64_t total_decoded_bytes = 0;
+            bool gif_ok = true;
+            int decoded_frames = 0;
+
+            while (true)
             {
-                if (g.out) STBI_FREE(g.out);
-                if (g.history) STBI_FREE(g.history);
-                if (g.background) STBI_FREE(g.background);
-                ok = false;
-                goto End;
-            }
-            if (!sr_check_decode_dims(static_cast<uint64_t>(g.w), static_cast<uint64_t>(g.h), v.err, v.err_code))
-            {
-                if (g.out) STBI_FREE(g.out);
-                if (g.history) STBI_FREE(g.history);
-                if (g.background) STBI_FREE(g.background);
-                ok = false;
-                goto End;
-            }
-            ncnn::Mat* inimage = new ncnn::Mat();
-            inimage->create(g.w, g.h, (size_t)4, 4);
-            if (inimage->empty())
-            {
-                delete inimage;
-                if (g.out) STBI_FREE(g.out);
-                if (g.history) STBI_FREE(g.history);
-                if (g.background) STBI_FREE(g.background);
-                v.err = "out of memory allocating gif frame";
-                v.err_code = "oom";
-                ok = false;
-                goto End;
-            }
-            std::memcpy(inimage->data, u, static_cast<size_t>(g.w) * static_cast<size_t>(g.h) * 4u);
-            v.inImage.push_back(inimage);
-            v.inFrame.push_back(g.delay > 0 ? g.delay : 0);
-            if (g.out) STBI_FREE(g.out);
-            if (g.history) STBI_FREE(g.history);
-            if (g.background) STBI_FREE(g.background);
-        }
-        else
-        {
-            pixeldata = stbi__load_gif_main(&s, &delays, &x, &y, &frames, &c, 4);
-            if (!pixeldata || x <= 0 || y <= 0 || frames <= 0)
-            {
-                ok = false;
-                goto End;
-            }
-            v.isAnimated = (frames > 1);
-            size_t totalSize = static_cast<size_t>(x) * static_cast<size_t>(y) * 4;
-            for (int i = 0; i < frames; i++)
-            {
+                g.delay = 0;
+                stbi_uc* u = stbi__gif_load_next(&s, &g, &c, 4, (gif_has_dispose_prev && has_two_back) ? two_back.data() : nullptr);
+                if (u == reinterpret_cast<stbi_uc*>(&s))
+                    break;
+                if (!u || g.w <= 0 || g.h <= 0)
+                {
+                    gif_ok = false;
+                    break;
+                }
+                if (decoded_frames == 0)
+                {
+                    if (!sr_check_decode_dims(static_cast<uint64_t>(g.w), static_cast<uint64_t>(g.h), v.err, v.err_code))
+                    {
+                        gif_ok = false;
+                        break;
+                    }
+                }
+
+                const size_t pixel_count = static_cast<size_t>(g.w) * static_cast<size_t>(g.h);
+                const size_t frame_bytes = pixel_count * 4u;
+                if (!v.first_frame_only)
+                {
+                    if (total_decoded_bytes > SR_MAX_BATCH_DECODE_BYTES - static_cast<uint64_t>(frame_bytes))
+                    {
+                        v.err = "animated gif decoded frames exceed memory limit";
+                        v.err_code = "oom";
+                        gif_ok = false;
+                        break;
+                    }
+                    total_decoded_bytes += static_cast<uint64_t>(frame_bytes);
+                }
+
                 ncnn::Mat* inimage = new ncnn::Mat();
-                inimage->create(x, y, (size_t)4, 4);
+                inimage->create(g.w, g.h, (size_t)4, 4);
                 if (inimage->empty())
                 {
                     delete inimage;
-                    v.clear_in_image();
-                    v.inFrame.clear();
                     v.err = "out of memory allocating gif frame";
                     v.err_code = "oom";
-                    ok = false;
-                    goto End;
+                    gif_ok = false;
+                    break;
                 }
-                size_t blockOffset = totalSize * static_cast<size_t>(i);
-                std::memcpy(inimage->data, static_cast<const unsigned char*>(pixeldata) + blockOffset, totalSize);
-                int duration = delays ? delays[i] : 100;
+                std::memcpy(inimage->data, u, frame_bytes);
                 v.inImage.push_back(inimage);
-                v.inFrame.push_back(duration);
+                v.inFrame.push_back(g.delay > 0 ? g.delay : 0);
+                ++decoded_frames;
+
+                if (v.first_frame_only)
+                    break;
+
+                if (gif_has_dispose_prev)
+                {
+                    int cur_dispose = (g.eflags & 0x1C) >> 2;
+                    if (cur_dispose == 0 || cur_dispose == 1)
+                    {
+                        two_back.resize(frame_bytes);
+                        std::memcpy(two_back.data(), u, frame_bytes);
+                        has_two_back = true;
+                    }
+                    else if (cur_dispose == 2)
+                    {
+                        two_back.resize(frame_bytes);
+                        std::memcpy(two_back.data(), u, frame_bytes);
+                        if (g.history && g.background)
+                        {
+                            for (size_t pi = 0; pi < pixel_count; ++pi)
+                            {
+                                if (g.history[pi] != 0)
+                                    std::memcpy(two_back.data() + pi * 4u, g.background + pi * 4u, 4u);
+                            }
+                        }
+                        has_two_back = true;
+                    }
+                }
             }
+
+            if (g.out) STBI_FREE(g.out);
+            if (g.history) STBI_FREE(g.history);
+            if (g.background) STBI_FREE(g.background);
+
+            if (!gif_ok || decoded_frames <= 0)
+            {
+                v.clear_in_image();
+                v.inFrame.clear();
+                ok = false;
+                goto End;
+            }
+            if (!v.first_frame_only)
+                v.isAnimated = (decoded_frames > 1);
         }
     }
     else

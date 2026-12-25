@@ -6,9 +6,18 @@
 #include "avif_image.h"
 #include "sr_cms.h"
 
+#ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
+#endif
+#ifndef JXL_CMS_STATIC_DEFINE
+#define JXL_CMS_STATIC_DEFINE
+#endif
+#ifndef JXL_THREADS_STATIC_DEFINE
+#define JXL_THREADS_STATIC_DEFINE
+#endif
 #include <jxl/decode.h>
 #include <jxl/cms.h>
+#include <jxl/thread_parallel_runner.h>
 #include "webp/demux.h"
 #include <png.h>
 #include <setjmp.h>
@@ -35,17 +44,70 @@
 #endif
 #endif
 
+static inline int sr_pixfmt_channels(SrPixFmt fmt)
+{
+    return (fmt == SrPixFmt::RGB) ? 3 : 4;
+}
+
+static inline const char* sr_pixfmt_name(SrPixFmt fmt)
+{
+    switch (fmt)
+    {
+    case SrPixFmt::RGB:  return "rgb";
+    case SrPixFmt::RGBA: return "rgba";
+    case SrPixFmt::BGRA: return "bgra";
+    }
+    return "rgba";
+}
+
+static inline SrPixFmt sr_resolve_target_fmt(const std::string& reqPixelFmt, bool hasAlpha)
+{
+    if (reqPixelFmt == "rgb")
+        return SrPixFmt::RGB;
+    if (reqPixelFmt == "rgba")
+        return SrPixFmt::RGBA;
+    if (reqPixelFmt == "bgra")
+        return SrPixFmt::BGRA;
+    if (reqPixelFmt == "auto_bgra")
+        return hasAlpha ? SrPixFmt::BGRA : SrPixFmt::RGB;
+    // "auto"
+    return hasAlpha ? SrPixFmt::RGBA : SrPixFmt::RGB;
+}
+
+static inline bool sr_can_inplace_convert(SrPixFmt srcFmt, SrPixFmt dstFmt)
+{
+    if (srcFmt == dstFmt)
+        return true;
+    return (srcFmt == SrPixFmt::RGBA && dstFmt == SrPixFmt::BGRA) ||
+           (srcFmt == SrPixFmt::BGRA && dstFmt == SrPixFmt::RGBA);
+}
+
 struct AnimBackendMeta
 {
     std::string format;
     int rawWidth = 0;
     int rawHeight = 0;
     int orientation = 1;
+    bool hasAlpha = true;
     bool isAnimated = false;
     int frameCount = 0;
     int loopCount = 1;
     bool handlesTransform = false;
+    bool handlesResize = false;
     std::vector<uint8_t> iccProfile;
+};
+
+struct AnimDecodeContext
+{
+    int maxEdge = 0;
+    int maxWidth = 0;
+    int maxHeight = 0;
+    int targetWidth = 0;
+    int targetHeight = 0;
+    std::string reqPixelFormat;
+    uint8_t* directDst = nullptr;
+    size_t directDstSize = 0;
+    SrPixFmt directDstFmt = SrPixFmt::RGBA;
 };
 
 class IAnimBackend
@@ -53,10 +115,13 @@ class IAnimBackend
 public:
     virtual ~IAnimBackend() = default;
     virtual bool open(const uint8_t* data, size_t size, bool autoTransform,
+                      const SrProbeResult& probe, const std::string& reqPixelFormat,
                       AnimBackendMeta& meta, std::string& err, std::string& errCode) = 0;
     // Returns: 1 = frame decoded, 0 = EOF, -1 = error
-    virtual int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                             int& outDurationMs, std::string& err, std::string& errCode) = 0;
+    virtual int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                             int& outW, int& outH, SrPixFmt& outFmt,
+                             int& outDurationMs, bool& usedDirectDst,
+                             std::string& err, std::string& errCode) = 0;
     virtual bool reset(std::string& err, std::string& errCode) = 0;
 };
 
@@ -90,43 +155,15 @@ public:
     }
 
     bool open(const uint8_t* data, size_t size, bool autoTransform,
+              const SrProbeResult& probe, const std::string& reqPixelFormat,
               AnimBackendMeta& meta, std::string& err, std::string& errCode) override
     {
         (void)autoTransform;
-        const WebPData webp_data = { data, size };
-        WebPDemuxer* demux = WebPDemux(&webp_data);
-        if (!demux)
-        {
-            err = "failed to parse webp animation";
-            errCode = "io_error";
+        if (!sr_check_decode_dims(static_cast<uint64_t>(probe.origWidth), static_cast<uint64_t>(probe.origHeight), err, errCode))
             return false;
-        }
 
-        uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
-        hasAlpha_ = (flags & ALPHA_FLAG) != 0;
-        int orientation = 1;
-        if (flags & EXIF_FLAG)
-        {
-            WebPChunkIterator chunk_iter;
-            if (WebPDemuxGetChunk(demux, "EXIF", 1, &chunk_iter))
-            {
-                orientation = get_exif_orientation(chunk_iter.chunk.bytes, chunk_iter.chunk.size);
-                WebPDemuxReleaseChunkIterator(&chunk_iter);
-            }
-        }
-        if (flags & ICCP_FLAG)
-        {
-            WebPChunkIterator chunk_iter;
-            if (WebPDemuxGetChunk(demux, "ICCP", 1, &chunk_iter))
-            {
-                if (sr_is_valid_rgb_icc(chunk_iter.chunk.bytes, chunk_iter.chunk.size))
-                {
-                    meta.iccProfile.assign(chunk_iter.chunk.bytes, chunk_iter.chunk.bytes + chunk_iter.chunk.size);
-                }
-                WebPDemuxReleaseChunkIterator(&chunk_iter);
-            }
-        }
-        WebPDemuxDelete(demux);
+        hasAlpha_ = probe.hasAlpha;
+        const SrPixFmt targetFmt = sr_resolve_target_fmt(reqPixelFormat, hasAlpha_);
 
         WebPAnimDecoderOptions opt;
         if (!WebPAnimDecoderOptionsInit(&opt))
@@ -135,9 +172,30 @@ public:
             errCode = "io_error";
             return false;
         }
-        opt.color_mode = MODE_RGBA;
-        opt.use_threads = 0;
 
+        // MODE_BGRA / MODE_RGBA are both non-premultiplied in libwebp.
+        if (targetFmt == SrPixFmt::BGRA)
+        {
+            opt.color_mode = MODE_BGRA;
+            outFmt_ = SrPixFmt::BGRA;
+        }
+        else if (targetFmt == SrPixFmt::RGBA)
+        {
+            opt.color_mode = MODE_RGBA;
+            outFmt_ = SrPixFmt::RGBA;
+        }
+        else
+        {
+            opt.color_mode = MODE_RGBA;
+            outFmt_ = hasAlpha_ ? SrPixFmt::RGBA : SrPixFmt::RGB;
+        }
+
+        const int threads = sr_calc_decode_threads(static_cast<uint64_t>(probe.origWidth),
+                                                   static_cast<uint64_t>(probe.origHeight),
+                                                   SrDecodeCodec::WEBP);
+        opt.use_threads = (threads > 1) ? 1 : 0;
+
+        const WebPData webp_data = { data, size };
         dec_ = WebPAnimDecoderNew(&webp_data, &opt);
         if (!dec_)
         {
@@ -156,12 +214,32 @@ public:
         if (!sr_check_decode_dims(info_.canvas_width, info_.canvas_height, err, errCode))
             return false;
 
+        // Reuse decoder's internal demuxer instead of creating a duplicate WebPDemuxer.
+        const WebPDemuxer* demux = WebPAnimDecoderGetDemuxer(dec_);
+        if (demux)
+        {
+            uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
+            if (flags & ICCP_FLAG)
+            {
+                WebPChunkIterator chunk_iter;
+                if (WebPDemuxGetChunk(demux, "ICCP", 1, &chunk_iter))
+                {
+                    if (sr_is_valid_rgb_icc(chunk_iter.chunk.bytes, chunk_iter.chunk.size))
+                    {
+                        meta.iccProfile.assign(chunk_iter.chunk.bytes, chunk_iter.chunk.bytes + chunk_iter.chunk.size);
+                    }
+                    WebPDemuxReleaseChunkIterator(&chunk_iter);
+                }
+            }
+        }
+
         prevTimestamp_ = 0;
         eof_ = false;
         meta.format = "webp";
         meta.rawWidth = static_cast<int>(info_.canvas_width);
         meta.rawHeight = static_cast<int>(info_.canvas_height);
-        meta.orientation = orientation;
+        meta.orientation = probe.orientation;
+        meta.hasAlpha = hasAlpha_;
         meta.isAnimated = (info_.frame_count > 1);
         meta.frameCount = sr_clamp_u32_to_int(info_.frame_count);
         meta.loopCount = (info_.frame_count <= 1) ? 1 : sr_clamp_u32_to_int(info_.loop_count);
@@ -169,15 +247,18 @@ public:
         return true;
     }
 
-    int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                     int& outDurationMs, std::string& err, std::string& errCode) override
+    int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                     int& outW, int& outH, SrPixFmt& outFmt,
+                     int& outDurationMs, bool& usedDirectDst,
+                     std::string& err, std::string& errCode) override
     {
+        usedDirectDst = false;
         if (!dec_ || eof_ || !WebPAnimDecoderHasMoreFrames(dec_))
             return 0;
 
-        uint8_t* frame_rgba = nullptr;
+        uint8_t* frame_px = nullptr;
         int timestamp = 0;
-        if (!WebPAnimDecoderGetNext(dec_, &frame_rgba, &timestamp) || !frame_rgba)
+        if (!WebPAnimDecoderGetNext(dec_, &frame_px, &timestamp) || !frame_px)
         {
             eof_ = true;
             err = "failed to decode webp animation frame";
@@ -192,24 +273,46 @@ public:
 
         outW = static_cast<int>(info_.canvas_width);
         outH = static_cast<int>(info_.canvas_height);
-        outC = hasAlpha_ ? 4 : 3;
+        outFmt = outFmt_;
         outDurationMs = duration;
 
         const size_t pixels = static_cast<size_t>(outW) * static_cast<size_t>(outH);
-        outBuf.resize(pixels * static_cast<size_t>(outC));
-        if (outC == 4)
+        const int outC = sr_pixfmt_channels(outFmt_);
+        const size_t outBytes = pixels * static_cast<size_t>(outC);
+
+        uint8_t* dst = nullptr;
+        if (ctx.directDst && ctx.directDstSize == outBytes && sr_can_inplace_convert(outFmt_, ctx.directDstFmt))
         {
-            std::memcpy(outBuf.data(), frame_rgba, pixels * 4u);
+            dst = ctx.directDst;
+            usedDirectDst = true;
         }
         else
         {
-            const uint8_t* src = frame_rgba;
-            uint8_t* dst = outBuf.data();
-            for (size_t p = 0; p < pixels; ++p, src += 4, dst += 3)
+            outBuf.resize(outBytes);
+            dst = outBuf.data();
+        }
+
+        // Never mutate frame_px (libwebp internal canvas); always copy out.
+        if (outC == 4)
+        {
+            std::memcpy(dst, frame_px, outBytes);
+            if (!hasAlpha_)
             {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
+                // Ensure uncovered canvas regions on opaque WebPs have A=255 consistently across RGBA/BGRA.
+                uint8_t* ap = dst + 3;
+                for (size_t p = 0; p < pixels; ++p, ap += 4)
+                    *ap = 255;
+            }
+        }
+        else
+        {
+            const uint8_t* src = frame_px;
+            uint8_t* d = dst;
+            for (size_t p = 0; p < pixels; ++p, src += 4, d += 3)
+            {
+                d[0] = src[0];
+                d[1] = src[1];
+                d[2] = src[2];
             }
         }
         return 1;
@@ -232,6 +335,7 @@ public:
 private:
     WebPAnimDecoder* dec_ = nullptr;
     WebPAnimInfo info_{};
+    SrPixFmt outFmt_ = SrPixFmt::BGRA;
     bool hasAlpha_ = true;
     int prevTimestamp_ = 0;
     bool eof_ = false;
@@ -253,9 +357,12 @@ public:
     }
 
     bool open(const uint8_t* data, size_t size, bool autoTransform,
+              const SrProbeResult& probe, const std::string& reqPixelFormat,
               AnimBackendMeta& meta, std::string& err, std::string& errCode) override
     {
         (void)autoTransform;
+        (void)probe;
+        (void)reqPixelFormat;
         dec_ = avifDecoderCreate();
         if (!dec_)
         {
@@ -278,6 +385,10 @@ public:
         if (!sr_check_decode_dims(dec_->image->width, dec_->image->height, err, errCode))
             return false;
 
+        // Set adaptive thread count after parse, before first avifDecoderNextImage() initializes libaom.
+        decodeThreads_ = sr_calc_decode_threads(dec_->image->width, dec_->image->height, SrDecodeCodec::AVIF);
+        dec_->maxThreads = decodeThreads_;
+
         hasAlpha_ = (dec_->alphaPresent != AVIF_FALSE);
         totalFrames_ = (dec_->imageCount > 0) ? dec_->imageCount : 1;
         eof_ = false;
@@ -294,6 +405,7 @@ public:
         meta.rawWidth = static_cast<int>(cropRect.width);
         meta.rawHeight = static_cast<int>(cropRect.height);
         meta.orientation = sr_avif_compute_orientation(dec_->image);
+        meta.hasAlpha = hasAlpha_;
         meta.isAnimated = (totalFrames_ > 1);
         meta.frameCount = totalFrames_;
         meta.loopCount = sr_avif_normalize_loop_count(totalFrames_, dec_->repetitionCount);
@@ -301,9 +413,12 @@ public:
         return true;
     }
 
-    int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                     int& outDurationMs, std::string& err, std::string& errCode) override
+    int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                     int& outW, int& outH, SrPixFmt& outFmt,
+                     int& outDurationMs, bool& usedDirectDst,
+                     std::string& err, std::string& errCode) override
     {
+        usedDirectDst = false;
         if (!dec_ || eof_)
             return 0;
 
@@ -325,48 +440,113 @@ public:
         if (!sr_check_decode_dims(img->width, img->height, err, errCode))
             return -1;
 
-        const int ch = hasAlpha_ ? 4 : 3;
-        avifRGBImage rgb;
-        avifRGBImageSetDefaults(&rgb, img);
-        rgb.format = hasAlpha_ ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB;
-        rgb.depth = 8u;
-        rgb.alphaPremultiplied = AVIF_FALSE;
-        rgb.maxThreads = 1;
-
-        const size_t fullRowBytes = static_cast<size_t>(img->width) * static_cast<size_t>(ch);
-        const size_t fullBytes = fullRowBytes * static_cast<size_t>(img->height);
-        fullBuf_.resize(fullBytes);
-        rgb.pixels = fullBuf_.data();
-        rgb.rowBytes = static_cast<uint32_t>(fullRowBytes);
-
-        res = avifImageYUVToRGB(img, &rgb);
-        if (res != AVIF_RESULT_OK)
-        {
-            err = avifResultToString(res);
-            errCode = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
-            return -1;
-        }
-
         avifCropRect cropRect;
         sr_avif_compute_crop_rect(img, cropRect);
         outW = static_cast<int>(cropRect.width);
         outH = static_cast<int>(cropRect.height);
-        outC = ch;
+        const bool noCrop = (cropRect.x == 0 && cropRect.y == 0 &&
+                             cropRect.width == img->width && cropRect.height == img->height);
 
-        const size_t cropRowBytes = static_cast<size_t>(outW) * static_cast<size_t>(ch);
-        outBuf.resize(cropRowBytes * static_cast<size_t>(outH));
-        if (cropRect.x == 0 && cropRect.y == 0 && cropRect.width == img->width && cropRect.height == img->height)
+        const SrPixFmt targetFmt = sr_resolve_target_fmt(ctx.reqPixelFormat, hasAlpha_);
+        const bool willDownscale = (ctx.targetWidth > 0 && ctx.targetHeight > 0 &&
+            (static_cast<uint64_t>(ctx.targetWidth) * static_cast<uint64_t>(ctx.targetHeight) <
+             static_cast<uint64_t>(cropRect.width) * static_cast<uint64_t>(cropRect.height)));
+
+        avifRGBFormat avifFmt = AVIF_RGB_FORMAT_RGBA;
+        if (!hasAlpha_ && willDownscale)
         {
-            std::memcpy(outBuf.data(), fullBuf_.data(), fullBytes);
+            // Keep 3 channels when downscaling opaque AVIF so stbir_resize avoids 4th-channel alpha weighting.
+            avifFmt = AVIF_RGB_FORMAT_RGB;
+            outFmt = SrPixFmt::RGB;
+        }
+        else if (targetFmt == SrPixFmt::BGRA)
+        {
+            avifFmt = AVIF_RGB_FORMAT_BGRA;
+            outFmt = SrPixFmt::BGRA;
+        }
+        else if (targetFmt == SrPixFmt::RGBA || hasAlpha_)
+        {
+            avifFmt = AVIF_RGB_FORMAT_RGBA;
+            outFmt = SrPixFmt::RGBA;
         }
         else
         {
+            avifFmt = AVIF_RGB_FORMAT_RGB;
+            outFmt = SrPixFmt::RGB;
+        }
+
+        const int ch = sr_pixfmt_channels(outFmt);
+        avifRGBImage rgb;
+        avifRGBImageSetDefaults(&rgb, img);
+        rgb.format = avifFmt;
+        rgb.depth = 8u;
+        rgb.alphaPremultiplied = AVIF_FALSE;
+        const uint64_t imgPixels = static_cast<uint64_t>(img->width) * static_cast<uint64_t>(img->height);
+        // Avoid libavif reformat.c per-frame OS thread spawn on <1080p YUV444/YUV422 frames.
+        rgb.maxThreads = (imgPixels >= 2000000ULL) ? std::min(2, decodeThreads_) : 1;
+
+        const size_t fullRowBytes = static_cast<size_t>(img->width) * static_cast<size_t>(ch);
+        const size_t fullBytes = fullRowBytes * static_cast<size_t>(img->height);
+        const size_t cropRowBytes = static_cast<size_t>(outW) * static_cast<size_t>(ch);
+        const size_t cropBytes = cropRowBytes * static_cast<size_t>(outH);
+        rgb.rowBytes = static_cast<uint32_t>(fullRowBytes);
+
+        const bool directEligible = (ctx.directDst && ctx.directDstSize == cropBytes &&
+                                     sr_can_inplace_convert(outFmt, ctx.directDstFmt));
+
+        if (noCrop)
+        {
+            // Zero-copy directly into PyBytes (directDst) or reusable rawBuf_!
+            if (directEligible)
+            {
+                rgb.pixels = ctx.directDst;
+                usedDirectDst = true;
+            }
+            else
+            {
+                outBuf.resize(fullBytes);
+                rgb.pixels = outBuf.data();
+            }
+
+            res = avifImageYUVToRGB(img, &rgb);
+            if (res != AVIF_RESULT_OK)
+            {
+                usedDirectDst = false;
+                err = avifResultToString(res);
+                errCode = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+                return -1;
+            }
+        }
+        else
+        {
+            fullBuf_.resize(fullBytes);
+            rgb.pixels = fullBuf_.data();
+            res = avifImageYUVToRGB(img, &rgb);
+            if (res != AVIF_RESULT_OK)
+            {
+                err = avifResultToString(res);
+                errCode = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
+                return -1;
+            }
+
+            uint8_t* dst = nullptr;
+            if (directEligible)
+            {
+                dst = ctx.directDst;
+                usedDirectDst = true;
+            }
+            else
+            {
+                outBuf.resize(cropBytes);
+                dst = outBuf.data();
+            }
+
             const uint8_t* srcBase = fullBuf_.data() +
                 static_cast<size_t>(cropRect.y) * fullRowBytes +
                 static_cast<size_t>(cropRect.x) * static_cast<size_t>(ch);
             for (int y = 0; y < outH; ++y)
             {
-                std::memcpy(outBuf.data() + static_cast<size_t>(y) * cropRowBytes,
+                std::memcpy(dst + static_cast<size_t>(y) * cropRowBytes,
                             srcBase + static_cast<size_t>(y) * fullRowBytes,
                             cropRowBytes);
             }
@@ -405,6 +585,7 @@ public:
 
 private:
     avifDecoder* dec_ = nullptr;
+    int decodeThreads_ = 1;
     bool hasAlpha_ = false;
     int totalFrames_ = 1;
     bool eof_ = false;
@@ -424,12 +605,21 @@ public:
             JxlDecoderDestroy(dec_);
             dec_ = nullptr;
         }
+        if (runner_)
+        {
+            JxlThreadParallelRunnerDestroy(runner_);
+            runner_ = nullptr;
+        }
     }
 
     bool open(const uint8_t* data, size_t size, bool autoTransform,
+              const SrProbeResult& probe, const std::string& reqPixelFormat,
               AnimBackendMeta& meta, std::string& err, std::string& errCode) override
     {
-        (void)autoTransform;
+        (void)reqPixelFormat;
+        if (!sr_check_decode_dims(static_cast<uint64_t>(probe.origWidth), static_cast<uint64_t>(probe.origHeight), err, errCode))
+            return false;
+
         data_ = data;
         size_ = size;
 
@@ -445,8 +635,25 @@ public:
         if (cms)
             JxlDecoderSetCms(dec_, *cms);
 
-        // Keep orientation so outer pipeline handles autoTransform uniformly without double-rotation.
-        if (JxlDecoderSetKeepOrientation(dec_, JXL_TRUE) != JXL_DEC_SUCCESS ||
+        // Bind parallel runner in kInited stage (before first ProcessInput) for large JXL only.
+        const int threads = sr_calc_decode_threads(static_cast<uint64_t>(probe.origWidth),
+                                                   static_cast<uint64_t>(probe.origHeight),
+                                                   SrDecodeCodec::JXL);
+        if (threads > 1)
+        {
+            runner_ = JxlThreadParallelRunnerCreate(nullptr, static_cast<size_t>(threads));
+            if (runner_)
+            {
+                if (JxlDecoderSetParallelRunner(dec_, JxlThreadParallelRunner, runner_) != JXL_DEC_SUCCESS)
+                {
+                    JxlThreadParallelRunnerDestroy(runner_);
+                    runner_ = nullptr;
+                }
+            }
+        }
+
+        // Let libjxl perform orientation natively inside its multithreaded output pipeline.
+        if (JxlDecoderSetKeepOrientation(dec_, autoTransform ? JXL_FALSE : JXL_TRUE) != JXL_DEC_SUCCESS ||
             JxlDecoderSetUnpremultiplyAlpha(dec_, JXL_TRUE) != JXL_DEC_SUCCESS ||
             JxlDecoderSetCoalescing(dec_, JXL_TRUE) != JXL_DEC_SUCCESS ||
             JxlDecoderSubscribeEvents(dec_, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS ||
@@ -459,8 +666,33 @@ public:
         JxlDecoderCloseInput(dec_);
 
         std::memset(&info_, 0, sizeof(info_));
-        bool gotInfo = false;
-        bool isAnim = false;
+        hasInfo_ = false;
+        channels_ = probe.hasAlpha ? 4 : 3;
+        isAnim_ = probe.isAnimated;
+        eof_ = false;
+
+        meta.format = "jxl";
+        meta.rawWidth = probe.width;
+        meta.rawHeight = probe.height;
+        meta.orientation = probe.orientation;
+        meta.hasAlpha = probe.hasAlpha;
+        meta.isAnimated = isAnim_;
+        meta.frameCount = isAnim_ ? 0 : 1;
+        meta.loopCount = probe.loopCount;
+        meta.handlesTransform = true;
+        return true;
+    }
+
+    int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                     int& outW, int& outH, SrPixFmt& outFmt,
+                     int& outDurationMs, bool& usedDirectDst,
+                     std::string& err, std::string& errCode) override
+    {
+        usedDirectDst = false;
+        if (!dec_ || eof_)
+            return 0;
+
+        int durationMs = 0;
 
         for (;;)
         {
@@ -469,92 +701,22 @@ public:
             {
                 if (JxlDecoderGetBasicInfo(dec_, &info_) != JXL_DEC_SUCCESS)
                 {
+                    eof_ = true;
                     err = "failed to read jxl basic info";
                     errCode = "io_error";
-                    return false;
+                    return -1;
                 }
                 if (!sr_check_decode_dims(info_.xsize, info_.ysize, err, errCode))
-                    return false;
-                gotInfo = true;
-                if (info_.have_animation != JXL_TRUE)
                 {
-                    isAnim = false;
-                    break;
+                    eof_ = true;
+                    return -1;
                 }
-                isAnim = true;
+                channels_ = (info_.alpha_bits > 0) ? 4 : 3;
+                hasInfo_ = true;
             }
             else if (st == JXL_DEC_COLOR_ENCODING)
             {
-                continue;
-            }
-            else if (st == JXL_DEC_FRAME)
-            {
-                JxlFrameHeader fh;
-                if (JxlDecoderGetFrameHeader(dec_, &fh) == JXL_DEC_SUCCESS && fh.is_last == JXL_TRUE)
-                    isAnim = false;
-                break;
-            }
-            else
-            {
-                if (!gotInfo)
-                {
-                    err = "failed to parse jxl header";
-                    errCode = "io_error";
-                    return false;
-                }
-                break;
-            }
-        }
-
-        if (!gotInfo)
-        {
-            err = "incomplete jxl header";
-            errCode = "io_error";
-            return false;
-        }
-
-        channels_ = (info_.alpha_bits > 0) ? 4 : 3;
-        isAnim_ = isAnim;
-
-        // Rewind (preserving all subscribed events, KeepOrientation, UnpremultiplyAlpha, Coalescing!)
-        if (!rewindInput(err, errCode))
-            return false;
-
-        meta.format = "jxl";
-        meta.rawWidth = static_cast<int>(info_.xsize);
-        meta.rawHeight = static_cast<int>(info_.ysize);
-        meta.orientation = (info_.orientation >= 1 && info_.orientation <= 8) ? static_cast<int>(info_.orientation) : 1;
-        meta.isAnimated = isAnim_;
-        meta.frameCount = isAnim_ ? 0 : 1;
-        meta.loopCount = isAnim_ ? sr_clamp_u32_to_int(info_.animation.num_loops) : 1;
-        meta.handlesTransform = false;
-        return true;
-    }
-
-    int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                     int& outDurationMs, std::string& err, std::string& errCode) override
-    {
-        if (!dec_ || eof_)
-            return 0;
-
-        JxlPixelFormat fmt = {
-            static_cast<uint32_t>(channels_),
-            JXL_TYPE_UINT8,
-            JXL_NATIVE_ENDIAN,
-            0
-        };
-        int durationMs = 0;
-
-        for (;;)
-        {
-            JxlDecoderStatus st = JxlDecoderProcessInput(dec_);
-            if (st == JXL_DEC_BASIC_INFO)
-            {
-                continue;
-            }
-            else if (st == JXL_DEC_COLOR_ENCODING)
-            {
-                if (info_.num_color_channels == 3)
+                if (hasInfo_ && info_.num_color_channels == 3)
                 {
                     JxlColorEncoding srgb;
                     std::memset(&srgb, 0, sizeof(srgb));
@@ -568,7 +730,7 @@ public:
             }
             else if (st == JXL_DEC_FRAME)
             {
-                if (isAnim_)
+                if (isAnim_ && hasInfo_)
                 {
                     JxlFrameHeader fh;
                     if (JxlDecoderGetFrameHeader(dec_, &fh) == JXL_DEC_SUCCESS && info_.animation.tps_numerator > 0)
@@ -584,6 +746,19 @@ public:
             }
             else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER)
             {
+                if (!hasInfo_)
+                {
+                    eof_ = true;
+                    err = "missing jxl basic info";
+                    errCode = "io_error";
+                    return -1;
+                }
+                JxlPixelFormat fmt = {
+                    static_cast<uint32_t>(channels_),
+                    JXL_TYPE_UINT8,
+                    JXL_NATIVE_ENDIAN,
+                    0
+                };
                 size_t bufSize = 0;
                 if (JxlDecoderImageOutBufferSize(dec_, &fmt, &bufSize) != JXL_DEC_SUCCESS || bufSize == 0)
                 {
@@ -598,9 +773,24 @@ public:
                     errCode = "io_error";
                     return -1;
                 }
-                outBuf.resize(expected);
-                if (JxlDecoderSetImageOutBuffer(dec_, &fmt, outBuf.data(), bufSize) != JXL_DEC_SUCCESS)
+
+                const SrPixFmt curFmt = (channels_ == 4) ? SrPixFmt::RGBA : SrPixFmt::RGB;
+                uint8_t* dst = nullptr;
+                if (ctx.directDst && ctx.directDstSize == expected && sr_can_inplace_convert(curFmt, ctx.directDstFmt))
                 {
+                    dst = ctx.directDst;
+                    usedDirectDst = true;
+                }
+                else
+                {
+                    outBuf.resize(expected);
+                    dst = outBuf.data();
+                    usedDirectDst = false;
+                }
+
+                if (JxlDecoderSetImageOutBuffer(dec_, &fmt, dst, bufSize) != JXL_DEC_SUCCESS)
+                {
+                    usedDirectDst = false;
                     err = "jxl set output buffer failed";
                     errCode = "io_error";
                     return -1;
@@ -610,7 +800,7 @@ public:
             {
                 outW = static_cast<int>(info_.xsize);
                 outH = static_cast<int>(info_.ysize);
-                outC = channels_;
+                outFmt = (channels_ == 4) ? SrPixFmt::RGBA : SrPixFmt::RGB;
                 outDurationMs = durationMs;
                 return 1;
             }
@@ -622,6 +812,7 @@ public:
             else
             {
                 eof_ = true;
+                usedDirectDst = false;
                 err = "jxl animation frame decode error";
                 errCode = "io_error";
                 return -1;
@@ -631,22 +822,17 @@ public:
 
     bool reset(std::string& err, std::string& errCode) override
     {
-        return rewindInput(err, errCode);
-    }
-
-private:
-    bool rewindInput(std::string& err, std::string& errCode)
-    {
         if (!dec_)
         {
             err = "jxl decoder closed";
             errCode = "io_error";
             return false;
         }
+        // JxlDecoderRewind preserves runner_, keep_orientation, unpremul, coalescing, cms, and events.
         JxlDecoderRewind(dec_);
         if (JxlDecoderSetInput(dec_, data_, size_) != JXL_DEC_SUCCESS)
         {
-            err = "jxl rewind input failed";
+            err = "failed to rewind jxl decoder";
             errCode = "io_error";
             return false;
         }
@@ -655,17 +841,20 @@ private:
         return true;
     }
 
-    JxlDecoder* dec_ = nullptr;
+private:
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
+    JxlDecoder* dec_ = nullptr;
+    void* runner_ = nullptr;
     JxlBasicInfo info_{};
+    bool hasInfo_ = false;
     int channels_ = 4;
     bool isAnim_ = false;
     bool eof_ = false;
 };
 
 // ---------------------------------------------------------------------------
-// 4. GIF Streaming Backend (stb_image stbi__gif_load_next + two_back)
+// 4. GIF Streaming Backend (stb_image stbi__gif_load_next + on-demand two_back)
 // ---------------------------------------------------------------------------
 class GifAnimBackend : public IAnimBackend
 {
@@ -676,48 +865,46 @@ public:
     }
 
     bool open(const uint8_t* data, size_t size, bool autoTransform,
+              const SrProbeResult& probe, const std::string& reqPixelFormat,
               AnimBackendMeta& meta, std::string& err, std::string& errCode) override
     {
         (void)autoTransform;
+        (void)reqPixelFormat;
+        if (!sr_check_decode_dims(static_cast<uint64_t>(probe.origWidth), static_cast<uint64_t>(probe.origHeight), err, errCode))
+            return false;
+
         data_ = data;
         size_ = size;
-
-        int w = 0, h = 0, frames = 0, loopCount = 1;
-        bool hasAlpha = false;
-        if (!sr_gif_scan_info(data, size, w, h, frames, loopCount, hasAlpha))
-        {
-            err = "failed to parse gif header";
-            errCode = "io_error";
-            return false;
-        }
-        if (!sr_check_decode_dims(static_cast<uint64_t>(w), static_cast<uint64_t>(h), err, errCode))
-            return false;
-
-        screenW_ = w;
-        screenH_ = h;
+        screenW_ = probe.origWidth;
+        screenH_ = probe.origHeight;
+        hasDisposePrev_ = probe.hasDisposePrev;
         resetGifState();
 
         meta.format = "gif";
-        meta.rawWidth = w;
-        meta.rawHeight = h;
+        meta.rawWidth = probe.origWidth;
+        meta.rawHeight = probe.origHeight;
         meta.orientation = 1;
-        meta.isAnimated = (frames > 1);
-        meta.frameCount = frames;
-        meta.loopCount = loopCount;
+        meta.hasAlpha = true; // GIF frames are decoded to 4-channel RGBA by stb_image
+        meta.isAnimated = probe.isAnimated;
+        meta.frameCount = probe.frameCount;
+        meta.loopCount = probe.loopCount;
         meta.handlesTransform = false;
         return true;
     }
 
-    int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                     int& outDurationMs, std::string& err, std::string& errCode) override
+    int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                     int& outW, int& outH, SrPixFmt& outFmt,
+                     int& outDurationMs, bool& usedDirectDst,
+                     std::string& err, std::string& errCode) override
     {
+        usedDirectDst = false;
         if (eof_)
             return 0;
 
-        // CRITICAL: Clear ONLY g_.delay before next frame; NEVER clear g_.eflags (used for prior frame disposal).
+        // Clear ONLY g_.delay before next frame; NEVER clear g_.eflags (used for prior frame disposal).
         g_.delay = 0;
         int comp = 0;
-        stbi_uc* u = stbi__gif_load_next(&ctx_, &g_, &comp, 4, hasTwoBack_ ? twoBack_.data() : nullptr);
+        stbi_uc* u = stbi__gif_load_next(&ctx_, &g_, &comp, 4, (hasDisposePrev_ && hasTwoBack_) ? twoBack_.data() : nullptr);
         if (u == reinterpret_cast<stbi_uc*>(&ctx_))
         {
             eof_ = true;
@@ -734,39 +921,48 @@ public:
 
         const size_t pixelCount = static_cast<size_t>(g_.w) * static_cast<size_t>(g_.h);
         const size_t frameBytes = pixelCount * 4u;
-        outBuf.resize(frameBytes);
-        std::memcpy(outBuf.data(), u, frameBytes);
-
-        // Maintain two_back snapshot for DISPOSE_PREVIOUS (dispose == 3).
-        // If current frame uses DISPOSE_BACKGROUND (dispose == 2), snapshot the post-disposal canvas
-        // (restoring background pixels where g_.history[pi] != 0) so a following dispose==3 restores cleanly.
-        int curDispose = (g_.eflags & 0x1C) >> 2;
-        if (curDispose == 0 || curDispose == 1)
+        uint8_t* dst = nullptr;
+        if (ctx.directDst && ctx.directDstSize == frameBytes && sr_can_inplace_convert(SrPixFmt::RGBA, ctx.directDstFmt))
         {
-            twoBack_.resize(frameBytes);
-            std::memcpy(twoBack_.data(), u, frameBytes);
-            hasTwoBack_ = true;
+            dst = ctx.directDst;
+            usedDirectDst = true;
         }
-        else if (curDispose == 2)
+        else
         {
-            twoBack_.resize(frameBytes);
-            std::memcpy(twoBack_.data(), u, frameBytes);
-            if (g_.history && g_.background)
+            outBuf.resize(frameBytes);
+            dst = outBuf.data();
+        }
+        std::memcpy(dst, u, frameBytes);
+
+        // Maintain two_back snapshot ONLY when this GIF actually contains a DISPOSE_PREVIOUS (dispose == 3) frame.
+        if (hasDisposePrev_)
+        {
+            int curDispose = (g_.eflags & 0x1C) >> 2;
+            if (curDispose == 0 || curDispose == 1)
             {
-                for (size_t pi = 0; pi < pixelCount; ++pi)
+                twoBack_.resize(frameBytes);
+                std::memcpy(twoBack_.data(), u, frameBytes);
+                hasTwoBack_ = true;
+            }
+            else if (curDispose == 2)
+            {
+                twoBack_.resize(frameBytes);
+                std::memcpy(twoBack_.data(), u, frameBytes);
+                if (g_.history && g_.background)
                 {
-                    if (g_.history[pi] != 0)
+                    for (size_t pi = 0; pi < pixelCount; ++pi)
                     {
-                        std::memcpy(twoBack_.data() + pi * 4u, g_.background + pi * 4u, 4u);
+                        if (g_.history[pi] != 0)
+                            std::memcpy(twoBack_.data() + pi * 4u, g_.background + pi * 4u, 4u);
                     }
                 }
+                hasTwoBack_ = true;
             }
-            hasTwoBack_ = true;
         }
 
         outW = g_.w;
         outH = g_.h;
-        outC = 4;
+        outFmt = SrPixFmt::RGBA;
         outDurationMs = (g_.delay > 0) ? g_.delay : 0;
         return 1;
     }
@@ -801,6 +997,7 @@ private:
     size_t size_ = 0;
     int screenW_ = 0;
     int screenH_ = 0;
+    bool hasDisposePrev_ = false;
     stbi__context ctx_{};
     stbi__gif g_{};
     std::vector<uint8_t> twoBack_;
@@ -809,7 +1006,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// 5. APNG Streaming Backend (Pure-C SR_NOINLINE setjmp isolation)
+// 5. APNG Streaming Backend (Pure-C SR_NOINLINE setjmp isolation + canvas reuse)
 // ---------------------------------------------------------------------------
 struct ApngStreamReadCtx
 {
@@ -844,6 +1041,12 @@ static void apng_stream_read_fn(png_structp png_ptr, png_bytep dst, png_size_t l
     rc->offset += len;
 }
 
+static inline unsigned char apng_div255_trunc(uint32_t x)
+{
+    // Bit-exact truncation identity for 0 <= x <= 65279: equals x / 255.
+    return static_cast<unsigned char>((x + 1u + (x >> 8)) >> 8);
+}
+
 static void apng_stream_blend_over(unsigned char** rows_dst, unsigned char** rows_src,
                                    unsigned int x, unsigned int y, unsigned int w, unsigned int h)
 {
@@ -853,21 +1056,32 @@ static void apng_stream_blend_over(unsigned char** rows_dst, unsigned char** row
         unsigned char* dp = rows_dst[j + y] + static_cast<size_t>(x) * 4u;
         for (unsigned int i = 0; i < w; ++i, sp += 4, dp += 4)
         {
-            if (sp[3] == 255)
+            const unsigned char sa = sp[3];
+            if (sa == 255)
             {
                 std::memcpy(dp, sp, 4);
             }
-            else if (sp[3] != 0)
+            else if (sa != 0)
             {
-                if (dp[3] != 0)
+                const unsigned char da = dp[3];
+                if (da == 255)
                 {
-                    int u = sp[3] * 255;
-                    int v = (255 - sp[3]) * dp[3];
+                    // Fast path: opaque destination pixel (zero integer divisions, bit-exact with / 255).
+                    const uint32_t s = static_cast<uint32_t>(sa);
+                    const uint32_t inv = 255u - s;
+                    dp[0] = apng_div255_trunc(static_cast<uint32_t>(sp[0]) * s + static_cast<uint32_t>(dp[0]) * inv);
+                    dp[1] = apng_div255_trunc(static_cast<uint32_t>(sp[1]) * s + static_cast<uint32_t>(dp[1]) * inv);
+                    dp[2] = apng_div255_trunc(static_cast<uint32_t>(sp[2]) * s + static_cast<uint32_t>(dp[2]) * inv);
+                }
+                else if (da != 0)
+                {
+                    int u = static_cast<int>(sa) * 255;
+                    int v = (255 - static_cast<int>(sa)) * static_cast<int>(da);
                     int al = u + v;
                     dp[0] = static_cast<unsigned char>((sp[0] * u + dp[0] * v) / al);
                     dp[1] = static_cast<unsigned char>((sp[1] * u + dp[1] * v) / al);
                     dp[2] = static_cast<unsigned char>((sp[2] * u + dp[2] * v) / al);
-                    dp[3] = static_cast<unsigned char>(al / 255);
+                    dp[3] = apng_div255_trunc(static_cast<uint32_t>(al));
                 }
                 else
                 {
@@ -887,9 +1101,9 @@ struct ApngStreamCore
     unsigned int height;
     size_t row_bytes;
     size_t frame_bytes;
-    unsigned int total_frames;    // libpng num_frames (includes hidden IDAT if first_hidden==1)
-    unsigned int first_hidden;    // 0 or 1
-    unsigned int cur_index;       // next libpng frame index to read
+    unsigned int total_frames;
+    unsigned int first_hidden;
+    unsigned int cur_index;
     unsigned int num_plays;
     unsigned char* p_image;
     unsigned char* p_frame;
@@ -901,7 +1115,7 @@ struct ApngStreamCore
     bool oom;
 };
 
-SR_NOINLINE static void apng_stream_destroy_core(ApngStreamCore* st)
+SR_NOINLINE static void apng_stream_destroy_png_only(ApngStreamCore* st)
 {
     if (!st)
         return;
@@ -914,6 +1128,13 @@ SR_NOINLINE static void apng_stream_destroy_core(ApngStreamCore* st)
         st->png_ptr = nullptr;
         st->info_ptr = nullptr;
     }
+}
+
+SR_NOINLINE static void apng_stream_destroy_core(ApngStreamCore* st)
+{
+    if (!st)
+        return;
+    apng_stream_destroy_png_only(st);
     if (st->rows_frame) { free(st->rows_frame); st->rows_frame = nullptr; }
     if (st->rows_image) { free(st->rows_image); st->rows_image = nullptr; }
     if (st->p_temp) { free(st->p_temp); st->p_temp = nullptr; }
@@ -1054,8 +1275,80 @@ SR_NOINLINE static bool apng_stream_open_core(ApngStreamCore* st, const unsigned
     }
 #endif
 
-    // Skip hidden default IDAT frame immediately if present
     if (first == 1u)
+    {
+        png_read_frame_head(st->png_ptr, st->info_ptr);
+        png_read_image(st->png_ptr, st->rows_frame);
+        st->cur_index = 1u;
+    }
+
+    return true;
+}
+
+// Pure-C noinline reset reusing p_image/p_frame/p_temp/rows_* canvas buffers (zero large malloc/free on loop).
+SR_NOINLINE static bool apng_stream_reset_core(ApngStreamCore* st, const unsigned char* data, size_t size)
+{
+    if (!st || !data || size < 8 || !st->p_image || !st->p_frame || !st->p_temp ||
+        !st->rows_image || !st->rows_frame || st->frame_bytes == 0)
+    {
+        return false;
+    }
+
+    // Destroy ONLY png_struct/info_ptr; NEVER memset(st, 0, sizeof(*st)) here!
+    apng_stream_destroy_png_only(st);
+    st->oom = false;
+    st->read_ctx.data = data;
+    st->read_ctx.size = size;
+    st->read_ctx.offset = 8;
+    st->cur_index = 0;
+    std::memset(st->p_image, 0, st->frame_bytes);
+
+    st->png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, &apng_stream_err_fn, &apng_stream_warn_fn);
+    if (!st->png_ptr)
+    {
+        apng_stream_destroy_core(st);
+        return false;
+    }
+    st->info_ptr = png_create_info_struct(st->png_ptr);
+    if (!st->info_ptr)
+    {
+        apng_stream_destroy_core(st);
+        return false;
+    }
+
+    if (setjmp(png_jmpbuf(st->png_ptr)))
+    {
+        apng_stream_destroy_core(st);
+        return false;
+    }
+
+    png_set_read_fn(st->png_ptr, &st->read_ctx, &apng_stream_read_fn);
+    png_set_sig_bytes(st->png_ptr, 8);
+    png_read_info(st->png_ptr, st->info_ptr);
+
+    png_set_expand(st->png_ptr);
+    if (png_get_bit_depth(st->png_ptr, st->info_ptr) == 16)
+    {
+#ifdef PNG_READ_SCALE_16_TO_8_SUPPORTED
+        png_set_scale_16(st->png_ptr);
+#else
+        png_set_strip_16(st->png_ptr);
+#endif
+    }
+    png_set_gray_to_rgb(st->png_ptr);
+    png_set_add_alpha(st->png_ptr, 0xffu, PNG_FILLER_AFTER);
+    png_set_interlace_handling(st->png_ptr);
+    png_read_update_info(st->png_ptr, st->info_ptr);
+
+    if (png_get_image_width(st->png_ptr, st->info_ptr) != st->width ||
+        png_get_image_height(st->png_ptr, st->info_ptr) != st->height ||
+        png_get_rowbytes(st->png_ptr, st->info_ptr) != st->row_bytes)
+    {
+        apng_stream_destroy_core(st);
+        return false;
+    }
+
+    if (st->first_hidden == 1u)
     {
         png_read_frame_head(st->png_ptr, st->info_ptr);
         png_read_image(st->png_ptr, st->rows_frame);
@@ -1131,7 +1424,6 @@ SR_NOINLINE static int apng_stream_next_core(ApngStreamCore* st, unsigned char* 
             std::memcpy(out_rgba + static_cast<size_t>(j) * dst_row, st->rows_image[j], dst_row);
     }
 
-    // Apply disposal to canvas for subsequent frame
     if (dop == PNG_DISPOSE_OP_PREVIOUS)
     {
         std::memcpy(st->p_image, st->p_temp, st->frame_bytes);
@@ -1163,9 +1455,11 @@ public:
     }
 
     bool open(const uint8_t* data, size_t size, bool autoTransform,
+              const SrProbeResult& probe, const std::string& reqPixelFormat,
               AnimBackendMeta& meta, std::string& err, std::string& errCode) override
     {
         (void)autoTransform;
+        (void)reqPixelFormat;
         data_ = data;
         size_ = size;
         if (!apng_stream_open_core(&core_, data_, size_, sr_get_max_decode_pixels()))
@@ -1186,7 +1480,8 @@ public:
         meta.format = "apng";
         meta.rawWidth = static_cast<int>(core_.width);
         meta.rawHeight = static_cast<int>(core_.height);
-        meta.orientation = sr_png_find_exif_orientation(data_, size_);
+        meta.orientation = probe.orientation;
+        meta.hasAlpha = true; // APNG stream outputs 4-channel RGBA
         meta.isAnimated = true;
         meta.frameCount = sr_clamp_u32_to_int(core_.total_frames - core_.first_hidden);
         meta.loopCount = sr_clamp_u32_to_int(core_.num_plays);
@@ -1198,29 +1493,47 @@ public:
         return true;
     }
 
-    int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                     int& outDurationMs, std::string& err, std::string& errCode) override
+    int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                     int& outW, int& outH, SrPixFmt& outFmt,
+                     int& outDurationMs, bool& usedDirectDst,
+                     std::string& err, std::string& errCode) override
     {
+        usedDirectDst = false;
         if (!core_.png_ptr || core_.cur_index >= core_.total_frames)
             return 0;
 
         outW = static_cast<int>(core_.width);
         outH = static_cast<int>(core_.height);
-        outC = 4;
-        outBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+        outFmt = SrPixFmt::RGBA;
+        const size_t frameBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u;
+
+        uint8_t* dst = nullptr;
+        if (ctx.directDst && ctx.directDstSize == frameBytes && sr_can_inplace_convert(SrPixFmt::RGBA, ctx.directDstFmt))
+        {
+            dst = ctx.directDst;
+            usedDirectDst = true;
+        }
+        else
+        {
+            outBuf.resize(frameBytes);
+            dst = outBuf.data();
+        }
 
         int dur = 0;
-        int rc = apng_stream_next_core(&core_, outBuf.data(), &dur);
+        int rc = apng_stream_next_core(&core_, dst, &dur);
         if (rc < 0)
         {
-            // Destroy corrupted png_struct immediately after longjmp so subsequent calls safely see EOF.
+            usedDirectDst = false;
             apng_stream_destroy_core(&core_);
             err = "apng frame decode error";
             errCode = "io_error";
             return -1;
         }
         if (rc == 0)
+        {
+            usedDirectDst = false;
             return 0;
+        }
 
         outDurationMs = dur;
         return 1;
@@ -1228,6 +1541,9 @@ public:
 
     bool reset(std::string& err, std::string& errCode) override
     {
+        if (core_.p_image && apng_stream_reset_core(&core_, data_, size_))
+            return true;
+
         apng_stream_destroy_core(&core_);
         if (!apng_stream_open_core(&core_, data_, size_, sr_get_max_decode_pixels()))
         {
@@ -1250,46 +1566,55 @@ private:
 class StaticSingleFrameBackend : public IAnimBackend
 {
 public:
-    explicit StaticSingleFrameBackend(const SrProbeResult& preProbed)
-        : preProbed_(preProbed) {}
+    StaticSingleFrameBackend() = default;
 
     bool open(const uint8_t* data, size_t size, bool autoTransform,
+              const SrProbeResult& probe, const std::string& reqPixelFormat,
               AnimBackendMeta& meta, std::string& err, std::string& errCode) override
     {
+        (void)reqPixelFormat;
         data_ = data;
         size_ = size;
         autoTransform_ = autoTransform;
 
-        if (!preProbed_.isSuc)
+        if (!probe.isSuc)
         {
-            err = preProbed_.err;
-            errCode = preProbed_.errorCode;
+            err = probe.err;
+            errCode = probe.errorCode;
             return false;
         }
 
-        if (!sr_check_decode_dims(static_cast<uint64_t>(preProbed_.width), static_cast<uint64_t>(preProbed_.height), err, errCode))
+        if (!sr_check_decode_dims(static_cast<uint64_t>(probe.width), static_cast<uint64_t>(probe.height), err, errCode))
             return false;
 
         emitted_ = false;
-        meta.format = preProbed_.format;
-        meta.rawWidth = preProbed_.width;
-        meta.rawHeight = preProbed_.height;
-        meta.orientation = preProbed_.orientation;
+        meta.format = probe.format;
+        meta.rawWidth = probe.width;
+        meta.rawHeight = probe.height;
+        meta.orientation = probe.orientation;
+        meta.hasAlpha = probe.hasAlpha;
         meta.isAnimated = false;
         meta.frameCount = 1;
         meta.loopCount = 1;
-        meta.handlesTransform = true; // sr_decode_raw applies autoTransform & ICC->sRGB directly
+        meta.handlesTransform = true; // sr_decode_raw handles autoTransform, ICC->sRGB, resize, and pixelFormat
+        meta.handlesResize = true;
         return true;
     }
 
-    int nextRawFrame(std::vector<uint8_t>& outBuf, int& outW, int& outH, int& outC,
-                     int& outDurationMs, std::string& err, std::string& errCode) override
+    int nextRawFrame(std::vector<uint8_t>& outBuf, const AnimDecodeContext& ctx,
+                     int& outW, int& outH, SrPixFmt& outFmt,
+                     int& outDurationMs, bool& usedDirectDst,
+                     std::string& err, std::string& errCode) override
     {
+        usedDirectDst = false;
         if (emitted_)
             return 0;
 
+        // Pass live target bounds and pixelFormat so JPEG DCT scaling / WebP scaling run natively!
         SrDecodeRawResult rawRes;
-        sr_decode_raw(data_, static_cast<unsigned int>(size_), 0, autoTransform_ ? 1 : 0, rawRes, 0, 0, "auto");
+        sr_decode_raw(data_, static_cast<unsigned int>(size_),
+                      ctx.maxEdge, autoTransform_ ? 1 : 0, rawRes,
+                      ctx.maxWidth, ctx.maxHeight, ctx.reqPixelFormat.c_str());
         if (!rawRes.isSuc || !rawRes.data || rawRes.dataSize == 0)
         {
             if (rawRes.data) free(rawRes.data);
@@ -1298,13 +1623,27 @@ public:
             return -1;
         }
 
-        outBuf.assign(static_cast<const uint8_t*>(rawRes.data),
-                      static_cast<const uint8_t*>(rawRes.data) + rawRes.dataSize);
+        if (rawRes.pixelFormat == "bgra")
+            outFmt = SrPixFmt::BGRA;
+        else if (rawRes.pixelFormat == "rgba")
+            outFmt = SrPixFmt::RGBA;
+        else
+            outFmt = SrPixFmt::RGB;
+
+        if (ctx.directDst && ctx.directDstSize == rawRes.dataSize && ctx.directDstFmt == outFmt)
+        {
+            std::memcpy(ctx.directDst, rawRes.data, rawRes.dataSize);
+            usedDirectDst = true;
+        }
+        else
+        {
+            outBuf.assign(static_cast<const uint8_t*>(rawRes.data),
+                          static_cast<const uint8_t*>(rawRes.data) + rawRes.dataSize);
+        }
         free(rawRes.data);
 
         outW = rawRes.width;
         outH = rawRes.height;
-        outC = rawRes.channels;
         outDurationMs = 0;
         emitted_ = true;
         return 1;
@@ -1319,7 +1658,6 @@ public:
     }
 
 private:
-    SrProbeResult preProbed_;
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
     bool autoTransform_ = true;
@@ -1338,6 +1676,13 @@ SrAnimDecoder::~SrAnimDecoder()
     close();
 }
 
+void SrAnimDecoder::releaseWorkBuffersLocked()
+{
+    std::vector<uint8_t>().swap(rawBuf_);
+    std::vector<uint8_t>().swap(orientBuf_);
+    std::vector<uint8_t>().swap(resizedBuf_);
+}
+
 void SrAnimDecoder::setInvalidLocked(const std::string& msg, const std::string& code)
 {
     valid_ = false;
@@ -1351,11 +1696,14 @@ void SrAnimDecoder::setInvalidLocked(const std::string& msg, const std::string& 
     loopCount_ = 1;
     orientation_ = 1;
     backendHandlesTransform_ = false;
+    sourceHasAlpha_ = true;
     nextFrameIndex_ = 0;
     error_ = msg;
     errorCode_ = code;
-    iccProfile_.clear();
+    expectedOutBytes_.store(0, std::memory_order_release);
     backend_.reset();
+    cmsConverter_.reset();
+    releaseWorkBuffersLocked();
     std::vector<uint8_t>().swap(rawData_);
 }
 
@@ -1391,11 +1739,40 @@ void SrAnimDecoder::computeTargetDimsLocked()
     }
 }
 
+void SrAnimDecoder::updateExpectedOutBytesLocked()
+{
+    if (!valid_ || closed_ || targetWidth_ <= 0 || targetHeight_ <= 0)
+    {
+        expectedOutBytes_.store(0, std::memory_order_release);
+        return;
+    }
+    const SrPixFmt targetFmt = sr_resolve_target_fmt(reqPixelFormat_, sourceHasAlpha_);
+    const size_t dstC = static_cast<size_t>(sr_pixfmt_channels(targetFmt));
+    const size_t w = static_cast<size_t>(targetWidth_);
+    const size_t h = static_cast<size_t>(targetHeight_);
+    if (h > SIZE_MAX / w || (w * h) > SIZE_MAX / dstC)
+    {
+        expectedOutBytes_.store(0, std::memory_order_release);
+        return;
+    }
+    expectedOutBytes_.store(w * h * dstC, std::memory_order_release);
+}
+
+size_t SrAnimDecoder::expectedOutBytes() const
+{
+    return expectedOutBytes_.load(std::memory_order_acquire);
+}
+
 void SrAnimDecoder::init(const uint8_t* data, size_t size,
                          int maxEdge, int maxWidth, int maxHeight,
                          int autoTransformOverride, const char* pixelFormat)
 {
     std::lock_guard<std::mutex> lock(mtx_);
+    // CRITICAL: destroy old backend & CMS context BEFORE touching rawData_ (safe re-entrant __init__).
+    backend_.reset();
+    cmsConverter_.reset();
+    expectedOutBytes_.store(0, std::memory_order_release);
+
     valid_ = false;
     closed_ = false;
     nextFrameIndex_ = 0;
@@ -1426,7 +1803,7 @@ void SrAnimDecoder::init(const uint8_t* data, size_t size,
     // Deep-copy input compressed bytes so Python buffer lifetime is independent
     rawData_.assign(data, data + size);
 
-    // Probe header first to select the optimal streaming backend
+    // Probe header once and share SrProbeResult with selected streaming backend
     SrProbeResult pr;
     sr_probe(rawData_.data(), static_cast<unsigned int>(rawData_.size()), autoTransform_ ? 1 : 0, pr);
     if (!pr.isSuc)
@@ -1449,16 +1826,16 @@ void SrAnimDecoder::init(const uint8_t* data, size_t size,
         else if (pr.format == "apng")
             backend_.reset(new ApngAnimBackend());
         else
-            backend_.reset(new StaticSingleFrameBackend(pr));
+            backend_.reset(new StaticSingleFrameBackend());
     }
     else
     {
-        backend_.reset(new StaticSingleFrameBackend(pr));
+        backend_.reset(new StaticSingleFrameBackend());
     }
 
     AnimBackendMeta meta;
     std::string err, errCode;
-    if (!backend_->open(rawData_.data(), rawData_.size(), autoTransform_, meta, err, errCode))
+    if (!backend_->open(rawData_.data(), rawData_.size(), autoTransform_, pr, reqPixelFormat_, meta, err, errCode))
     {
         setInvalidLocked(err.empty() ? "failed to open animation decoder" : err,
                          (!errCode.empty() && errCode != "ok") ? errCode : "io_error");
@@ -1468,10 +1845,16 @@ void SrAnimDecoder::init(const uint8_t* data, size_t size,
     format_ = meta.format;
     orientation_ = meta.orientation;
     backendHandlesTransform_ = meta.handlesTransform;
+    sourceHasAlpha_ = meta.hasAlpha;
     isAnimated_ = meta.isAnimated;
     frameCount_ = meta.frameCount;
     loopCount_ = meta.loopCount;
-    iccProfile_.swap(meta.iccProfile);
+
+    // Pre-filter standard sRGB and cache skcms context for wide-gamut ICC (e.g. Display P3).
+    if (!meta.iccProfile.empty())
+    {
+        cmsConverter_.init(meta.iccProfile.data(), meta.iccProfile.size());
+    }
 
     const bool swapWH = (!backendHandlesTransform_) && autoTransform_ && (orientation_ >= 5 && orientation_ <= 8);
     origWidth_ = swapWH ? meta.rawHeight : meta.rawWidth;
@@ -1481,6 +1864,7 @@ void SrAnimDecoder::init(const uint8_t* data, size_t size,
     valid_ = true;
     error_.clear();
     errorCode_ = "ok";
+    updateExpectedOutBytesLocked();
 }
 
 SrAnimSnapshot SrAnimDecoder::getSnapshot() const
@@ -1511,6 +1895,7 @@ bool SrAnimDecoder::setTargetSize(int maxWidth, int maxHeight, int maxEdge)
     maxHeight_ = maxHeight;
     maxEdge_ = maxEdge;
     computeTargetDimsLocked();
+    updateExpectedOutBytesLocked();
     return true;
 }
 
@@ -1524,7 +1909,10 @@ bool SrAnimDecoder::reset()
     if (!backend_->reset(err, errCode))
     {
         valid_ = false;
+        expectedOutBytes_.store(0, std::memory_order_release);
         backend_.reset();
+        cmsConverter_.reset();
+        releaseWorkBuffersLocked();
         error_ = err.empty() ? "failed to reset animation decoder" : err;
         errorCode_ = (!errCode.empty() && errCode != "ok") ? errCode : "io_error";
         return false;
@@ -1538,12 +1926,19 @@ void SrAnimDecoder::close()
     std::lock_guard<std::mutex> lock(mtx_);
     closed_ = true;
     valid_ = false;
+    expectedOutBytes_.store(0, std::memory_order_release);
     backend_.reset();
-    iccProfile_.clear();
+    cmsConverter_.reset();
+    releaseWorkBuffersLocked();
     std::vector<uint8_t>().swap(rawData_);
 }
 
 SrAnimFrame SrAnimDecoder::nextFrame()
+{
+    return nextFrameInto(nullptr, 0);
+}
+
+SrAnimFrame SrAnimDecoder::nextFrameInto(uint8_t* externalBuf, size_t externalBufSize)
 {
     std::lock_guard<std::mutex> lock(mtx_);
     SrAnimFrame frame;
@@ -1553,16 +1948,40 @@ SrAnimFrame SrAnimDecoder::nextFrame()
         return frame;
     }
 
-    std::vector<uint8_t> rawBuf;
-    int curW = 0, curH = 0, curC = 0, durationMs = 0;
+    const bool willRotate = (!backendHandlesTransform_) && autoTransform_ && (orientation_ >= 2 && orientation_ <= 8);
+    const bool willResize = (targetWidth_ > 0 && targetHeight_ > 0 &&
+                             (targetWidth_ != origWidth_ || targetHeight_ != origHeight_));
+    const SrPixFmt expectedFmt = sr_resolve_target_fmt(reqPixelFormat_, sourceHasAlpha_);
+    const size_t expectedBytes = expectedOutBytes_.load(std::memory_order_relaxed);
+    const bool canBackendDirect = (externalBuf != nullptr && externalBufSize > 0 &&
+                                   externalBufSize == expectedBytes &&
+                                   (!isAnimated_ || (!willRotate && !willResize)));
+
+    AnimDecodeContext ctx;
+    ctx.maxEdge = maxEdge_;
+    ctx.maxWidth = maxWidth_;
+    ctx.maxHeight = maxHeight_;
+    ctx.targetWidth = targetWidth_;
+    ctx.targetHeight = targetHeight_;
+    ctx.reqPixelFormat = reqPixelFormat_;
+    if (canBackendDirect)
+    {
+        ctx.directDst = externalBuf;
+        ctx.directDstSize = externalBufSize;
+        ctx.directDstFmt = expectedFmt;
+    }
+
+    int curW = 0, curH = 0, durationMs = 0;
+    SrPixFmt curFmt = SrPixFmt::RGBA;
+    bool usedDirectDst = false;
     std::string err, errCode;
-    int rc = backend_->nextRawFrame(rawBuf, curW, curH, curC, durationMs, err, errCode);
+    int rc = backend_->nextRawFrame(rawBuf_, ctx, curW, curH, curFmt, durationMs, usedDirectDst, err, errCode);
     if (rc == 0)
     {
         frame.status = SrAnimFrame::EOF_REACHED;
         return frame;
     }
-    if (rc < 0 || rawBuf.empty() || curW <= 0 || curH <= 0 || (curC != 3 && curC != 4))
+    if (rc < 0 || curW <= 0 || curH <= 0 || (!usedDirectDst && rawBuf_.empty()))
     {
         frame.status = SrAnimFrame::ERR;
         frame.frameIndex = nextFrameIndex_;
@@ -1571,37 +1990,38 @@ SrAnimFrame SrAnimDecoder::nextFrame()
         return frame;
     }
 
-    // Step 1: Apply autoTransform orientation (if backend did not already apply it)
-    if (!backendHandlesTransform_ && autoTransform_ && orientation_ >= 2 && orientation_ <= 8)
-    {
-        int rotW = curW;
-        int rotH = curH;
-        uint8_t* rotated = apply_orientation(rawBuf.data(), rotW, rotH, curC, orientation_);
-        if (!rotated)
-        {
-            frame.status = SrAnimFrame::ERR;
-            frame.frameIndex = nextFrameIndex_;
-            frame.err = "out of memory rotating animation frame";
-            frame.errorCode = "oom";
-            return frame;
-        }
-        const size_t rotBytes = static_cast<size_t>(rotW) * static_cast<size_t>(rotH) * static_cast<size_t>(curC);
-        rawBuf.assign(rotated, rotated + rotBytes);
-        free(rotated);
-        curW = rotW;
-        curH = rotH;
-    }
-
-    // Step 2: Resize from raw/oriented canvas to targetWidth_ x targetHeight_
-    std::vector<uint8_t> resizedBuf;
-    uint8_t* stagePtr = rawBuf.data();
+    uint8_t* stagePtr = usedDirectDst ? externalBuf : rawBuf_.data();
     int stageW = curW;
     int stageH = curH;
+    SrPixFmt stageFmt = curFmt;
+    int stageC = sr_pixfmt_channels(stageFmt);
+    bool stageInExternal = usedDirectDst;
 
-    if (targetWidth_ > 0 && targetHeight_ > 0 && (targetWidth_ != curW || targetHeight_ != curH))
+    const SrPixFmt finalFmt = sr_resolve_target_fmt(reqPixelFormat_, stageFmt != SrPixFmt::RGB);
+    const int finalC = sr_pixfmt_channels(finalFmt);
+    const bool sameChanCount = (stageC == finalC);
+
+    const bool doRotate = (!backendHandlesTransform_) && autoTransform_ && (orientation_ >= 2 && orientation_ <= 8);
+    const bool swapWH = doRotate && (orientation_ >= 5 && orientation_ <= 8);
+    const int postOrientW = swapWH ? stageH : stageW;
+    const int postOrientH = swapWH ? stageW : stageH;
+    const bool doResize = (targetWidth_ > 0 && targetHeight_ > 0 &&
+                           (targetWidth_ != postOrientW || targetHeight_ != postOrientH));
+
+    const size_t finalW = static_cast<size_t>(doResize ? targetWidth_ : postOrientW);
+    const size_t finalH = static_cast<size_t>(doResize ? targetHeight_ : postOrientH);
+    const size_t finalBytes = finalW * finalH * static_cast<size_t>(finalC);
+    const bool canFinalDirect = (externalBuf != nullptr && externalBufSize == finalBytes && sameChanCount);
+
+    // Step 1 & 2: Resize and/or Orient.
+    // Opt-6a: When downscaling AND rotating, resize FIRST to pre-rotation target dims, then rotate (1/scale^2 less work).
+    if (doResize && doRotate)
     {
-        resizedBuf.resize(static_cast<size_t>(targetWidth_) * static_cast<size_t>(targetHeight_) * static_cast<size_t>(curC));
-        if (!sr_resize_u8_pixels(rawBuf.data(), curW, curH, resizedBuf.data(), targetWidth_, targetHeight_, curC))
+        const int preRotW = swapWH ? targetHeight_ : targetWidth_;
+        const int preRotH = swapWH ? targetWidth_ : targetHeight_;
+        const size_t preRotBytes = static_cast<size_t>(preRotW) * static_cast<size_t>(preRotH) * static_cast<size_t>(stageC);
+        resizedBuf_.resize(preRotBytes);
+        if (!sr_resize_u8_pixels(stagePtr, stageW, stageH, resizedBuf_.data(), preRotW, preRotH, stageC))
         {
             frame.status = SrAnimFrame::ERR;
             frame.frameIndex = nextFrameIndex_;
@@ -1609,34 +2029,135 @@ SrAnimFrame SrAnimDecoder::nextFrame()
             frame.errorCode = "io_error";
             return frame;
         }
-        stagePtr = resizedBuf.data();
+
+        uint8_t* rotDst = nullptr;
+        if (canFinalDirect)
+        {
+            rotDst = externalBuf;
+            stageInExternal = true;
+        }
+        else
+        {
+            orientBuf_.resize(preRotBytes);
+            rotDst = orientBuf_.data();
+            stageInExternal = false;
+        }
+        int outW = 0, outH = 0;
+        if (!apply_orientation_into(resizedBuf_.data(), rotDst, preRotW, preRotH, outW, outH, stageC, orientation_))
+        {
+            frame.status = SrAnimFrame::ERR;
+            frame.frameIndex = nextFrameIndex_;
+            frame.err = "failed to rotate animation frame";
+            frame.errorCode = "io_error";
+            return frame;
+        }
+        stagePtr = rotDst;
+        stageW = outW;
+        stageH = outH;
+    }
+    else if (doResize)
+    {
+        const size_t dstBytes = static_cast<size_t>(targetWidth_) * static_cast<size_t>(targetHeight_) * static_cast<size_t>(stageC);
+        uint8_t* resDst = nullptr;
+        if (canFinalDirect && !stageInExternal)
+        {
+            resDst = externalBuf;
+            stageInExternal = true;
+        }
+        else
+        {
+            resizedBuf_.resize(dstBytes);
+            resDst = resizedBuf_.data();
+            stageInExternal = false;
+        }
+        if (!sr_resize_u8_pixels(stagePtr, stageW, stageH, resDst, targetWidth_, targetHeight_, stageC))
+        {
+            frame.status = SrAnimFrame::ERR;
+            frame.frameIndex = nextFrameIndex_;
+            frame.err = "failed to resize animation frame";
+            frame.errorCode = "io_error";
+            return frame;
+        }
+        stagePtr = resDst;
         stageW = targetWidth_;
         stageH = targetHeight_;
     }
-
-    // Step 2.5: Convert embedded wide-gamut RGB ICC (e.g. Display P3) to sRGB for consistent playback
-    if (!iccProfile_.empty())
+    else if (doRotate)
     {
-        sr_convert_icc_to_srgb_u8(stagePtr, stageW, stageH, curC, iccProfile_.data(), iccProfile_.size());
+        const size_t rotBytes = static_cast<size_t>(stageW) * static_cast<size_t>(stageH) * static_cast<size_t>(stageC);
+        uint8_t* rotDst = nullptr;
+        if (canFinalDirect && !stageInExternal)
+        {
+            rotDst = externalBuf;
+            stageInExternal = true;
+        }
+        else
+        {
+            orientBuf_.resize(rotBytes);
+            rotDst = orientBuf_.data();
+            stageInExternal = false;
+        }
+        int outW = 0, outH = 0;
+        if (!apply_orientation_into(stagePtr, rotDst, stageW, stageH, outW, outH, stageC, orientation_))
+        {
+            frame.status = SrAnimFrame::ERR;
+            frame.frameIndex = nextFrameIndex_;
+            frame.err = "failed to rotate animation frame";
+            frame.errorCode = "io_error";
+            return frame;
+        }
+        stagePtr = rotDst;
+        stageW = outW;
+        stageH = outH;
     }
 
-    // Step 3: Convert pixel format (auto / rgb / rgba / bgra / auto_bgra)
-    int outC = curC;
-    std::string finalFmt;
-    if (!sr_convert_pixel_format_u8(stagePtr, stageW, stageH, curC, reqPixelFormat_, frame.pixels, outC, finalFmt))
+    // Step 2.5: Persistent wide-gamut ICC -> sRGB conversion (supports both RGB/RGBA and BGRA order!)
+    if (cmsConverter_.isActive())
     {
-        frame.status = SrAnimFrame::ERR;
-        frame.frameIndex = nextFrameIndex_;
-        frame.err = "failed to convert pixel format";
-        frame.errorCode = "oom";
-        return frame;
+        cmsConverter_.convertInPlace(stagePtr, stageW, stageH, stageC, stageFmt == SrPixFmt::BGRA);
+    }
+
+    // Step 3: Final pixel format delivery (zero-copy / in-place swap into externalBuf when possible)
+    const size_t outBytes = static_cast<size_t>(stageW) * static_cast<size_t>(stageH) * static_cast<size_t>(finalC);
+    if (stageInExternal && externalBufSize == outBytes && sr_can_inplace_convert(stageFmt, finalFmt))
+    {
+        if (stageFmt != finalFmt)
+        {
+            sr_convert_pixel_format_into(externalBuf, stageFmt, externalBuf, finalFmt, stageW, stageH);
+        }
+        frame.usedExternalBuf = true;
+    }
+    else if (externalBuf != nullptr && externalBufSize == outBytes && !stageInExternal)
+    {
+        if (!sr_convert_pixel_format_into(stagePtr, stageFmt, externalBuf, finalFmt, stageW, stageH))
+        {
+            frame.status = SrAnimFrame::ERR;
+            frame.frameIndex = nextFrameIndex_;
+            frame.err = "failed to convert pixel format";
+            frame.errorCode = "io_error";
+            return frame;
+        }
+        frame.usedExternalBuf = true;
+    }
+    else
+    {
+        frame.pixels.resize(outBytes);
+        if (!sr_convert_pixel_format_into(stagePtr, stageFmt, frame.pixels.data(), finalFmt, stageW, stageH))
+        {
+            frame.status = SrAnimFrame::ERR;
+            frame.frameIndex = nextFrameIndex_;
+            frame.err = "failed to convert pixel format";
+            frame.errorCode = "io_error";
+            return frame;
+        }
+        frame.usedExternalBuf = false;
     }
 
     frame.status = SrAnimFrame::OK;
     frame.width = stageW;
     frame.height = stageH;
-    frame.channels = outC;
-    frame.pixelFormat = finalFmt;
+    frame.channels = finalC;
+    frame.pixelFormat = sr_pixfmt_name(finalFmt);
     frame.durationMs = (durationMs < 0) ? 0 : durationMs;
     frame.frameIndex = nextFrameIndex_++;
     frame.err.clear();

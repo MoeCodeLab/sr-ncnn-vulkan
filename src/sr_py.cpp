@@ -1,6 +1,13 @@
 #include "sr_py.h"
 #include <climits>
 #include <cstring>
+#include <new>
+
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+#define SR_HAS_EXCEPTIONS 1
+#else
+#define SR_HAS_EXCEPTIONS 0
+#endif
 
 
 PyMODINIT_FUNC
@@ -945,6 +952,7 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
     SrTaskResult result;
     int sts = 0;
     PyThreadState* save = PyEval_SaveThread();
+#if SR_HAS_EXCEPTIONS
     try
     {
         sts = sr_convert(
@@ -971,6 +979,17 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
         result.errorCode = "io_error";
         sts = 1;
     }
+#else
+    sts = sr_convert(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<unsigned int>(view.len),
+        format,
+        static_cast<unsigned long>(width > 0 ? width : 0),
+        static_cast<unsigned long>(height > 0 ? height : 0),
+        result,
+        autoTransformOverride
+    );
+#endif
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
 
@@ -1041,6 +1060,7 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 
     SrDecodeRawResult result;
     PyThreadState* save = PyEval_SaveThread();
+#if SR_HAS_EXCEPTIONS
     try
     {
         sr_decode_raw(
@@ -1066,6 +1086,18 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
         result.errorCode = "io_error";
         result.isSuc = false;
     }
+#else
+    sr_decode_raw(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<unsigned int>(view.len),
+        maxEdge,
+        autoTransformOverride,
+        result,
+        maxWidth,
+        maxHeight,
+        pixelFormat
+    );
+#endif
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
 
@@ -1122,6 +1154,7 @@ sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
 
     SrProbeResult result;
     PyThreadState* save = PyEval_SaveThread();
+#if SR_HAS_EXCEPTIONS
     try
     {
         sr_probe(
@@ -1143,6 +1176,14 @@ sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
         result.errorCode = "io_error";
         result.isSuc = false;
     }
+#else
+    sr_probe(
+        static_cast<const unsigned char*>(view.buf),
+        static_cast<unsigned int>(view.len),
+        autoTransformOverride,
+        result
+    );
+#endif
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
 
@@ -1430,6 +1471,7 @@ sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
     bool oom = false;
 
     PyThreadState* save = PyEval_SaveThread();
+#if SR_HAS_EXCEPTIONS
     try
     {
         self->impl->init(rawPtr, rawLen, maxEdge, maxWidth, maxHeight, autoTransformOverride, pixelFormat);
@@ -1442,6 +1484,9 @@ sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
     {
         self->impl->close();
     }
+#else
+    self->impl->init(rawPtr, rawLen, maxEdge, maxWidth, maxHeight, autoTransformOverride, pixelFormat);
+#endif
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
 
@@ -1527,37 +1572,80 @@ sr_anim_py_next_frame(PySrAnimDecoderObject* self, PyObject* args)
     if (!self->impl)
         Py_RETURN_NONE;
 
+    // Stage 1 (GIL held, mtx_ NOT held): pre-allocate thread-private PyBytes for zero-copy direct write.
+    const size_t hintBytes = self->impl->expectedOutBytes();
+    PyObject* pyBytes = NULL;
+    uint8_t* pyBuf = NULL;
+    if (hintBytes > 0 && hintBytes <= static_cast<size_t>(PY_SSIZE_T_MAX))
+    {
+        pyBytes = PyBytes_FromStringAndSize(NULL, static_cast<Py_ssize_t>(hintBytes));
+        if (!pyBytes)
+            return NULL;
+        pyBuf = reinterpret_cast<uint8_t*>(PyBytes_AS_STRING(pyBytes));
+    }
+
+    // Stage 2 (GIL released -> mtx_ acquired inside nextFrameInto -> mtx_ released).
     SrAnimFrame frame;
     PyThreadState* save = PyEval_SaveThread();
+#if SR_HAS_EXCEPTIONS
     try
     {
-        frame = self->impl->nextFrame();
+        frame = self->impl->nextFrameInto(pyBuf, pyBuf ? hintBytes : 0u);
     }
     catch (const std::bad_alloc&)
     {
         frame.status = SrAnimFrame::ERR;
         frame.err = "out of memory";
         frame.errorCode = "oom";
+        frame.usedExternalBuf = false;
     }
     catch (...)
     {
         frame.status = SrAnimFrame::ERR;
         frame.err = "unexpected internal error";
         frame.errorCode = "io_error";
+        frame.usedExternalBuf = false;
     }
+#else
+    frame = self->impl->nextFrameInto(pyBuf, pyBuf ? hintBytes : 0u);
+#endif
     PyEval_RestoreThread(save);
 
+    // Stage 3 (GIL held, mtx_ NOT held).
     if (frame.status == SrAnimFrame::EOF_REACHED)
+    {
+        Py_XDECREF(pyBytes);
         Py_RETURN_NONE;
+    }
 
-    const char* rawPtr = (frame.status == SrAnimFrame::OK && !frame.pixels.empty())
-        ? reinterpret_cast<const char*>(frame.pixels.data())
-        : NULL;
-    const Py_ssize_t rawLen = rawPtr ? static_cast<Py_ssize_t>(frame.pixels.size()) : 0;
+    PyObject* dataObj = NULL;
+    if (frame.status == SrAnimFrame::OK && frame.usedExternalBuf && pyBytes != NULL)
+    {
+        dataObj = pyBytes;
+        pyBytes = NULL;
+    }
+    else
+    {
+        Py_XDECREF(pyBytes);
+        pyBytes = NULL;
+        if (frame.status == SrAnimFrame::OK && !frame.pixels.empty())
+        {
+            dataObj = PyBytes_FromStringAndSize(
+                reinterpret_cast<const char*>(frame.pixels.data()),
+                static_cast<Py_ssize_t>(frame.pixels.size()));
+            if (!dataObj)
+                return NULL;
+        }
+        else
+        {
+            Py_INCREF(Py_None);
+            dataObj = Py_None;
+        }
+    }
 
-    return Py_BuildValue(
-        "{s:y#,s:i,s:i,s:i,s:s,s:i,s:i,s:s,s:s}",
-        "data", rawPtr, rawLen,
+    PyObject* dict = Py_BuildValue(
+        "{s:O,s:i,s:i,s:i,s:s,s:i,s:i,s:s,s:s}",
+        "data", dataObj,
         "width", frame.width,
         "height", frame.height,
         "channels", frame.channels,
@@ -1567,6 +1655,8 @@ sr_anim_py_next_frame(PySrAnimDecoderObject* self, PyObject* args)
         "error", frame.err.c_str(),
         "errorCode", frame.errorCode.c_str()
     );
+    Py_DECREF(dataObj);
+    return dict;
 }
 
 static PyObject*
@@ -1598,6 +1688,7 @@ sr_anim_py_reset(PySrAnimDecoderObject* self, PyObject* args)
 
     bool ok = false;
     PyThreadState* save = PyEval_SaveThread();
+#if SR_HAS_EXCEPTIONS
     try
     {
         ok = self->impl->reset();
@@ -1606,6 +1697,9 @@ sr_anim_py_reset(PySrAnimDecoderObject* self, PyObject* args)
     {
         ok = false;
     }
+#else
+    ok = self->impl->reset();
+#endif
     PyEval_RestoreThread(save);
     return PyBool_FromLong(ok ? 1 : 0);
 }

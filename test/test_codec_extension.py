@@ -368,6 +368,247 @@ class TestCodecExtension(unittest.TestCase):
 
         gc.collect()
 
+    def test_bgra_direct_with_p3_icc_and_reinit_cms_isolation(self):
+        p3_path = os.path.join(self.avif_dir, "paris_icc_exif_xmp.avif")
+        if not os.path.exists(p3_path):
+            self.skipTest("P3 ICC fixture not found")
+        with open(p3_path, "rb") as f:
+            p3_raw = f.read()
+        # Extract P3 ICC via Pillow if available, or build from libjxl/libavif fixture
+        p3_icc = None
+        for cand in [
+            os.path.join(REPO_ROOT, "src", "libavif", "tests", "data", "paris_icc_exif_xmp.icc"),
+            os.path.join(REPO_ROOT, "src", "libjxl", "testdata", "jxl", "color_management", "srgb_p3.icc"),
+        ]:
+            if os.path.exists(cand):
+                with open(cand, "rb") as f:
+                    p3_icc = f.read()
+                break
+        if p3_icc is None:
+            try:
+                p3_png = sr.convert(p3_raw, "png")["data"]
+                p3_icc = Image.open(io.BytesIO(p3_png)).info.get("icc_profile")
+            except Exception:
+                p3_icc = None
+        if not p3_icc:
+            self.skipTest("Could not obtain P3 ICC profile")
+
+        # Build wide-gamut P3 animated WebP and APNG with distinct R/G/B values so R/B swap is unmistakable
+        f1 = Image.new("RGBA", (32, 32), (240, 30, 60, 255))
+        f2 = Image.new("RGBA", (32, 32), (20, 210, 240, 200))
+        bw = io.BytesIO()
+        f1.save(bw, format="WEBP", save_all=True, append_images=[f2], duration=[40, 40], icc_profile=p3_icc, quality=100)
+        webp_p3 = bw.getvalue()
+        ba = io.BytesIO()
+        f1.save(ba, format="PNG", save_all=True, append_images=[f2], duration=[40, 40], icc_profile=p3_icc)
+        apng_p3 = ba.getvalue()
+
+        for label, blob in [("webp_p3", webp_p3), ("apng_p3", apng_p3)]:
+            with sr.AnimDecoder(blob, pixelFormat="rgba") as drgba, \
+                 sr.AnimDecoder(blob, pixelFormat="bgra") as dbgra:
+                for loop_idx in range(2):
+                    for fi in range(2):
+                        fr_r = drgba.nextFrame()
+                        fr_b = dbgra.nextFrame()
+                        self.assertIsNotNone(fr_r, f"{label} loop={loop_idx} f={fi}")
+                        self.assertIsNotNone(fr_b, f"{label} loop={loop_idx} f={fi}")
+                        r_px = list(fr_r["data"][:4])
+                        b_px = list(fr_b["data"][:4])
+                        # BGRA must equal [B, G, R, A] of RGBA with zero R/B inversion and zero UAF drift
+                        self.assertEqual([b_px[2], b_px[1], b_px[0], b_px[3]], r_px, f"{label} loop={loop_idx} f={fi}")
+                    self.assertTrue(drgba.reset())
+                    self.assertTrue(dbgra.reset())
+
+        # Re-init same AnimDecoder instance from P3 -> plain sRGB without ICC must clear cached CMS converter
+        plain_img = Image.new("RGBA", (32, 32), (240, 30, 60, 255))
+        bp = io.BytesIO()
+        plain_img.save(bp, format="WEBP", save_all=True, append_images=[plain_img], duration=[40, 40], lossless=True)
+        plain_webp = bp.getvalue()
+
+        with sr.AnimDecoder(webp_p3, pixelFormat="bgra") as dec:
+            fr_p3 = dec.nextFrame()
+            self.assertIsNotNone(fr_p3)
+            dec.__init__(plain_webp, pixelFormat="bgra")
+            self.assertTrue(dec.isValid)
+            fr_plain = dec.nextFrame()
+            self.assertIsNotNone(fr_plain)
+            # Plain lossless WebP (240, 30, 60, 255) in BGRA must be exact [60, 30, 240, 255]
+            self.assertEqual(list(fr_plain["data"][:4]), [60, 30, 240, 255])
+
+    def test_large_multithread_jxl_avif_and_static_target_size(self):
+        # 1024x1024 triggers adaptive 2-thread JXL ParallelRunner and 2-thread AVIF libaom
+        im1 = Image.new("RGB", (1024, 1024), (220, 40, 20))
+        im2 = Image.new("RGB", (1024, 1024), (20, 40, 220))
+        bw = io.BytesIO()
+        im1.save(bw, format="WEBP", save_all=True, append_images=[im2], duration=[50, 50], quality=90)
+        big_webp = bw.getvalue()
+
+        big_jxl = sr.convert(big_webp, "jxl")["data"]
+        self.assertIsNotNone(big_jxl)
+        with sr.AnimDecoder(big_jxl, pixelFormat="bgra") as dec:
+            self.assertTrue(dec.isValid)
+            f0 = dec.nextFrame()
+            f1 = dec.nextFrame()
+            self.assertIsNotNone(f0)
+            self.assertIsNotNone(f1)
+            self.assertEqual((f0["width"], f0["height"]), (1024, 1024))
+            self.assertEqual(f0["durationMs"], 50)
+            # BGRA for ~(220, 40, 20): R > 180, B < 60
+            self.assertGreater(f0["data"][2], 180)
+            self.assertLess(f0["data"][0], 60)
+            # Frame 1 ~(20, 40, 220): B > 180, R < 60
+            self.assertGreater(f1["data"][0], 180)
+            self.assertLess(f1["data"][2], 60)
+            self.assertTrue(dec.reset())
+            f0_again = dec.nextFrame()
+            self.assertEqual(f0_again["data"][:16], f0["data"][:16])
+
+        if getattr(sr, "HAS_AVIF_ENCODE", False):
+            sr.setAvifSpeed(10)
+            big_avif = sr.convert(big_webp, "avif")["data"]
+            self.assertIsNotNone(big_avif)
+            with sr.AnimDecoder(big_avif, pixelFormat="bgra") as dec:
+                self.assertTrue(dec.isValid)
+                f0 = dec.nextFrame()
+                f1 = dec.nextFrame()
+                self.assertIsNotNone(f0)
+                self.assertIsNotNone(f1)
+                self.assertGreater(f0["data"][2], 180)
+                self.assertLess(f0["data"][0], 60)
+                self.assertGreater(f1["data"][0], 180)
+                self.assertLess(f1["data"][2], 60)
+
+        # Static large JPEG via AnimDecoder: DCT downscale + BGRA (no R/B double swap) + dynamic setTargetSize
+        big_jpg_img = Image.new("RGB", (1600, 1200), (210, 60, 30))
+        bj = io.BytesIO()
+        big_jpg_img.save(bj, format="JPEG", quality=95)
+        big_jpg = bj.getvalue()
+
+        with sr.AnimDecoder(big_jpg, maxEdge=400, pixelFormat="bgra") as dec:
+            self.assertTrue(dec.isValid)
+            self.assertEqual((dec.width, dec.height), (400, 300))
+            fr1 = dec.nextFrame()
+            self.assertIsNotNone(fr1)
+            self.assertEqual((fr1["width"], fr1["height"], fr1["pixelFormat"]), (400, 300, "bgra"))
+            # Must be BGRA (~30, 60, 210, 255), NOT double-swapped back to RGBA!
+            self.assertLess(fr1["data"][0], 50)
+            self.assertGreater(fr1["data"][2], 190)
+            self.assertEqual(fr1["data"][3], 255)
+            # Change target size dynamically and reset -> must decode at new 800x600 size
+            self.assertTrue(dec.setTargetSize(maxEdge=800))
+            self.assertTrue(dec.reset())
+            fr2 = dec.nextFrame()
+            self.assertIsNotNone(fr2)
+            self.assertEqual((fr2["width"], fr2["height"]), (800, 600))
+            self.assertEqual(len(fr2["data"]), 800 * 600 * 4)
+
+    def test_gif_dispose_previous_and_apng_blend_reset(self):
+        # GIF with disposal=3 (DISPOSE_PREVIOUS): frame0=red, frame1=green(disposal=3), frame2=small blue patch
+        g0 = Image.new("RGBA", (32, 32), (255, 0, 0, 255))
+        g1 = Image.new("RGBA", (32, 32), (0, 255, 0, 255))
+        g2 = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        for y in range(8):
+            for x in range(8):
+                g2.putpixel((x, y), (0, 0, 255, 255))
+        bg = io.BytesIO()
+        g0.save(bg, format="GIF", save_all=True, append_images=[g1, g2], duration=[40, 40, 40], disposal=[1, 3, 1], loop=0)
+        gif_prev = bg.getvalue()
+
+        # Streaming AnimDecoder vs batch convert->webp must match on frame 2 corner (31,31) = restored red
+        with sr.AnimDecoder(gif_prev, pixelFormat="rgba") as dec:
+            frames = []
+            while True:
+                fr = dec.nextFrame()
+                if fr is None:
+                    break
+                frames.append(fr["data"])
+            self.assertEqual(len(frames), 3)
+            # Corner pixel (31, 31) in frame 2 should have been restored to red (from frame 0)
+            off = (31 * 32 + 31) * 4
+            self.assertGreater(frames[2][off], 200)
+            self.assertLess(frames[2][off + 1], 30)
+
+        batch_webp = sr.convert(gif_prev, "webp")["data"]
+        self.assertIsNotNone(batch_webp)
+        with sr.AnimDecoder(batch_webp, pixelFormat="rgba") as dec:
+            wframes = []
+            while True:
+                fr = dec.nextFrame()
+                if fr is None:
+                    break
+                wframes.append(fr["data"])
+            self.assertEqual(len(wframes), 3)
+            off = (31 * 32 + 31) * 4
+            self.assertGreater(wframes[2][off], 200)
+            self.assertLess(wframes[2][off + 1], 30)
+
+        # APNG with semi-transparent overlay onto opaque destination + multi-round reset canvas reuse
+        a0 = Image.new("RGBA", (32, 32), (200, 100, 50, 255))
+        a1 = Image.new("RGBA", (32, 32), (20, 220, 240, 128))
+        ba = io.BytesIO()
+        a0.save(ba, format="PNG", save_all=True, append_images=[a1], duration=[40, 40], blend=[0, 1], disposal=[0, 0])
+        apng_blend = ba.getvalue()
+
+        with sr.AnimDecoder(apng_blend, pixelFormat="rgba") as dec:
+            passes = []
+            for _ in range(3):
+                p = []
+                while True:
+                    fr = dec.nextFrame()
+                    if fr is None:
+                        break
+                    p.append(fr["data"])
+                passes.append(p)
+                self.assertTrue(dec.reset())
+            self.assertEqual(len(passes[0]), 2)
+            self.assertEqual(passes[0], passes[1])
+            self.assertEqual(passes[0], passes[2])
+            # Exact blended RGB on opaque dest: (sp*128 + dp*127) // 255
+            exp_r = (20 * 128 + 200 * 127) // 255
+            exp_g = (220 * 128 + 100 * 127) // 255
+            exp_b = (240 * 128 + 50 * 127) // 255
+            self.assertEqual(list(passes[0][1][:4]), [exp_r, exp_g, exp_b, 255])
+
+    def test_concurrent_set_target_size_prealloc_pybytes_safety(self):
+        dec = sr.AnimDecoder(self.avif_ani, pixelFormat="bgra")
+        self.assertTrue(dec.isValid)
+        errors = []
+        stop_ev = threading.Event()
+
+        def resizer():
+            try:
+                sizes = [32, 64, 48, 0]
+                idx = 0
+                while not stop_ev.is_set():
+                    s = sizes[idx % len(sizes)]
+                    dec.setTargetSize(maxEdge=s)
+                    idx += 1
+            except Exception as e:
+                errors.append(e)
+
+        def reader():
+            try:
+                for _ in range(60):
+                    fr = dec.nextFrame()
+                    if fr is None:
+                        dec.reset()
+                        continue
+                    self.assertEqual(fr["errorCode"], "ok")
+                    self.assertEqual(len(fr["data"]), fr["width"] * fr["height"] * fr["channels"])
+                    _ = dec.width
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=resizer)] + [threading.Thread(target=reader) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads[1:]:
+            t.join()
+        stop_ev.set()
+        threads[0].join()
+        dec.close()
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

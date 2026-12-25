@@ -367,7 +367,8 @@ static bool probe_gif(const uint8_t* data, size_t size, SrProbeResult& out, bool
 
     int w = 0, h = 0, frames = 0, loop_count = 1;
     bool has_alpha = false;
-    if (!sr_gif_scan_info(data, size, w, h, frames, loop_count, has_alpha))
+    bool has_dispose_prev = false;
+    if (!sr_gif_scan_info(data, size, w, h, frames, loop_count, has_alpha, &has_dispose_prev))
     {
         out.err = "failed to parse gif header";
         out.errorCode = "io_error";
@@ -383,6 +384,7 @@ static bool probe_gif(const uint8_t* data, size_t size, SrProbeResult& out, bool
     out.bitDepth = 8;
     out.loopCount = loop_count;
     out.orientation = 1;
+    out.hasDisposePrev = has_dispose_prev;
     return true;
 }
 

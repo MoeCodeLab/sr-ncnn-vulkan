@@ -2,6 +2,8 @@
 #define SR_ANIM_H
 
 #include "sr_main.h"
+#include "sr_cms.h"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -19,6 +21,7 @@ struct SrAnimFrame
 
     Status status = EOF_REACHED;
     std::vector<uint8_t> pixels;
+    bool usedExternalBuf = false;
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -60,13 +63,17 @@ public:
               int autoTransformOverride, const char* pixelFormat);
 
     SrAnimSnapshot getSnapshot() const;
+    size_t expectedOutBytes() const;
     SrAnimFrame nextFrame();
+    SrAnimFrame nextFrameInto(uint8_t* externalBuf, size_t externalBufSize);
     bool setTargetSize(int maxWidth, int maxHeight, int maxEdge);
     bool reset();
     void close();
 
 private:
     void computeTargetDimsLocked();
+    void updateExpectedOutBytesLocked();
+    void releaseWorkBuffersLocked();
     void setInvalidLocked(const std::string& msg, const std::string& code);
 
     mutable std::mutex mtx_;
@@ -74,6 +81,7 @@ private:
     bool closed_ = false;
     bool autoTransform_ = true;
     bool backendHandlesTransform_ = false;
+    bool sourceHasAlpha_ = true;
     int orientation_ = 1;
 
     std::string format_;
@@ -89,11 +97,15 @@ private:
     int frameCount_ = 0;
     int loopCount_ = 1;
     int nextFrameIndex_ = 0;
+    std::atomic<size_t> expectedOutBytes_{0};
 
     std::string error_;
     std::string errorCode_ = "ok";
 
-    std::vector<uint8_t> iccProfile_;
+    SrIccToSrgbConverter cmsConverter_;
+    std::vector<uint8_t> rawBuf_;
+    std::vector<uint8_t> orientBuf_;
+    std::vector<uint8_t> resizedBuf_;
     std::vector<uint8_t> rawData_;
     std::unique_ptr<IAnimBackend> backend_;
 };

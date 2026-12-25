@@ -533,6 +533,7 @@ SR_NOINLINE static bool apng_encode_core(Task* v, int xres, int yres, int channe
     bool ok = false;
     png_structp png_ptr = NULL;
     png_infop info_ptr = NULL;
+    png_uint_32 num_plays = 0;
 
     png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, &apng_silent_error_fn, &apng_silent_warning_fn);
     if (!png_ptr)
@@ -561,7 +562,7 @@ SR_NOINLINE static bool apng_encode_core(Task* v, int xres, int yres, int channe
     (void)icc_len;
 #endif
 
-    png_uint_32 num_plays = (v && v->loop_count >= 0) ? static_cast<png_uint_32>(v->loop_count) : 0u;
+    num_plays = (v && v->loop_count >= 0) ? static_cast<png_uint_32>(v->loop_count) : 0u;
     png_set_acTL(png_ptr, info_ptr, frame_count, num_plays);
     png_set_first_frame_is_hidden(png_ptr, info_ptr, 0);
     png_write_info(png_ptr, info_ptr);

@@ -1,6 +1,10 @@
 #ifndef SR_MAIN_H
 #define SR_MAIN_H
 #include <stdio.h>
+#include <climits>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <list>
 #include <map>
 #include <memory>
@@ -27,6 +31,7 @@
 #include <sys/timeb.h>
 #include <sys/stat.h>
 #include <atomic>
+#include <thread>
 
 #if _WIN32
 typedef wchar_t SrChar;
@@ -69,6 +74,60 @@ static inline void sr_ascii_tolower(std::string& s)
 static inline int sr_clamp_u32_to_int(uint32_t v)
 {
     return (v > static_cast<uint32_t>(INT_MAX)) ? INT_MAX : static_cast<int>(v);
+}
+
+enum class SrDecodeCodec : uint8_t
+{
+    JXL = 0,
+    AVIF = 1,
+    WEBP = 2,
+};
+
+enum class SrPixFmt : uint8_t
+{
+    RGB = 0,
+    RGBA = 1,
+    BGRA = 2,
+};
+
+static inline int sr_get_decode_cpu_half()
+{
+    static const int kHalf = []() -> int {
+        unsigned n = std::thread::hardware_concurrency();
+        return (n >= 4u) ? static_cast<int>(n / 2u) : 1;
+    }();
+    return kHalf;
+}
+
+static inline int sr_calc_decode_threads(uint64_t width, uint64_t height, SrDecodeCodec codec)
+{
+    if (width == 0 || height == 0)
+        return 1;
+    const uint64_t pixels = (width <= UINT64_MAX / height) ? (width * height) : UINT64_MAX;
+    const int cpuHalf = sr_get_decode_cpu_half();
+    if (cpuHalf <= 1)
+        return 1;
+
+    switch (codec)
+    {
+    case SrDecodeCodec::JXL:
+        if (pixels < 786432ULL) // < 0.79 MP (covers <= 768x768)
+            return 1;
+        if (pixels < 2000000ULL) // 720p / 1024x1024 .. <1080p
+            return std::min(2, cpuHalf);
+        return std::min(4, cpuHalf);
+
+    case SrDecodeCodec::AVIF:
+        if (pixels < 1000000ULL) // < 1.0 MP (covers <= 720p)
+            return 1;
+        if (pixels < 2000000ULL) // 1024x1024 .. <1080p
+            return std::min(2, cpuHalf);
+        return std::min(4, cpuHalf);
+
+    case SrDecodeCodec::WEBP:
+        return (pixels >= 2000000ULL) ? 2 : 1; // >= 1080p enables use_threads=1
+    }
+    return 1;
 }
 
 static inline bool sr_check_decode_dims(uint64_t w, uint64_t h, std::string& err, std::string& errCode)
@@ -389,6 +448,7 @@ struct SrProbeResult
     int bitDepth = 0;
     int loopCount = 0;
     int orientation = 1;
+    bool hasDisposePrev = false;
     std::string err;
     std::string errorCode = "ok";
     bool isSuc = false;

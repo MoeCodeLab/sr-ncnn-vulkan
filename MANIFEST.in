@@ -1,24 +1,23 @@
 
 # Include project metadata and build scripts
-include *.md pyproject.toml build.ps1 build.sh build_mac.sh
-include LICENSE
+include *.md LICENSE pyproject.toml build.ps1 build.sh build_mac.sh
 
-# Package Python sources, typing stubs, and marker
+# Package Python sources, typing stubs, and marker (precompiled binaries are packaged via setup2.py)
 recursive-include sr_vulkan *.py *.pyi
 include sr_vulkan/py.typed
 
-# Core C/C++ sources and CMake build definitions (excluding heavy third-party submodules & binaries)
-include src/CMakeLists.txt src/*.cmake src/*.h src/*.c src/*.cpp
-recursive-include test *.py *.md
+# Full C/C++ sources, third-party submodules, VulkanSDK, and tests needed to build from sdist
+recursive-include src *
+recursive-include VulkanSDK *
+recursive-include test *
 
-prune VulkanSDK
-prune src/ncnn
-prune src/libjxl
-prune src/libwebp
-prune src/libpng
-prune src/libjpeg-turbo
-prune src/zlib-ng
+exclude AGENTS.md
+prune doc
 prune test/sr-tmp
 prune test/integration/results
 prune test/integration/__pycache__
-global-exclude *.pyd *.so *.pyc __pycache__
+prune src/ncnn/examples
+prune src/libjxl/testdata
+prune src/libjxl/third_party/brotli/js
+prune src/libjxl/third_party/brotli/tests
+global-exclude *.pyc __pycache__

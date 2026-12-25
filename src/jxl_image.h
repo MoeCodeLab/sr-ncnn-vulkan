@@ -1,7 +1,15 @@
 #ifndef JXL_IMAGE_H
 #define JXL_IMAGE_H
 
+#ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
+#endif
+#ifndef JXL_CMS_STATIC_DEFINE
+#define JXL_CMS_STATIC_DEFINE
+#endif
+#ifndef JXL_THREADS_STATIC_DEFINE
+#define JXL_THREADS_STATIC_DEFINE
+#endif
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -9,6 +17,23 @@
 #include <jxl/decode.h>
 #include <jxl/encode.h>
 #include <jxl/cms.h>
+#include <jxl/thread_parallel_runner.h>
+
+struct SrJxlRunnerGuard
+{
+    void* runner = nullptr;
+    SrJxlRunnerGuard() = default;
+    ~SrJxlRunnerGuard()
+    {
+        if (runner)
+        {
+            JxlThreadParallelRunnerDestroy(runner);
+            runner = nullptr;
+        }
+    }
+    SrJxlRunnerGuard(const SrJxlRunnerGuard&) = delete;
+    SrJxlRunnerGuard& operator=(const SrJxlRunnerGuard&) = delete;
+};
 
 bool load_jxl(Task& v)
 {
@@ -73,6 +98,8 @@ bool load_jxl(Task& v)
     uint64_t total_decoded_bytes = 0;
     ncnn::Mat* current_frame = NULL;
     std::vector<uint8_t> decoded_icc;
+    SrJxlRunnerGuard runner_guard;
+    bool runner_bound = false;
     bool success = false;
 
     for (;;)
@@ -94,6 +121,27 @@ bool load_jxl(Task& v)
 
             if (!sr_check_decode_dims(info.xsize, info.ysize, v.err, v.err_code))
                 break;
+
+            if (!runner_bound)
+            {
+                const int jxl_threads = sr_calc_decode_threads(info.xsize, info.ysize, SrDecodeCodec::JXL);
+                if (jxl_threads > 1)
+                {
+                    runner_bound = true;
+                    runner_guard.runner = JxlThreadParallelRunnerCreate(NULL, static_cast<size_t>(jxl_threads));
+                    if (runner_guard.runner)
+                    {
+                        JxlDecoderRewind(dec);
+                        if (JxlDecoderSetParallelRunner(dec, JxlThreadParallelRunner, runner_guard.runner) != JXL_DEC_SUCCESS ||
+                            JxlDecoderSetInput(dec, raw_data, raw_size) != JXL_DEC_SUCCESS)
+                        {
+                            break;
+                        }
+                        JxlDecoderCloseInput(dec);
+                        continue;
+                    }
+                }
+            }
 
             is_animation = (info.have_animation == JXL_TRUE);
             jxl_loop_count = is_animation ? sr_clamp_u32_to_int(info.animation.num_loops) : 1;

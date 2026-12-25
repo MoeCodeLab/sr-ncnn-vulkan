@@ -4,6 +4,8 @@
 // webp image decoder and encoder with libwebp
 #include <stdio.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits.h>
 #include "webp/decode.h"
@@ -38,7 +40,7 @@ static inline bool webp_init_config(WebPConfig& config, int webp_quality)
     return WebPValidateConfig(&config) != 0;
 }
 
-static inline void webp_extract_icc(WebPDemuxer* demux, uint32_t flags, std::vector<uint8_t>& out_icc)
+static inline void webp_extract_icc(const WebPDemuxer* demux, uint32_t flags, std::vector<uint8_t>& out_icc)
 {
     if (!demux || !(flags & ICCP_FLAG))
         return;
@@ -80,7 +82,7 @@ static inline void webp_attach_icc(uint8_t** data, size_t* size, const std::vect
     WebPMuxDelete(mux);
 }
 
-static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation)
+static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation, uint32_t canvas_w = 0, uint32_t canvas_h = 0)
 {
     bool ok = false;
     uint32_t frame_index = 0;
@@ -95,7 +97,7 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation)
 
     const WebPData webp_data = { static_cast<const uint8_t*>(v.fileDate), static_cast<size_t>(v.fileSize) };
     opt.color_mode = MODE_RGBA;
-    opt.use_threads = 0;
+    opt.use_threads = (sr_calc_decode_threads(canvas_w, canvas_h, SrDecodeCodec::WEBP) > 1) ? 1 : 0;
     dec = WebPAnimDecoderNew(&webp_data, &opt);
     if (dec == NULL)
         goto End;
@@ -239,6 +241,8 @@ bool load_webp_ani(Task& v)
         return false;
 
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
+    uint32_t canvas_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
+    uint32_t canvas_h = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
     std::vector<uint8_t> icc;
     webp_extract_icc(demux, flags, icc);
     int orientation = 1;
@@ -252,7 +256,7 @@ bool load_webp_ani(Task& v)
         }
     }
     WebPDemuxDelete(demux);
-    if (!load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0, orientation))
+    if (!load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0, orientation, canvas_w, canvas_h))
         return false;
     v.iccProfile.swap(icc);
     v.bitDepth = 8;
@@ -286,8 +290,10 @@ bool load_webp(Task& v)
     if (flags & ANIMATION_FLAG)
     {
         bool has_alpha = (flags & ALPHA_FLAG) != 0;
+        uint32_t anim_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
+        uint32_t anim_h = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
         WebPDemuxDelete(demux);
-        if (!load_webp_ani_impl(v, has_alpha, orientation))
+        if (!load_webp_ani_impl(v, has_alpha, orientation, anim_w, anim_h))
             return false;
         v.iccProfile.swap(icc);
         v.bitDepth = 8;
@@ -307,14 +313,48 @@ bool load_webp(Task& v)
 
     int width = static_cast<int>(canvas_w);
     int height = static_cast<int>(canvas_h);
-    size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
-    if (stride > static_cast<size_t>(INT_MAX))
-        return false;
-    size_t buf_size = stride * static_cast<size_t>(height);
+    const bool swap_orig = (orientation >= 5 && orientation <= 8);
+    const int orig_disp_w = swap_orig ? height : width;
+    const int orig_disp_h = swap_orig ? width : height;
 
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config))
         return false;
+
+    if (v.decode_max_edge > 0 || v.decode_max_w > 0 || v.decode_max_h > 0)
+    {
+        double scale = 1.0;
+        if (v.decode_max_edge > 0)
+        {
+            int max_dim = std::max(orig_disp_w, orig_disp_h);
+            if (max_dim > v.decode_max_edge)
+                scale = std::min(scale, static_cast<double>(v.decode_max_edge) / static_cast<double>(max_dim));
+        }
+        if (v.decode_max_w > 0 && orig_disp_w > v.decode_max_w)
+            scale = std::min(scale, static_cast<double>(v.decode_max_w) / static_cast<double>(orig_disp_w));
+        if (v.decode_max_h > 0 && orig_disp_h > v.decode_max_h)
+            scale = std::min(scale, static_cast<double>(v.decode_max_h) / static_cast<double>(orig_disp_h));
+        if (scale < 1.0)
+        {
+            int dst_disp_w = std::max(1, static_cast<int>(orig_disp_w * scale + 0.5));
+            int dst_disp_h = std::max(1, static_cast<int>(orig_disp_h * scale + 0.5));
+            int dec_w = swap_orig ? dst_disp_h : dst_disp_w;
+            int dec_h = swap_orig ? dst_disp_w : dst_disp_h;
+            if (dec_w < width || dec_h < height)
+            {
+                config.options.use_scaling = 1;
+                config.options.scaled_width = dec_w;
+                config.options.scaled_height = dec_h;
+                width = dec_w;
+                height = dec_h;
+            }
+        }
+    }
+
+    size_t stride = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    if (stride > static_cast<size_t>(INT_MAX))
+        return false;
+    size_t buf_size = stride * static_cast<size_t>(height);
 
     ncnn::Mat* inimage = new ncnn::Mat();
     inimage->create(width, height, static_cast<size_t>(channels), channels);
@@ -329,6 +369,7 @@ bool load_webp(Task& v)
     config.output.u.RGBA.size = buf_size;
     config.output.u.RGBA.rgba = static_cast<uint8_t*>(inimage->data);
     config.output.is_external_memory = 1;
+    config.options.use_threads = (sr_calc_decode_threads(canvas_w, canvas_h, SrDecodeCodec::WEBP) > 1) ? 1 : 0;
 
     VP8StatusCode code = WebPDecode(static_cast<const uint8_t*>(v.fileDate), static_cast<size_t>(v.fileSize), &config);
     WebPFreeDecBuffer(&config.output);
@@ -363,6 +404,8 @@ bool load_webp(Task& v)
         }
     }
 
+    v.orig_width = orig_disp_w;
+    v.orig_height = orig_disp_h;
     v.iccProfile.swap(icc);
     v.bitDepth = 8;
     v.inBitDepth = 8;

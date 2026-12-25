@@ -159,6 +159,98 @@ bool sr_convert_pixel_format_u8(const uint8_t* src, int w, int h, int srcC,
     return true;
 }
 
+bool sr_convert_pixel_format_into(const uint8_t* src, SrPixFmt srcFmt,
+                                  uint8_t* dst, SrPixFmt dstFmt,
+                                  int w, int h)
+{
+    if (!src || !dst || w <= 0 || h <= 0)
+        return false;
+
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const int srcC = (srcFmt == SrPixFmt::RGB) ? 3 : 4;
+    const int dstC = (dstFmt == SrPixFmt::RGB) ? 3 : 4;
+
+    if (srcFmt == dstFmt)
+    {
+        if (src != dst)
+            std::memcpy(dst, src, pixels * static_cast<size_t>(dstC));
+        return true;
+    }
+
+    if ((srcFmt == SrPixFmt::RGBA && dstFmt == SrPixFmt::BGRA) ||
+        (srcFmt == SrPixFmt::BGRA && dstFmt == SrPixFmt::RGBA))
+    {
+        if (src == dst)
+        {
+            uint8_t* p = dst;
+            for (size_t i = 0; i < pixels; ++i, p += 4)
+            {
+                const uint8_t tmp = p[0];
+                p[0] = p[2];
+                p[2] = tmp;
+            }
+        }
+        else
+        {
+            uint8_t* d = dst;
+            for (size_t i = 0; i < pixels; ++i, src += 4, d += 4)
+            {
+                d[0] = src[2];
+                d[1] = src[1];
+                d[2] = src[0];
+                d[3] = src[3];
+            }
+        }
+        return true;
+    }
+
+    if (src == dst)
+        return false; // Channel count changes cannot safely run in-place
+
+    if (srcFmt == SrPixFmt::RGB && dstFmt == SrPixFmt::RGBA)
+    {
+        uint8_t* d = dst;
+        for (size_t i = 0; i < pixels; ++i, src += 3, d += 4)
+        {
+            d[0] = src[0];
+            d[1] = src[1];
+            d[2] = src[2];
+            d[3] = 255;
+        }
+        return true;
+    }
+
+    if (srcFmt == SrPixFmt::RGB && dstFmt == SrPixFmt::BGRA)
+    {
+        uint8_t* d = dst;
+        for (size_t i = 0; i < pixels; ++i, src += 3, d += 4)
+        {
+            d[0] = src[2];
+            d[1] = src[1];
+            d[2] = src[0];
+            d[3] = 255;
+        }
+        return true;
+    }
+
+    if (dstFmt == SrPixFmt::RGB && srcC == 4)
+    {
+        const int idxR = (srcFmt == SrPixFmt::BGRA) ? 2 : 0;
+        const int idxB = (srcFmt == SrPixFmt::BGRA) ? 0 : 2;
+        uint8_t* d = dst;
+        for (size_t i = 0; i < pixels; ++i, src += 4, d += 3)
+        {
+            const uint32_t a = src[3];
+            d[0] = static_cast<uint8_t>((static_cast<uint32_t>(src[idxR]) * a + 127u) / 255u);
+            d[1] = static_cast<uint8_t>((static_cast<uint32_t>(src[1]) * a + 127u) / 255u);
+            d[2] = static_cast<uint8_t>((static_cast<uint32_t>(src[idxB]) * a + 127u) / 255u);
+        }
+        return true;
+    }
+
+    return false;
+}
+
 bool sr_image_is_grayscale(const Task& v)
 {
     if (v.inImage.empty() || !v.inImage.front())

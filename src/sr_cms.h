@@ -1,7 +1,12 @@
 #ifndef SR_CMS_H
 #define SR_CMS_H
 
+#ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
+#endif
+#ifndef JXL_CMS_STATIC_DEFINE
+#define JXL_CMS_STATIC_DEFINE
+#endif
 #include <jxl/cms.h>
 #include <jxl/color_encoding.h>
 
@@ -9,6 +14,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
+#include "common_image.h"
 
 // Compact sRGB v2 ICC profile (456 bytes, CC0 Public Domain, from libjxl Compact-ICC-Profiles sRGB-v2-micro.icc)
 static const uint8_t kSrSrgbMicroIcc[456] = {
@@ -43,109 +50,181 @@ static const uint8_t kSrSrgbMicroIcc[456] = {
     0xd7, 0x65, 0xe4, 0x77, 0xf1, 0xf9, 0xff, 0xff,
 };
 
-// In-place convert 8-bit RGB/RGBA pixels from an embedded wide-gamut RGB ICC profile (e.g. Display P3)
+// Reusable ICC -> sRGB converter using libjxl's built-in skcms backend (JxlGetDefaultCms).
+// Owns a copy of the ICC profile bytes so skcms raw pointers remain valid until destroy().
+class SrIccToSrgbConverter
+{
+public:
+    static constexpr size_t kChunkPixels = 1024;
+
+    SrIccToSrgbConverter() = default;
+    ~SrIccToSrgbConverter()
+    {
+        reset();
+    }
+
+    SrIccToSrgbConverter(const SrIccToSrgbConverter&) = delete;
+    SrIccToSrgbConverter& operator=(const SrIccToSrgbConverter&) = delete;
+
+    void reset()
+    {
+        // IMPORTANT: destroy CMS context BEFORE freeing iccStorage_ (skcms holds raw pointers into ICC bytes).
+        if (ctx_ && cms_ && cms_->destroy)
+        {
+            cms_->destroy(ctx_);
+        }
+        ctx_ = nullptr;
+        srcBuf_ = nullptr;
+        dstBuf_ = nullptr;
+        cms_ = nullptr;
+        std::vector<uint8_t>().swap(iccStorage_);
+    }
+
+    bool isActive() const
+    {
+        return ctx_ != nullptr;
+    }
+
+    // Returns true if a non-sRGB RGB ICC transform was initialized and is active.
+    // Returns false (zero overhead on subsequent frames) if ICC is invalid, CMYK, or already standard sRGB.
+    bool init(const uint8_t* iccData, size_t iccSize, size_t maxPixelsHint = kChunkPixels)
+    {
+        reset();
+        if (!sr_is_valid_rgb_icc(iccData, iccSize))
+            return false;
+
+        const JxlCmsInterface* cms = JxlGetDefaultCms();
+        if (!cms || !cms->init || !cms->get_src_buf || !cms->get_dst_buf || !cms->run || !cms->destroy)
+            return false;
+
+        JxlColorEncoding srcCe;
+        std::memset(&srcCe, 0, sizeof(srcCe));
+        JXL_BOOL isCmyk = JXL_FALSE;
+        if (cms->set_fields_from_icc &&
+            cms->set_fields_from_icc(cms->set_fields_data, iccData, iccSize, &srcCe, &isCmyk))
+        {
+            if (isCmyk == JXL_TRUE)
+                return false;
+            if (srcCe.color_space == JXL_COLOR_SPACE_RGB &&
+                srcCe.white_point == JXL_WHITE_POINT_D65 &&
+                srcCe.primaries == JXL_PRIMARIES_SRGB &&
+                srcCe.transfer_function == JXL_TRANSFER_FUNCTION_SRGB)
+            {
+                return false; // Already standard sRGB
+            }
+        }
+
+        // Persist ICC bytes inside this converter so skcms pointers remain valid across frames.
+        iccStorage_.assign(iccData, iccData + iccSize);
+
+        JxlColorProfile inProf;
+        std::memset(&inProf, 0, sizeof(inProf));
+        inProf.icc.data = iccStorage_.data();
+        inProf.icc.size = iccStorage_.size();
+        inProf.color_encoding = srcCe;
+        inProf.num_channels = 3;
+
+        JxlColorProfile outProf;
+        std::memset(&outProf, 0, sizeof(outProf));
+        outProf.icc.data = kSrSrgbMicroIcc;
+        outProf.icc.size = sizeof(kSrSrgbMicroIcc);
+        outProf.color_encoding.color_space = JXL_COLOR_SPACE_RGB;
+        outProf.color_encoding.white_point = JXL_WHITE_POINT_D65;
+        outProf.color_encoding.primaries = JXL_PRIMARIES_SRGB;
+        outProf.color_encoding.transfer_function = JXL_TRANSFER_FUNCTION_SRGB;
+        outProf.color_encoding.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
+        outProf.num_channels = 3;
+
+        const size_t chunkCap = (maxPixelsHint > 0 && maxPixelsHint < kChunkPixels) ? maxPixelsHint : kChunkPixels;
+        void* ctx = cms->init(cms->init_data, 1, chunkCap, &inProf, &outProf, 255.0f);
+        if (!ctx)
+        {
+            std::vector<uint8_t>().swap(iccStorage_);
+            return false;
+        }
+
+        float* srcBuf = cms->get_src_buf(ctx, 0);
+        float* dstBuf = cms->get_dst_buf(ctx, 0);
+        if (!srcBuf || !dstBuf)
+        {
+            cms->destroy(ctx);
+            std::vector<uint8_t>().swap(iccStorage_);
+            return false;
+        }
+
+        cms_ = cms;
+        ctx_ = ctx;
+        srcBuf_ = srcBuf;
+        dstBuf_ = dstBuf;
+        chunkCap_ = chunkCap;
+        return true;
+    }
+
+    bool convertInPlace(uint8_t* pixels, int width, int height, int channels, bool isBgr = false) const
+    {
+        if (!ctx_ || !pixels || width <= 0 || height <= 0 || (channels != 3 && channels != 4))
+            return false;
+
+        const size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const float inv255 = 1.0f / 255.0f;
+        const int idxR = isBgr ? 2 : 0;
+        const int idxB = isBgr ? 0 : 2;
+        size_t offset = 0;
+
+        while (offset < totalPixels)
+        {
+            const size_t n = std::min<size_t>(chunkCap_, totalPixels - offset);
+            uint8_t* p = pixels + offset * static_cast<size_t>(channels);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const uint8_t* px = p + i * static_cast<size_t>(channels);
+                srcBuf_[i * 3 + 0] = static_cast<float>(px[idxR]) * inv255;
+                srcBuf_[i * 3 + 1] = static_cast<float>(px[1]) * inv255;
+                srcBuf_[i * 3 + 2] = static_cast<float>(px[idxB]) * inv255;
+            }
+
+            if (!cms_->run(ctx_, 0, srcBuf_, dstBuf_, n))
+                return false;
+
+            for (size_t i = 0; i < n; ++i)
+            {
+                uint8_t* px = p + i * static_cast<size_t>(channels);
+                float vr = dstBuf_[i * 3 + 0];
+                float vg = dstBuf_[i * 3 + 1];
+                float vb = dstBuf_[i * 3 + 2];
+                if (vr < 0.0f) vr = 0.0f; else if (vr > 1.0f) vr = 1.0f;
+                if (vg < 0.0f) vg = 0.0f; else if (vg > 1.0f) vg = 1.0f;
+                if (vb < 0.0f) vb = 0.0f; else if (vb > 1.0f) vb = 1.0f;
+                px[idxR] = static_cast<uint8_t>(vr * 255.0f + 0.5f);
+                px[1]    = static_cast<uint8_t>(vg * 255.0f + 0.5f);
+                px[idxB] = static_cast<uint8_t>(vb * 255.0f + 0.5f);
+            }
+            offset += n;
+        }
+        return true;
+    }
+
+private:
+    std::vector<uint8_t> iccStorage_;
+    const JxlCmsInterface* cms_ = nullptr;
+    void* ctx_ = nullptr;
+    float* srcBuf_ = nullptr;
+    float* dstBuf_ = nullptr;
+    size_t chunkCap_ = kChunkPixels;
+};
+
+// In-place convert 8-bit RGB/RGBA (or BGR/BGRA) pixels from an embedded wide-gamut RGB ICC profile
 // into sRGB using libjxl's built-in skcms backend (JxlGetDefaultCms).
-// Skips conversion with zero pixel work if the ICC profile is already standard sRGB or invalid.
 static inline bool sr_convert_icc_to_srgb_u8(uint8_t* pixels, int width, int height, int channels,
-                                             const uint8_t* iccData, size_t iccSize)
+                                             const uint8_t* iccData, size_t iccSize, bool isBgr = false)
 {
     if (!pixels || width <= 0 || height <= 0 || (channels != 3 && channels != 4))
         return false;
-    if (!sr_is_valid_rgb_icc(iccData, iccSize))
-        return false;
-
-    const JxlCmsInterface* cms = JxlGetDefaultCms();
-    if (!cms || !cms->init || !cms->get_src_buf || !cms->get_dst_buf || !cms->run || !cms->destroy)
-        return false;
-
-    JxlColorEncoding srcCe;
-    std::memset(&srcCe, 0, sizeof(srcCe));
-    JXL_BOOL isCmyk = JXL_FALSE;
-    if (cms->set_fields_from_icc &&
-        cms->set_fields_from_icc(cms->set_fields_data, iccData, iccSize, &srcCe, &isCmyk))
-    {
-        if (isCmyk == JXL_TRUE)
-            return false;
-        if (srcCe.color_space == JXL_COLOR_SPACE_RGB &&
-            srcCe.white_point == JXL_WHITE_POINT_D65 &&
-            srcCe.primaries == JXL_PRIMARIES_SRGB &&
-            srcCe.transfer_function == JXL_TRANSFER_FUNCTION_SRGB)
-        {
-            return false; // Already standard sRGB
-        }
-    }
-
-    JxlColorProfile inProf;
-    std::memset(&inProf, 0, sizeof(inProf));
-    inProf.icc.data = iccData;
-    inProf.icc.size = iccSize;
-    inProf.color_encoding = srcCe;
-    inProf.num_channels = 3;
-
-    JxlColorProfile outProf;
-    std::memset(&outProf, 0, sizeof(outProf));
-    outProf.icc.data = kSrSrgbMicroIcc;
-    outProf.icc.size = sizeof(kSrSrgbMicroIcc);
-    outProf.color_encoding.color_space = JXL_COLOR_SPACE_RGB;
-    outProf.color_encoding.white_point = JXL_WHITE_POINT_D65;
-    outProf.color_encoding.primaries = JXL_PRIMARIES_SRGB;
-    outProf.color_encoding.transfer_function = JXL_TRANSFER_FUNCTION_SRGB;
-    outProf.color_encoding.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
-    outProf.num_channels = 3;
-
-    static constexpr size_t kChunkPixels = 1024;
     const size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-    const size_t maxChunk = std::min<size_t>(totalPixels, kChunkPixels);
-
-    void* ctx = cms->init(cms->init_data, 1, maxChunk, &inProf, &outProf, 255.0f);
-    if (!ctx)
+    SrIccToSrgbConverter conv;
+    if (!conv.init(iccData, iccSize, totalPixels))
         return false;
-
-    float* srcBuf = cms->get_src_buf(ctx, 0);
-    float* dstBuf = cms->get_dst_buf(ctx, 0);
-    if (!srcBuf || !dstBuf)
-    {
-        cms->destroy(ctx);
-        return false;
-    }
-
-    const float inv255 = 1.0f / 255.0f;
-    size_t offset = 0;
-    bool ok = true;
-    while (offset < totalPixels)
-    {
-        const size_t n = std::min<size_t>(maxChunk, totalPixels - offset);
-        uint8_t* p = pixels + offset * static_cast<size_t>(channels);
-        for (size_t i = 0; i < n; ++i)
-        {
-            const uint8_t* px = p + i * static_cast<size_t>(channels);
-            srcBuf[i * 3 + 0] = static_cast<float>(px[0]) * inv255;
-            srcBuf[i * 3 + 1] = static_cast<float>(px[1]) * inv255;
-            srcBuf[i * 3 + 2] = static_cast<float>(px[2]) * inv255;
-        }
-
-        if (!cms->run(ctx, 0, srcBuf, dstBuf, n))
-        {
-            ok = false;
-            break;
-        }
-
-        for (size_t i = 0; i < n; ++i)
-        {
-            uint8_t* px = p + i * static_cast<size_t>(channels);
-            for (int c = 0; c < 3; ++c)
-            {
-                float v = dstBuf[i * 3 + c];
-                if (v < 0.0f) v = 0.0f;
-                else if (v > 1.0f) v = 1.0f;
-                px[c] = static_cast<uint8_t>(v * 255.0f + 0.5f);
-            }
-        }
-        offset += n;
-    }
-
-    cms->destroy(ctx);
-    return ok;
+    return conv.convertInPlace(pixels, width, height, channels, isBgr);
 }
 
 #endif // SR_CMS_H

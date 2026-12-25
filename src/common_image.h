@@ -129,23 +129,136 @@ static inline bool sr_is_valid_rgb_icc(const uint8_t* data, size_t len)
     return true;
 }
 
-template <typename MapFunc>
-static void copy_transformed_pixels(const uint8_t* src, uint8_t* dst,
-    int w, int h, int nw, int bytesPerPixel,
-    MapFunc map_coord)
+template <int BPP, typename MapFunc>
+static inline void copy_transformed_pixels_tiled(const uint8_t* src, uint8_t* dst,
+    int w, int h, int nw, int bytesPerPixel, bool useTile, MapFunc map_coord)
 {
-    for (int y = 0; y < h; ++y)
-    {
-        for (int x = 0; x < w; ++x)
+    const size_t sw = static_cast<size_t>(w);
+    const size_t dnw = static_cast<size_t>(nw);
+    const size_t bpp = (BPP > 0) ? static_cast<size_t>(BPP) : static_cast<size_t>(bytesPerPixel);
+
+    auto copy_px = [&](int x, int y) {
+        int nx = 0;
+        int ny = 0;
+        map_coord(x, y, nx, ny);
+        const size_t srcIdx = static_cast<size_t>(y) * sw + static_cast<size_t>(x);
+        const size_t dstIdx = static_cast<size_t>(ny) * dnw + static_cast<size_t>(nx);
+        if (BPP == 4)
         {
-            int nx = 0;
-            int ny = 0;
-            map_coord(x, y, nx, ny);
-            std::memcpy(dst + (static_cast<size_t>(ny) * static_cast<size_t>(nw) + static_cast<size_t>(nx)) * static_cast<size_t>(bytesPerPixel),
-                src + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * static_cast<size_t>(bytesPerPixel),
-                static_cast<size_t>(bytesPerPixel));
+            uint32_t v;
+            std::memcpy(&v, src + srcIdx * 4u, 4u);
+            std::memcpy(dst + dstIdx * 4u, &v, 4u);
+        }
+        else if (BPP == 3)
+        {
+            const uint8_t* sp = src + srcIdx * 3u;
+            uint8_t* dp = dst + dstIdx * 3u;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+        }
+        else
+        {
+            std::memcpy(dst + dstIdx * bpp, src + srcIdx * bpp, bpp);
+        }
+    };
+
+    if (!useTile)
+    {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                copy_px(x, y);
+        return;
+    }
+
+    const int kTile = 32;
+    for (int ty = 0; ty < h; ty += kTile)
+    {
+        const int yEnd = (ty + kTile < h) ? (ty + kTile) : h;
+        for (int tx = 0; tx < w; tx += kTile)
+        {
+            const int xEnd = (tx + kTile < w) ? (tx + kTile) : w;
+            for (int y = ty; y < yEnd; ++y)
+                for (int x = tx; x < xEnd; ++x)
+                    copy_px(x, y);
         }
     }
+}
+
+template <typename MapFunc>
+static inline void copy_transformed_pixels(const uint8_t* src, uint8_t* dst,
+    int w, int h, int nw, int bytesPerPixel, bool useTile, MapFunc map_coord)
+{
+    if (bytesPerPixel == 4)
+        copy_transformed_pixels_tiled<4>(src, dst, w, h, nw, 4, useTile, map_coord);
+    else if (bytesPerPixel == 3)
+        copy_transformed_pixels_tiled<3>(src, dst, w, h, nw, 3, useTile, map_coord);
+    else
+        copy_transformed_pixels_tiled<0>(src, dst, w, h, nw, bytesPerPixel, useTile, map_coord);
+}
+
+// Writes oriented pixels into caller-provided `dst` buffer (must be at least srcW * srcH * bytesPerPixel bytes).
+// Always outputs resulting dimensions into `dstW` and `dstH`.
+static bool apply_orientation_into(const uint8_t* src, uint8_t* dst,
+    int srcW, int srcH, int& dstW, int& dstH, int bytesPerPixel, int orientation)
+{
+    if (!src || !dst || srcW <= 0 || srcH <= 0 || bytesPerPixel <= 0)
+        return false;
+    if (orientation <= 1 || orientation > 8)
+        return false;
+
+    const bool swapWH = (orientation >= 5 && orientation <= 8);
+    const int nw = swapWH ? srcH : srcW;
+    const int nh = swapWH ? srcW : srcH;
+
+    // Fast path for vertical flip (4): row-wise memcpy
+    if (orientation == 4)
+    {
+        const size_t srcRowBytes = static_cast<size_t>(srcW) * static_cast<size_t>(bytesPerPixel);
+        for (int y = 0; y < srcH; ++y)
+        {
+            std::memcpy(dst + static_cast<size_t>(srcH - 1 - y) * srcRowBytes,
+                src + static_cast<size_t>(y) * srcRowBytes,
+                srcRowBytes);
+        }
+        dstW = nw;
+        dstH = nh;
+        return true;
+    }
+
+    switch (orientation)
+    {
+    case 2:
+        copy_transformed_pixels(src, dst, srcW, srcH, nw, bytesPerPixel, false,
+            [srcW](int x, int y, int& nx, int& ny) { nx = srcW - 1 - x; ny = y; });
+        break;
+    case 3:
+        copy_transformed_pixels(src, dst, srcW, srcH, nw, bytesPerPixel, false,
+            [srcW, srcH](int x, int y, int& nx, int& ny) { nx = srcW - 1 - x; ny = srcH - 1 - y; });
+        break;
+    case 5:
+        copy_transformed_pixels(src, dst, srcW, srcH, nw, bytesPerPixel, true,
+            [](int x, int y, int& nx, int& ny) { nx = y; ny = x; });
+        break;
+    case 6:
+        copy_transformed_pixels(src, dst, srcW, srcH, nw, bytesPerPixel, true,
+            [srcH](int x, int y, int& nx, int& ny) { nx = srcH - 1 - y; ny = x; });
+        break;
+    case 7:
+        copy_transformed_pixels(src, dst, srcW, srcH, nw, bytesPerPixel, true,
+            [srcW, srcH](int x, int y, int& nx, int& ny) { nx = srcH - 1 - y; ny = srcW - 1 - x; });
+        break;
+    case 8:
+        copy_transformed_pixels(src, dst, srcW, srcH, nw, bytesPerPixel, true,
+            [srcW](int x, int y, int& nx, int& ny) { nx = y; ny = srcW - 1 - x; });
+        break;
+    default:
+        return false;
+    }
+
+    dstW = nw;
+    dstH = nh;
+    return true;
 }
 
 static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int bytesPerPixel, int orientation)
@@ -156,62 +269,28 @@ static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int bytesP
     if (orientation <= 1 || orientation > 8)
         return nullptr;
 
-    bool swapWH = (orientation >= 5 && orientation <= 8);
-    int nw = swapWH ? h : w;
-    int nh = swapWH ? w : h;
+    const bool swapWH = (orientation >= 5 && orientation <= 8);
+    const int nw = swapWH ? h : w;
+    const int nh = swapWH ? w : h;
 
-    size_t rowBytes = static_cast<size_t>(nw) * static_cast<size_t>(bytesPerPixel);
+    const size_t rowBytes = static_cast<size_t>(nw) * static_cast<size_t>(bytesPerPixel);
     if (rowBytes == 0 || static_cast<size_t>(nh) > SIZE_MAX / rowBytes)
         return nullptr;
 
-    size_t totalBytes = rowBytes * static_cast<size_t>(nh);
+    const size_t totalBytes = rowBytes * static_cast<size_t>(nh);
     uint8_t* dst = static_cast<uint8_t*>(std::malloc(totalBytes));
     if (!dst)
         return nullptr;
 
-    // Fast path for vertical flip (4): row-wise memcpy
-    if (orientation == 4)
+    int outW = w;
+    int outH = h;
+    if (!apply_orientation_into(src, dst, w, h, outW, outH, bytesPerPixel, orientation))
     {
-        size_t srcRowBytes = static_cast<size_t>(w) * static_cast<size_t>(bytesPerPixel);
-        for (int y = 0; y < h; ++y)
-        {
-            std::memcpy(dst + static_cast<size_t>(h - 1 - y) * srcRowBytes,
-                src + static_cast<size_t>(y) * srcRowBytes,
-                srcRowBytes);
-        }
-        return dst;
+        std::free(dst);
+        return nullptr;
     }
-
-    switch (orientation)
-    {
-    case 2:
-        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
-            [w](int x, int y, int& nx, int& ny) { nx = w - 1 - x; ny = y; });
-        break;
-    case 3:
-        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
-            [w, h](int x, int y, int& nx, int& ny) { nx = w - 1 - x; ny = h - 1 - y; });
-        break;
-    case 5:
-        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
-            [](int x, int y, int& nx, int& ny) { nx = y; ny = x; });
-        break;
-    case 6:
-        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
-            [h](int x, int y, int& nx, int& ny) { nx = h - 1 - y; ny = x; });
-        break;
-    case 7:
-        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
-            [w, h](int x, int y, int& nx, int& ny) { nx = h - 1 - y; ny = w - 1 - x; });
-        break;
-    case 8:
-        copy_transformed_pixels(src, dst, w, h, nw, bytesPerPixel,
-            [w](int x, int y, int& nx, int& ny) { nx = y; ny = w - 1 - x; });
-        break;
-    }
-
-    w = nw;
-    h = nh;
+    w = outW;
+    h = outH;
     return dst;
 }
 
@@ -298,13 +377,15 @@ static bool sr_png_scan_actl(const uint8_t* data, size_t len, uint32_t& num_fram
     return has_actl;
 }
 
-static bool sr_gif_scan_info(const uint8_t* data, size_t len, int& width, int& height, int& frame_count, int& loop_count, bool& has_alpha)
+static bool sr_gif_scan_info(const uint8_t* data, size_t len, int& width, int& height, int& frame_count, int& loop_count, bool& has_alpha, bool* out_has_dispose_prev = nullptr)
 {
     width = 0;
     height = 0;
     frame_count = 0;
     loop_count = 1;
     has_alpha = false;
+    if (out_has_dispose_prev)
+        *out_has_dispose_prev = false;
     if (!data || len < 14)
         return false;
     if (std::memcmp(data, "GIF87a", 6) != 0 && std::memcmp(data, "GIF89a", 6) != 0)
@@ -372,6 +453,8 @@ static bool sr_gif_scan_info(const uint8_t* data, size_t len, int& width, int& h
             {
                 if (data[pos + 1] & 0x01)
                     has_alpha = true;
+                if (out_has_dispose_prev && (((data[pos + 1] >> 2) & 0x07) == 3))
+                    *out_has_dispose_prev = true;
             }
             if (label == 0xFF && pos + 12 <= len && data[pos] == 11)
             {

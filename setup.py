@@ -9,8 +9,12 @@ logging.basicConfig(level=logging.DEBUG)
 IsMacosBuildUniversal2 = False
 
 this_directory = os.path.abspath(os.path.dirname(__file__))
-with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
-    long_description = f.read()
+readme_path = os.path.join(this_directory, "README.md")
+if os.path.exists(readme_path):
+    with open(readme_path, encoding="utf-8") as f:
+        long_description = f.read()
+else:
+    long_description = ""
 Version = "3.2.0"
 
 Plat = sys.platform
@@ -115,6 +119,9 @@ setuptools.setup(
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
+        "Programming Language :: Python :: 3.15",
+        "Programming Language :: Python :: 3.16",
         "License :: OSI Approved :: MIT License",
     ],
     python_requires=">=3.8",
