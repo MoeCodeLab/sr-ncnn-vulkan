@@ -9,19 +9,19 @@
 - [Real-ESRGAN-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan)
 
 ### 核心特性
-- **跨平台**：支持 Windows、Linux、macOS（Vulkan GPU 加速与 CPU 自动回退）
+- **跨平台**：支持 Windows、Linux、macOS（Vulkan GPU 加速与 CPU 自动回退；无显卡/无 Vulkan 环境下纯 CPU 编解码接口仍可直接使用）
 - **多格式图像编解码**：
-  - 输入支持：JPG/JPEG、PNG、BMP、GIF、WebP、动图 WebP、APNG、JPEG XL (JXL)
-  - 输出支持：JPG/JPEG、PNG、BMP、WebP、动图 WebP、APNG、JPEG XL (JXL) *（输入 GIF 且 `format=""` 时自动导出为 WebP）*
-- **支持 16-bit 图片与 ICC 保留**：
-  - PNG / APNG / JXL 支持 16-bit 输入输出；导出 JPG / WebP / BMP 时自动转为 8-bit
-  - PNG / APNG / JXL / JPEG / WebP 支持保留原有的 RGB ICC 色彩配置文件
+  - 输入支持：JPG/JPEG、PNG、BMP、GIF（静/动）、WebP（静/动）、APNG、JPEG XL (JXL，静/动)、AVIF（静/动）
+  - 输出支持：JPG/JPEG、PNG、BMP、WebP（静/动）、APNG、JPEG XL (JXL，静/动)、AVIF（静/动，`sr.HAS_AVIF_ENCODE` 可用时） *（输入 GIF 且 `format=""` 时自动导出为 WebP）*
+- **高精度与色彩管理**：
+  - PNG / APNG / JXL 支持 16-bit 输入输出，AVIF 支持 8/10/12-bit 输入与 8/12-bit 输出；导出 JPG / WebP / BMP 时自动转为 8-bit
+  - 保留 PNG / APNG / JXL / JPEG / WebP / AVIF 的 RGB ICC 色彩配置文件；原始像素解码（`decodeRaw` / `AnimDecoder`）自动将 Display P3 等广色域 ICC 转为 sRGB
 - **丰富模型与动态注册**：内置 Waifu2x、Real-CUGAN、RealSR、Real-ESRGAN、APISR、ClearReality、Ani4K v2、Nomos8k、AnimeJaNai / IllustrationJaNai / MangaJaNai、OpenModelDB 等 93 组权重与自动路由预设（89 组具体权重 + 4 组自动路由，共 186 个标准 & TTA 枚举），并支持通过 `registerModel()` 动态加载第三方 ncnn 模型
 - **多种调用方式**：
   - **同步超分**：`process()` 单图直出、`processRaw()` 原始 RGB/RGBA 像素零编解码直出
   - **异步流水线**：`add()` + `load2()` 多线程并发批量处理
   - **视频超分**：`upscale_video()` 基于 FFmpeg 原始流双管道同步超分，自动适配 8-bit 与 10-bit SDR/HDR 视频并无损拷贝音轨/字幕
-  - **免初始化格式转换**：`convert()` 无需 `init()` / `initSet()` 即可同步完成格式互转与缩放
+  - **免初始化纯 CPU 编解码**：无需 `init()` / `initSet()` 即可使用 `probe()` 探测头信息、`decodeRaw()` 解码裸像素（支持 `bgra` 直出 Qt `QImage`）、`AnimDecoder` 流式逐帧解码动图，以及 `convert()` 格式互转与缩放
 
 ---
 
@@ -159,7 +159,7 @@ models/
 
 ### 0. 一行文件快速超分（`upscale_image`，直接传输入/输出文件名）
 
-适合最简单的场景：自动初始化设备、自动根据输出后缀决定格式（支持 `.jpg`/`.png`/`.webp`/`.bmp`/`.apng`/`.jxl`）、自动使用模型原生倍率：
+适合最简单的场景：自动初始化设备、自动根据输出后缀决定格式（支持 `.jpg`/`.png`/`.webp`/`.bmp`/`.apng`/`.jxl`/`.avif`）、自动使用模型原生倍率：
 
 ```python
 from sr_vulkan import upscale_image
@@ -394,9 +394,11 @@ sr.stop(wait=True)
 
 ---
 
-## 同步格式转换与缩放（`convert`）
+## 免初始化纯 CPU 编解码（`probe` / `decodeRaw` / `AnimDecoder` / `convert`）
 
-`sr.convert()` 无需调用 `init()` 或 `initSet()` 即可同步完成图像格式转换与缩放，支持 16-bit PNG ↔ 16-bit JXL 保精度互转及 ICC 透传，返回与 `load2()` / `process()` 一致的字典结构：
+以下接口均**无需调用 `init()` 或 `initSet()`**，无显卡/无 Vulkan 环境下可直接运行，全程释放 GIL；对大图自动启用保守自适应多线程，小图保持单线程零额外开销。
+
+### 1. 元信息探测与裸像素解码（`probe` / `decodeRaw`）
 
 ```python
 from sr_vulkan import sr_vulkan as sr
@@ -404,10 +406,42 @@ from sr_vulkan import sr_vulkan as sr
 with open("test/0.jpg", "rb") as f:
     img_data = f.read()
 
+# 零像素解码探测格式、尺寸、帧数、loopCount、透明通道与位深
+info = sr.probe(img_data)
+print(info["format"], info["width"], info["height"], info["isAnimated"], info["loopCount"])
+
+# 解码为紧密排列的 8-bit 裸像素（支持 rgb / rgba / bgra / auto / auto_bgra）
+# 动图仅解首帧；JPEG/WebP 支持快速降采样；广色域 ICC（如 Display P3）自动转 sRGB
+raw = sr.decodeRaw(img_data, maxEdge=1024, pixelFormat="bgra")
+if raw["errorCode"] == "ok":
+    pixels = raw["data"]  # 可直接传给 Qt QImage.Format_ARGB32 (bytesPerLine = width * 4)
+```
+
+### 2. 流式逐帧动图解码（`AnimDecoder`）
+
+支持 GIF / WebP / APNG / JXL / AVIF 动图及静态图，恒定 O(1) 帧内存，适合 UI 播放器逐帧渲染：
+
+```python
+with sr.AnimDecoder(anim_bytes, maxEdge=1080, pixelFormat="bgra") as dec:
+    if dec.isValid:
+        print(dec.format, dec.width, dec.height, dec.frameCount, dec.loopCount)
+        while True:
+            frame = dec.nextFrame()
+            if frame is None:
+                break
+            # frame 含 data / width / height / channels / pixelFormat / durationMs / frameIndex
+        dec.reset()  # 重置到第 0 帧循环播放
+```
+
+### 3. 同步格式转换与缩放（`convert`）
+
+支持 16-bit PNG ↔ 16-bit JXL / 12-bit AVIF 保精度互转及 ICC 透传，返回与 `load2()` / `process()` 一致的字典结构：
+
+```python
 sr.setWebpQuality(85)
 sr.setAutoTransform(True)
 
-# 仅转换格式（保留原分辨率）
+# 仅转换格式（保留原分辨率；支持 webp / jxl / avif / png / jpg / apng / bmp）
 res = sr.convert(img_data, "webp")
 if res and res["data"]:
     webp_bytes = res["data"]
@@ -424,15 +458,16 @@ if resized_res and resized_res["data"]:
 
 完整类型注解、文档字符串与内置 `MODEL_*` 常量见 [sr_vulkan/sr_vulkan.pyi](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/sr_vulkan/sr_vulkan.pyi)。
 
-| 分类 | 函数 |
+| 分类 | 函数 / 常量 |
 | :--- | :--- |
-| **生命周期与设备** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop()` |
-| **模型管理** | `setModelPath(path=None)`, `registerModel(modelName, modelDir, scale, prepadding=-1, engine="realesrgan", noise=-1, fileName="")`, `getModelName(modelIndex)`, `getModelList()` |
-| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAutoTransform(flag)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
-| **同步超分与转换** | `process(...)`, `processRaw(...)`, `convert(data, format="", width=0, height=0)` |
+| **生命周期与设备** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop(wait=False)` |
+| **模型管理** | `setModelPath(path=None)`, `registerModel(...)`, `unregisterModel(modelIndex)`, `getModelName(modelIndex)`, `getModelList()` |
+| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAvifQuality(quality)`, `setAvifSpeed(speed)`, `setAutoTransform(flag)`, `setMaxDecodePixels(maxPixels)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
+| **免初始化编解码** | `probe(data, autoTransform=None)`, `decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat="auto")`, `AnimDecoder(...)`, `convert(data, format="", width=0, height=0, autoTransform=None)` |
+| **同步超分** | `process(...)`, `processRaw(...)` |
 | **异步任务队列** | `add(...)`, `load2(block=0)`, `load(block=0)` *(已过期)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
 | **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
-| **诊断信息** | `getLastError()`, `getVersion()` |
+| **诊断与能力标记** | `getLastError()`, `getVersion()`, `HAS_AVIF_ENCODE` |
 
 ---
 
@@ -449,6 +484,8 @@ if resized_res and resized_res["data"]:
 ---
 
 ## 从源码编译
+
+编译内置 `libaom`（AVIF 支持）需要安装 `perl`（以及 x86/x64 平台下的 `nasm` 或 `yasm`）；默认 CMake 仅开启 AVIF 解码，如需开启 AVIF 编码可传 `-DSR_ENABLE_AVIF_ENCODE=ON`。
 
 ```shell
 pip install wheel
