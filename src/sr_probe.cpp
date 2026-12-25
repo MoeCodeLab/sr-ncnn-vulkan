@@ -3,7 +3,9 @@
 #include "common_image.h"
 #include "avif_image.h"
 
+#ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
+#endif
 #include <jxl/decode.h>
 #include <jpeglib.h>
 #include "webp/demux.h"

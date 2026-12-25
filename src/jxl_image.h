@@ -352,9 +352,25 @@ bool jxl_save(Task& v)
     }
 
     bool is_animation = (v.outImage.size() > 1);
+    SrJxlRunnerGuard runner_guard;
     JxlEncoder* enc = JxlEncoderCreate(NULL);
     if (!enc)
         return false;
+
+    const int enc_threads = sr_calc_encode_threads(
+        static_cast<uint64_t>(width), static_cast<uint64_t>(height), v.outImage.size(), SrDecodeCodec::JXL);
+    if (enc_threads > 1)
+    {
+        runner_guard.runner = JxlThreadParallelRunnerCreate(NULL, static_cast<size_t>(enc_threads));
+        if (runner_guard.runner)
+        {
+            if (JxlEncoderSetParallelRunner(enc, JxlThreadParallelRunner, runner_guard.runner) != JXL_ENC_SUCCESS)
+            {
+                JxlThreadParallelRunnerDestroy(runner_guard.runner);
+                runner_guard.runner = nullptr;
+            }
+        }
+    }
 
     const JxlCmsInterface* cms = JxlGetDefaultCms();
     if (cms)

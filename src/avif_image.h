@@ -524,7 +524,8 @@ static inline bool save_avif(Task& v)
         return false;
     }
 
-    enc->maxThreads = 2;
+    enc->maxThreads = sr_calc_encode_threads(
+        static_cast<uint64_t>(width), static_cast<uint64_t>(height), v.outImage.size(), SrDecodeCodec::AVIF);
     enc->speed = speed;
     enc->quality = lossless ? AVIF_QUALITY_LOSSLESS : quality;
     enc->qualityAlpha = lossless ? AVIF_QUALITY_LOSSLESS : quality;

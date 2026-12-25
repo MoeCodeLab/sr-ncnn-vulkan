@@ -130,6 +130,31 @@ static inline int sr_calc_decode_threads(uint64_t width, uint64_t height, SrDeco
     return 1;
 }
 
+static inline int sr_calc_encode_threads(uint64_t width, uint64_t height, size_t frameCount, SrDecodeCodec codec)
+{
+    if (width == 0 || height == 0)
+        return 1;
+    const uint64_t pixels = (width <= UINT64_MAX / height) ? (width * height) : UINT64_MAX;
+    const int cpuHalf = sr_get_decode_cpu_half();
+    if (cpuHalf <= 1)
+        return 1;
+
+    switch (codec)
+    {
+    case SrDecodeCodec::JXL:
+    case SrDecodeCodec::AVIF:
+        if (pixels < 262144ULL && frameCount <= 1) // < 512x512 single frame stays single-threaded
+            return 1;
+        if (pixels < 1000000ULL) // 512x512 .. <1 MP
+            return std::min(2, cpuHalf);
+        return std::min(4, cpuHalf);
+
+    case SrDecodeCodec::WEBP:
+        return (pixels >= 1000000ULL) ? 2 : 1; // >= 1 MP enables config.thread_level = 1
+    }
+    return 1;
+}
+
 static inline bool sr_check_decode_dims(uint64_t w, uint64_t h, std::string& err, std::string& errCode)
 {
     if (w == 0 || h == 0)

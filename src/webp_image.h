@@ -22,7 +22,7 @@ static inline bool is_webp_data(const void* data, int size)
     return std::memcmp(bytes, "RIFF", 4) == 0 && std::memcmp(bytes + 8, "WEBP", 4) == 0;
 }
 
-static inline bool webp_init_config(WebPConfig& config, int webp_quality)
+static inline bool webp_init_config(WebPConfig& config, int webp_quality, bool use_threads = false)
 {
     if (webp_quality >= 100)
     {
@@ -31,12 +31,14 @@ static inline bool webp_init_config(WebPConfig& config, int webp_quality)
         config.lossless = 1;
         config.quality = 75.0f;
         config.method = 4;
+        config.thread_level = use_threads ? 1 : 0;
         return WebPValidateConfig(&config) != 0;
     }
     float quality = static_cast<float>(webp_quality < 0 ? 0 : webp_quality);
     if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, quality))
         return false;
     config.lossless = 0;
+    config.thread_level = use_threads ? 1 : 0;
     return WebPValidateConfig(&config) != 0;
 }
 
@@ -432,7 +434,9 @@ size_t webp_encode(ncnn::Mat& outimage, int webp_quality, uint8_t** out)
         return 0;
 
     WebPConfig config;
-    if (!webp_init_config(config, webp_quality))
+    const bool use_threads = sr_calc_encode_threads(
+        static_cast<uint64_t>(outimage.w), static_cast<uint64_t>(outimage.h), 1, SrDecodeCodec::WEBP) > 1;
+    if (!webp_init_config(config, webp_quality, use_threads))
         return 0;
 
     WebPPicture pic;
@@ -492,7 +496,9 @@ bool webp_save_ani(Task& v)
     }
 
     WebPConfig config;
-    if (!webp_init_config(config, v.webp_quality))
+    const bool use_threads = sr_calc_encode_threads(
+        static_cast<uint64_t>(canvas_w), static_cast<uint64_t>(canvas_h), v.outImage.size(), SrDecodeCodec::WEBP) > 1;
+    if (!webp_init_config(config, v.webp_quality, use_threads))
         return false;
 
     WebPAnimEncoderOptions anim_options;
