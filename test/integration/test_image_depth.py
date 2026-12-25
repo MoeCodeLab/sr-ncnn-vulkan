@@ -45,6 +45,23 @@ class ImageDepthTests(unittest.TestCase):
         self.assertEqual(values, image_depth.samples16(source, 1))
         self.assertTrue(metadata['low_bit_nonzero'])
 
+    def test_avif_pixi_inspection_8_10_12bit(self):
+        data8 = fixtures.generate('avif', 1)
+        meta8 = image_depth.inspect(data8, 'avif')
+        self.assertEqual(meta8['bits_per_sample'], 8)
+        self.assertEqual(meta8['channels'], 3)
+        self.assertEqual(meta8['bits_per_pixel'], 24)
+
+        data10 = fixtures._encode_source(fixtures.pattern(), 'avif', 1, 'rgb10')
+        meta10 = image_depth.inspect(data10, 'avif')
+        self.assertEqual(meta10['bits_per_sample'], 10)
+        self.assertEqual(meta10['bits_per_pixel'], 30)
+
+        data12 = fixtures._encode_source(fixtures.pattern(), 'avif', 1, 'rgb12')
+        meta12 = image_depth.inspect(data12, 'avif')
+        self.assertEqual(meta12['bits_per_sample'], 12)
+        self.assertEqual(meta12['bits_per_pixel'], 36)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -87,16 +87,17 @@ class FixtureTests(unittest.TestCase):
             fixtures.assert_frame(second, 0, scale=1)
 
     def test_orientation_is_metadata_not_prerotated(self):
-        for name in ("png", "jpg", "webp", "apng"):
+        for name in ("png", "jpg", "webp", "apng", "avif"):
             for orientation in range(1, 9):
                 with self.subTest(format=name, orientation=orientation):
                     with Image.open(BytesIO(fixtures.generate(name, orientation))) as image:
                         self.assertEqual(image.size, (96, 64))
-                        self.assertEqual(image.getexif().get(274), orientation)
+                        expected_exif = None if (name == "avif" and orientation == 1) else orientation
+                        self.assertEqual(image.getexif().get(274), expected_exif)
                         fixtures.assert_image(image, scale=1)
 
     def test_source_prepare_depth_variants(self):
-        self.assertEqual(len(fixtures.bitdepth_variants()), 11)
+        self.assertEqual(len(fixtures.bitdepth_variants()), 14)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'source.png'
@@ -108,16 +109,24 @@ class FixtureTests(unittest.TestCase):
                     json.dumps(metadata)
                     bits = metadata['actual_bits']
                     self.assertEqual(bits['bits_per_pixel'], {
-                        'rgb8': 24, 'rgb16': 48, 'gray8': 8, 'gray16': 16,
+                        'rgb8': 24, 'rgb10': 30, 'rgb12': 36, 'rgb16': 48,
+                        'gray8': 8, 'gray16': 16,
                         'palette8': 8, 'rgb555': 16, 'rgb565': 16, 'rgb24': 24}[case['variant']])
                     if case['variant'].endswith('16'):
                         self.assertEqual(bits['bits_per_sample'], 16)
                         self.assertTrue(bits['low_bit_nonzero'])
+                    if case['variant'] in ('rgb10', 'rgb12'):
+                        self.assertEqual(bits['bits_per_sample'], int(case['variant'][3:]))
                     if case['variant'] in ('rgb555', 'rgb565'):
                         self.assertEqual(bits['channel_bits'], [5, 6 if case['variant'] == 'rgb565' else 5, 5])
                     with Image.open(folder / metadata['references'][0]) as reference:
-                        self.assertEqual(reference.size, (96, 64))
-                        fixtures.assert_reference(reference.resize((192, 128)), reference)
+                        expected_size = {'rgb10': (200, 200), 'rgb12': (64, 64)}.get(case['variant'], (96, 64))
+                        self.assertEqual(reference.size, expected_size)
+                        fixtures.assert_reference(
+                            reference.resize((reference.width * 2, reference.height * 2)),
+                            reference,
+                            check_orientation=metadata.get('check_orientation', True),
+                        )
 
     def test_source_preparation_normalizes_exif_and_clears_metadata(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -24,12 +24,23 @@ class RunnerTests(unittest.TestCase):
         import sys
         import fixtures
         from PIL import Image
-        cases = run_tests.make_cases('convert', [])
-        self.assertEqual(len(cases), 53)
-        self.assertEqual(len({c['name'] for c in cases}), 53)
+        cases = run_tests.make_cases('convert', [], has_avif_encode=False)
+        self.assertEqual(len(cases), 65)
+        self.assertEqual(len({c['name'] for c in cases}), 65)
         self.assertFalse(any(c['target'] == 'gif' for c in cases))
+        self.assertFalse(any(c['target'] == 'avif' for c in cases))
+        self.assertIn('convert_avif_to_webp', {c['name'] for c in cases})
         self.assertIn('convert_animation_gif_to_jxl', {c['name'] for c in cases})
+        self.assertIn('convert_animation_avif_to_jxl', {c['name'] for c in cases})
         self.assertNotIn('convert_animation_apng_to_jxl', {c['name'] for c in cases})
+
+        cases_enc = run_tests.make_cases('convert', [], has_avif_encode=True)
+        self.assertEqual(len(cases_enc), 75)
+        self.assertEqual(len({c['name'] for c in cases_enc}), 75)
+        self.assertIn('convert_png_to_avif', {c['name'] for c in cases_enc})
+        self.assertIn('convert_animation_gif_to_avif', {c['name'] for c in cases_enc})
+        self.assertIn('convert_animation_avif_to_avif', {c['name'] for c in cases_enc})
+
         image = fixtures.pattern()
         buffer = io.BytesIO()
         image.save(buffer, format='PNG')
@@ -52,6 +63,7 @@ class RunnerTests(unittest.TestCase):
                 'procTick': 0.0,
                 'encodeTick': 0.0005,
                 'error': '',
+                'errorCode': 'ok',
             },
             getLastError=lambda: 'codec error',
         )
@@ -66,7 +78,7 @@ class RunnerTests(unittest.TestCase):
                 fake.convert = lambda data, fmt: None
                 with self.assertRaisesRegex(AssertionError, 'codec error'):
                     run_tests.worker(case, options(), root)
-                fake.convert = lambda data, fmt: {'data': None, 'format': '', 'error': 'decode failed'}
+                fake.convert = lambda data, fmt: {'data': None, 'format': '', 'error': 'decode failed', 'errorCode': 'io_error'}
                 with self.assertRaisesRegex(AssertionError, 'decode failed'):
                     run_tests.worker(case, options(), root)
 
@@ -115,9 +127,68 @@ class RunnerTests(unittest.TestCase):
     def test_matrix(self):
         cases = run_tests.make_cases('all', ['MODEL_A', 'MODEL_A_TTA'])
         self.assertEqual(len({c['name'] for c in cases}), len(cases))
-        self.assertEqual(len([c for c in cases if c['suite'] == 'orientation']), 64)
-        self.assertGreaterEqual(len([c for c in cases if c['suite'] == 'bitdepth']), 10)
+        self.assertEqual(len([c for c in cases if c['suite'] == 'codec']), 9)
+        self.assertEqual(len([c for c in cases if c['suite'] == 'formats']), 8)
+        self.assertEqual(len([c for c in cases if c['suite'] == 'orientation']), 80)
+        self.assertEqual(len([c for c in cases if c['suite'] == 'bitdepth']), 14)
         self.assertEqual([c['model'] for c in cases if c['suite'] == 'models'], ['MODEL_A', 'MODEL_A_TTA'])
+
+    def test_formats_avif_fallback_when_encoder_disabled(self):
+        import io
+        import json
+        import sys
+        import fixtures
+        image = fixtures.pattern()
+        scaled = image.resize((image.width * 2, image.height * 2))
+        in_buf = io.BytesIO()
+        out_buf = io.BytesIO()
+        image.save(in_buf, format='AVIF', quality=100, subsampling='4:4:4')
+        scaled.save(out_buf, format='WEBP', lossless=True)
+        seen_formats = []
+
+        def fake_process(data, model, scale=2, format=''):
+            seen_formats.append(format)
+            if format == 'avif':
+                return {'data': None, 'format': '', 'error': 'AVIF encoder disabled', 'errorCode': 'unsupported'}
+            return {
+                'data': out_buf.getvalue(),
+                'format': 'webp',
+                'inFormat': 'avif',
+                'inWidth': image.width,
+                'inHeight': image.height,
+                'outWidth': scaled.width,
+                'outHeight': scaled.height,
+                'bitDepth': 8,
+                'modelIndex': model,
+                'isAnimated': False,
+                'tick': 0.01,
+                'error': '',
+                'errorCode': 'ok',
+            }
+
+        fake = SimpleNamespace(
+            __file__='fake_sr_vulkan.pyd',
+            HAS_AVIF_ENCODE=False,
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            init=lambda: 0,
+            getGpuInfo=lambda: [],
+            initSet=lambda gpu, threads=0: 0,
+            process=fake_process,
+            stop=lambda: 0,
+            getLastError=lambda: '',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'input.avif').write_bytes(in_buf.getvalue())
+            image.save(root / 'reference.png')
+            (root / 'prepared.json').write_text(json.dumps(dict(input='input.avif', references=['reference.png'])))
+            case = dict(suite='formats', format='avif', model='MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X')
+            with patch.dict(sys.modules, {'sr_vulkan': SimpleNamespace(sr_vulkan=fake)}), \
+                    patch('run_tests.time.sleep'):
+                run_tests.worker(case, options(models=None), root)
+            details = json.loads((root / 'worker.json').read_text(encoding='utf-8'))
+            self.assertEqual(details['output_format'], 'webp')
+            self.assertEqual(seen_formats, ['avif', ''])
 
     def test_missing_source_still_creates_failure_report(self):
         import json

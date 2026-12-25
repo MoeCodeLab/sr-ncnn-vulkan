@@ -158,6 +158,48 @@ class ImageHelperTests(unittest.TestCase):
             self.assertEqual(calls[1][1], -1)
             self.assertEqual(calls[1][2]["scale"], 1.0)
 
+    def test_upscale_image_avif_extension_inference(self):
+        calls = []
+        fake_sr = SimpleNamespace(
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            init=lambda: 0,
+            setModelPath=lambda p: 0,
+            getGpuInfo=lambda: ["Fake GPU"],
+            getCpuCoreNum=lambda: 8,
+            initSet=lambda gpu, cpu=0: 0,
+            getModelList=lambda: [{"index": 17, "ttaIndex": 18, "scale": 2}],
+            process=lambda data, model, **kw: (
+                calls.append(kw)
+                or {
+                    "data": b"OUT_AVIF",
+                    "format": kw["format"],
+                    "inFormat": "avif",
+                    "inWidth": 64,
+                    "inHeight": 64,
+                    "outWidth": 128,
+                    "outHeight": 128,
+                    "bitDepth": 8,
+                    "modelIndex": model,
+                    "isAnimated": False,
+                    "tick": 0.02,
+                    "decodeTick": 0.002,
+                    "procTick": 0.015,
+                    "encodeTick": 0.003,
+                    "error": "",
+                    "errorCode": "ok",
+                }
+            ),
+            getLastError=lambda: "",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.avif"
+            dst = Path(tmp) / "out.avif"
+            src.write_bytes(b"RAW_AVIF")
+            res = upscale_image(src, dst, auto_init=False, sr_module=fake_sr)
+            self.assertEqual(dst.read_bytes(), b"OUT_AVIF")
+            self.assertEqual(calls[0]["format"], "avif")
+            self.assertEqual(res["format"], "avif")
+
 
 if __name__ == "__main__":
     unittest.main()

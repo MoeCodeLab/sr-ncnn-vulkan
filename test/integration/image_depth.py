@@ -119,6 +119,64 @@ def inspect_jxl(data, dll, pixel_format_class):
         dll.JxlDecoderDestroy(decoder)
 
 
+def inspect_avif(data):
+    """Independently inspect AVIF ISOBMFF pixi / av1C boxes for real bit depth."""
+    bits = []
+    # Scan ISOBMFF boxes recursively for pixi (PixelInformationBox) and av1C (AV1CodecConfigurationBox).
+    av1c_bpc = None
+
+    def walk(buf, start, end):
+        nonlocal av1c_bpc
+        pos = start
+        while pos + 8 <= end:
+            size = struct.unpack_from('>I', buf, pos)[0]
+            box_type = buf[pos + 4:pos + 8]
+            header = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = struct.unpack_from('>Q', buf, pos + 8)[0]
+                header = 16
+            elif size == 0:
+                size = end - pos
+            if size < header or pos + size > end:
+                break
+            body_start = pos + header
+            body_end = pos + size
+            if box_type == b'pixi' and body_start + 5 <= body_end:
+                num_ch = buf[body_start + 4]
+                if num_ch > 0 and body_start + 5 + num_ch <= body_end:
+                    cand = list(buf[body_start + 5:body_start + 5 + num_ch])
+                    if not bits or len(cand) > len(bits):
+                        bits[:] = cand
+            elif box_type == b'av1C' and body_start + 4 <= body_end and av1c_bpc is None:
+                flags = buf[body_start + 2]
+                high_bd = (flags >> 6) & 1
+                twelve_bit = (flags >> 5) & 1
+                av1c_bpc = 12 if (high_bd and twelve_bit) else (10 if high_bd else 8)
+            elif box_type in (b'meta', b'iprp', b'ipco', b'moov', b'trak', b'mdia', b'minf', b'stbl'):
+                child_start = body_start + 4 if box_type == b'meta' else body_start
+                if child_start < body_end:
+                    walk(buf, child_start, body_end)
+            elif box_type == b'stsd' and body_start + 8 <= body_end:
+                # SampleDescriptionBox: version/flags (4) + entry_count (4) + VisualSampleEntry
+                entry_pos = body_start + 8
+                if entry_pos + 86 <= body_end:
+                    entry_size = struct.unpack_from('>I', buf, entry_pos)[0]
+                    entry_end = min(body_end, entry_pos + entry_size) if entry_size >= 86 else body_end
+                    walk(buf, entry_pos + 86, entry_end)
+            pos = body_end
+
+    walk(data, 0, len(data))
+    if bits:
+        bpc = max(bits)
+        ch = len(bits)
+        return {'bits_per_sample': bpc, 'channels': ch, 'bits_per_pixel': bpc * ch, 'pixi': bits}
+    if av1c_bpc is not None:
+        return {'bits_per_sample': av1c_bpc, 'channels': 3, 'bits_per_pixel': av1c_bpc * 3}
+    return {'bits_per_sample': 8, 'channels': 3, 'bits_per_pixel': 24}
+
+
 def inspect(data, format_name, jxl_decoder=None):
     if format_name in ('png', 'apng'):
         width, height, bits, color = struct.unpack('>IIBB', data[16:26])
@@ -150,4 +208,6 @@ def inspect(data, format_name, jxl_decoder=None):
         if jxl_decoder is None:
             raise RuntimeError('Independent libjxl depth validator required')
         return jxl_decoder(data)[0]
+    if format_name == 'avif':
+        return inspect_avif(data)
     return {'bits_per_sample': 8, 'channels': 3, 'bits_per_pixel': 24}

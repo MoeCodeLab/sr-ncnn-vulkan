@@ -21,10 +21,16 @@ try:
 except ImportError:
     import image_depth
 
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps, features as pil_features
 import pillow_jxl  # Registers the JXL Pillow plugin.
+if not pil_features.check("avif"):
+    try:
+        import pillow_avif  # noqa: F401
+    except ImportError:
+        pass
 
-FORMATS = ("png", "jpg", "webp", "bmp", "apng", "jxl")
+FORMATS = ("png", "jpg", "webp", "bmp", "apng", "jxl", "avif")
+_LIBAVIF_DATA_DIR = Path(__file__).resolve().parents[2] / "src" / "libavif" / "tests" / "data"
 SIZE = (96, 64)
 COLORS = ((178, 76, 78), (72, 165, 91), (74, 100, 181), (183, 163, 69))
 TOLERANCE = 70
@@ -198,8 +204,15 @@ def _decode_jxl(data):
     return _decode_jxl_frames(data)[0]
 
 
+def _libavif_sample(name):
+    path = _LIBAVIF_DATA_DIR / name
+    if not path.is_file():
+        raise FileNotFoundError(f"Required libavif golden sample not found: {path}")
+    return path.read_bytes()
+
+
 def detect_format(data):
-    """Return png/jpg/webp/bmp/apng/jxl, rejecting unsupported or broken data."""
+    """Return png/jpg/webp/bmp/apng/jxl/avif/gif, rejecting unsupported or broken data."""
     with Image.open(BytesIO(data)) as image:
         name = image.format
         if name == "PNG":
@@ -210,7 +223,7 @@ def detect_format(data):
                     return 'apng'
                 position += length + 12
             return 'png'
-        mapping = {"JPEG": "jpg", "WEBP": "webp", "BMP": "bmp", "JXL": "jxl", "GIF": "gif"}
+        mapping = {"JPEG": "jpg", "WEBP": "webp", "BMP": "bmp", "JXL": "jxl", "GIF": "gif", "AVIF": "avif"}
         if name not in mapping:
             raise ValueError(f"Unsupported image format: {name}")
         return mapping[name]
@@ -282,6 +295,8 @@ def generate(format_name, orientation=1):
         image.save(output, format="WEBP", lossless=True, exif=exif)
     elif format_name == "png":
         image.save(output, format="PNG", exif=exif)
+    elif format_name == "avif":
+        image.save(output, format="AVIF", quality=100, subsampling="4:4:4", exif=exif)
     else:
         image.save(output, format="BMP")
     data = output.getvalue()
@@ -296,7 +311,8 @@ def bitdepth_variants():
     return [{'format': fmt, 'variant': variant} for fmt, variants in (
         ('png', ('rgb8', 'rgb16', 'gray8', 'gray16')),
         ('bmp', ('palette8', 'rgb555', 'rgb565', 'rgb24')),
-        ('jxl', ('rgb8', 'gray8', 'gray16'))) for variant in variants]
+        ('jxl', ('rgb8', 'gray8', 'gray16')),
+        ('avif', ('rgb8', 'rgb10', 'rgb12'))) for variant in variants]
 
 
 def _inspect_jxl(data):
@@ -342,6 +358,12 @@ def _encode_source(image, fmt, orientation, variant):
         image.save(output, format='WEBP', lossless=True, exif=exif)
     elif fmt == 'png':
         image.save(output, format='PNG', exif=exif)
+    elif fmt == 'avif':
+        if variant == 'rgb10':
+            return _libavif_sample('colors_hdr_srgb.avif')
+        if variant == 'rgb12':
+            return _libavif_sample('colors-animated-12bpc-keyframes-0-2-3.avif')
+        image.save(output, format='AVIF', quality=100, subsampling='4:4:4', exif=exif)
     elif fmt == 'bmp':
         if variant == 'palette8':
             image = image.quantize(colors=256)
@@ -370,6 +392,9 @@ def prepare(case, source, directory):
         raise ValueError('BMP cannot encode EXIF orientation; only orientation=1 is supported')
     if fmt == 'jxl' and variant is not None and orientation != 1:
         raise ValueError('JXL depth variants require orientation=1')
+    if fmt == 'avif' and variant in ('rgb10', 'rgb12') and orientation != 1:
+        raise ValueError('AVIF high-bitdepth golden variants require orientation=1')
+    animation = bool(case.get('animation', False))
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with Image.open(source) as opened:
@@ -387,17 +412,27 @@ def prepare(case, source, directory):
     display = image.transpose(_TRANSPOSE[orientation]) if orientation != 1 else image.copy()
     display.save(directory / 'display.png')
     (image if auto is False else display).save(directory / 'reference.png')
-    data = _encode_source(image, fmt, orientation, variant)
+    if fmt == 'avif' and animation:
+        buf = BytesIO()
+        image.save(buf, format='AVIF', save_all=True,
+                   append_images=[image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)],
+                   duration=[80, 120], loop=0, quality=95, subsampling='4:4:4')
+        data = buf.getvalue()
+    else:
+        data = _encode_source(image, fmt, orientation, variant)
     filename = f'input.{fmt}'
     (directory / filename).write_bytes(data)
     check_format(data, fmt)
     actual_bits = image_depth.inspect(data, fmt, _inspect_jxl)
-    expected_depth = 16 if variant in ('rgb16', 'gray16') else 8
+    expected_depth = {'rgb16': 16, 'gray16': 16, 'rgb12': 12, 'rgb10': 10}.get(variant, 8)
     if fmt != 'bmp' and actual_bits['bits_per_sample'] != expected_depth:
         raise AssertionError(f'Encoded depth mismatch: {actual_bits}, expected {expected_depth}')
     if expected_depth == 16 and not actual_bits.get('low_bit_nonzero'):
         raise AssertionError('16-bit input has no independently verified low-bit information')
     displays = decode_frames(data)
+    if fmt == 'avif' and variant == 'rgb12':
+        # 12-bit golden sample is a 5-frame animation; static PNG depth output keeps frame 0.
+        displays = displays[:1]
     if fmt == 'jxl' and actual_bits['orientation'] != orientation:
         raise AssertionError('JXL codestream orientation differs from requested orientation')
     references = []
@@ -411,9 +446,14 @@ def prepare(case, source, directory):
         name = f'reference{suffix}.png'
         (raw if auto is False else displayed).save(directory / name)
         references.append(name)
-    return {'input': filename, 'references': references, 'raw': 'raw.png', 'display': 'display.png',
-            'format': fmt, 'variant': variant, 'orientation': orientation, 'auto': auto,
-            'size': list(displays[0].size if auto else raw.size), 'actual_bits': actual_bits}
+    result = {'input': filename, 'references': references, 'raw': 'raw.png', 'display': 'display.png',
+              'format': fmt, 'variant': variant, 'orientation': orientation, 'auto': auto,
+              'size': list(displays[0].size if auto else raw.size), 'actual_bits': actual_bits}
+    if animation:
+        result['animation'] = True
+    if fmt == 'avif' and variant == 'rgb12':
+        result['check_orientation'] = False
+    return result
 
 
 def prepare_convert(case, source, directory):
@@ -431,6 +471,11 @@ def prepare_convert(case, source, directory):
         frames = [image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)] if animation else []
         image.save(buffer, format='GIF' if fmt == 'gif' else 'PNG', save_all=True,
                    append_images=frames, duration=100, loop=0)
+        data = buffer.getvalue()
+    elif fmt == 'avif' and animation:
+        frames = [image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)]
+        image.save(buffer, format='AVIF', save_all=True, append_images=frames,
+                   duration=[100, 100], loop=0, quality=95, subsampling='4:4:4')
         data = buffer.getvalue()
     else:
         data = _encode_source(image, fmt, 1, None)
@@ -450,7 +495,7 @@ def prepare_convert(case, source, directory):
                 animation=animation, size=list(decoded[0].size))
 
 
-def assert_reference(image, reference, scale=2):
+def assert_reference(image, reference, scale=2, check_orientation=True):
     """Require 2x size and source structure, rejecting rotation/mirror/gray output.
 
     No output EXIF is read or applied. Low-resolution comparisons tolerate SR
@@ -474,10 +519,11 @@ def assert_reference(image, reference, scale=2):
                    for channel in delta.split()) / (size[0] * size[1] * 3)
     correct = error(target)
     assert correct <= 28, f'reference structure/color error {correct:.2f} > 28'
-    for orientation, operation in _TRANSPOSE.items():
-        wrong = error(expected.transpose(operation))
-        assert correct + 0.25 < wrong, (
-            f'orientation ambiguous/wrong: identity error {correct:.2f}, orientation {orientation} error {wrong:.2f}')
+    if check_orientation:
+        for orientation, operation in _TRANSPOSE.items():
+            wrong = error(expected.transpose(operation))
+            assert correct + 0.25 < wrong, (
+                f'orientation ambiguous/wrong: identity error {correct:.2f}, orientation {orientation} error {wrong:.2f}')
     # Specifically reject loss of chroma even when luminance structure survives.
     def chroma(pixels):
         return sum(abs(r - g) + abs(g - b) for r, g, b in zip(*[iter(pixels.tobytes())] * 3))

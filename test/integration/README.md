@@ -12,16 +12,19 @@ Python需匹配扩展ABI（当前环境为 `C:/Python310/python.exe`）。图片
 # 仅测试夹具、断言、报告和调度，不初始化native
 python -B -m unittest discover -s integration -p "test_*.py" -v
 
-# 无需初始化的格式互转：42单帧组合+11动画用例（共53项），不需要模型
+# v3.2.0 纯CPU编解码扩展套件（无Vulkan硬依赖、probe、decodeRaw增强、AnimDecoder、AVIF官方样本、ICC->sRGB、并发/GIL），不需要模型
+python -B integration/run_tests.py --suite codec
+
+# 无需初始化的格式互转：8种输入（含AVIF）单帧与多帧动图互转（默认65项；HAS_AVIF_ENCODE=True时75项），不需要模型
 python -B integration/run_tests.py --suite convert
 
-# 六格式同格式输入/输出，APNG真两帧
+# 七格式同格式输入/输出（含APNG真两帧、静态AVIF与AVIS动图；未开AVIF编码时验证自动回退WebP及unsupported错误码）
 python -B integration/run_tests.py --suite formats
 
-# 高位深输入兼容性，允许输出8bit
+# 高位深输入兼容性（含PNG/JXL 16bit、BMP 16bpp、AVIF 8/10/12bit），允许输出8bit
 python -B integration/run_tests.py --suite bitdepth 
 
-# 四格式8方向，自动方向开启/关闭对照
+# 五格式（PNG/JPG/WebP/JXL/AVIF）8方向，自动方向开启/关闭对照（共80项）
 python -B integration/run_tests.py --suite orientation
 
 # 全枚举模型（含TTA），最多8个native子进程
@@ -33,17 +36,22 @@ python -B integration/run_tests.py --suite all --jobs 8 --timeout 600
 
 省略 `--models` 时自动检测仓库根目录 `../models`（或 `test/models`）并调用 `setModelPath()`；若均不存在则回退到扩展默认目录。`--source <图片>` 可替换默认 `0.jpg`。任一目录参数均转成绝对路径，不依赖脚本中修改cwd。不要在整个 `test/` 下全局收集旧脚本：旧样本生成器存在import时读写图片的行为。
 
+## codec纯CPU编解码套件
+
+`--suite codec` 在不调用 `init/initSet/stop` 的独立子进程中验证 `sr-vulkan 3.2.0` 的全部纯 CPU 编解码扩展（共 9 项）：无 Vulkan 硬依赖检查、8 格式零像素解码 `probe()` 与 `loopCount` 归一化、`decodeRaw()` 5 种 `pixelFormat`/缩放/动图首帧/防炸弹上限、`convert()` 统一 `errorCode`（`ok`/`invalid_arg`/`unsupported`/`io_error`/`oom`）与 AVIF 8/12-bit/AVIS 编解码、JPEG DCT 降采样与 Display P3→sRGB 广色域转换、`libavif` 官方样本集回归、`AnimDecoder` 全后端与 `reset()`/`setTargetSize()`/`close()` 生命周期、截断 APNG 与并发 `__init__` 健壮性，以及 8 线程并发压测与 GIL 释放心跳检测。
+
 ## convert格式互转
 
-`--suite convert`直接调用 `sr.convert(data, target)`，不调用 `init/initSet/stop` 或模型/超分接口。覆盖JPG、PNG、BMP、JXL、WebP、APNG、GIF 7种输入到JPG、PNG、BMP、JXL、WebP、APNG 6种输出（不支持GIF编码）的42种单帧组合，另有GIF/APNG两帧到静态/动画目标的10项，以及 `convert_animation_gif_to_jxl`，共53项。转换尺寸不变，验证真实容器、像素内容及动画帧顺序；静态目标只要求首帧。输出APNG检查acTL，不把普通PNG当APNG。JXL动画使用独立libjxl解码全部帧直到SUCCESS，逐帧检查数量、尺寸、内容和顺序，拒绝只保留首帧或重复首帧。
+`--suite convert`直接调用 `sr.convert(data, target)`，不调用 `init/initSet/stop` 或模型/超分接口。覆盖JPG、PNG、BMP、JXL、WebP、APNG、GIF、AVIF 8种输入到JPG、PNG、BMP、JXL、WebP、APNG（以及 `HAS_AVIF_ENCODE=True` 时的AVIF）单帧组合，另有GIF/APNG/AVIF两帧到静态/动画目标（含 `gif`/`avif` → `jxl` 以及开启编码时的 `gif`/`avif` → `avif`），未开AVIF编码共65项、开启AVIF编码共75项。转换尺寸不变，验证真实容器、像素内容、`errorCode == 'ok'` 及动画帧顺序；静态目标只要求首帧。输出APNG检查acTL，不把普通PNG当APNG。JXL动画使用独立libjxl解码全部帧直到SUCCESS，逐帧检查数量、尺寸、内容和顺序，拒绝只保留首帧或重复首帧。
 
-`sr.convert()` 返回与 `load2()` / `process()` 一致的 `LoadResult` 字典（参数或目标格式非法时返回 `None`，编解码错误时返回 `data=None` 且含 `error` 字段，同时可查 `getLastError()`）；空字节、错误格式/尺寸/帧数均失败。每例仍隔离子进程，防止codec崩溃。结果同样生成 `report.md` 和详细报告。
+`sr.convert()` 返回与 `load2()` / `process()` 一致的 `LoadResult` 字典（Python 参数类型错误或空字节时返回 `None`，不支持的导出格式如 `gif` 或未开启编码时的 `avif` 返回 `data=None, errorCode='unsupported'`，未知格式名返回 `errorCode='invalid_arg'`，损坏数据返回 `errorCode='io_error'`，同时可查 `getLastError()`）；每例仍隔离子进程，防止codec崩溃。结果同样生成 `report.md` 和详细报告。
 
 ## 位深含义
 
 - PNG覆盖RGB8/RGB16、灰度8/16，16指每通道位数。
 - BMP覆盖8bpp调色板、16bpp RGB555/RGB565、24bpp RGB。BMP的16是每像素总位数，不能等同PNG的16bit/channel。
 - JXL覆盖RGB8、灰度8/16。16bit不是JPEG重构冒充：使用真正16bit灰度编码，并独立验证码流位深/样本。
+- AVIF覆盖RGB8（实时编码）、RGB10（仓库标准 10-bit 样本 `colors_hdr_srgb.avif`）与RGB12（仓库标准 12-bit 样本 `colors-animated-12bpc-keyframes-0-2-3.avif`），通过独立解析 ISOBMFF `pixi`/`av1C` 校验真实位深。
 - 从8bit JPEG派生16bit样本不会恢复源图丢失的精度；夹具使用可控低位变化验证16bit输入路径，而不是测试HDR或超分算法高精度保真。
 - 测试要求输入正确、可完成超分、输出尺寸/内容正确；**不要求输出保持16bit**。输出实际位深记录在结果中。
 

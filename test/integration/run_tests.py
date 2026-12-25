@@ -14,7 +14,7 @@ import time
 import traceback
 from uuid import uuid4
 
-FORMATS = ('png', 'jpg', 'webp', 'bmp', 'apng', 'jxl')
+FORMATS = ('png', 'jpg', 'webp', 'bmp', 'apng', 'jxl', 'avif')
 BASE_MODEL = 'MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X'
 
 
@@ -40,26 +40,37 @@ def model_files(root, name, model_list=None):
     return [Path(root) / base.split('_', 1)[0].lower() / (base + ext) for ext in ('.param', '.bin')]
 
 
-def make_cases(suite, names):
+def make_cases(suite, names, has_avif_encode=False):
     cases = []
+    if suite in ('all', 'codec'):
+        import codec_cases
+        cases += codec_cases.make_codec_cases()
     if suite in ('all', 'convert'):
-        src_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng', 'gif')
-        dst_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng')
+        src_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng', 'gif', 'avif')
+        dst_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng') + (('avif',) if has_avif_encode else ())
         cases += [dict(name='convert_{}_to_{}'.format(src, dst), suite='convert', format=src, target=dst)
                   for src in src_formats for dst in dst_formats]
         cases += [dict(name='convert_animation_{}_to_{}'.format(src, dst), suite='convert',
                        format=src, target=dst, animation=True)
-                  for src in ('gif', 'apng') for dst in ('jpg', 'png', 'bmp', 'webp', 'apng')]
+                  for src in ('gif', 'apng', 'avif') for dst in ('jpg', 'png', 'bmp', 'webp', 'apng')]
         cases.append(dict(name='convert_animation_gif_to_jxl', suite='convert',
                           format='gif', target='jxl', animation=True))
+        cases.append(dict(name='convert_animation_avif_to_jxl', suite='convert',
+                          format='avif', target='jxl', animation=True))
+        if has_avif_encode:
+            cases.append(dict(name='convert_animation_gif_to_avif', suite='convert',
+                              format='gif', target='avif', animation=True))
+            cases.append(dict(name='convert_animation_avif_to_avif', suite='convert',
+                              format='avif', target='avif', animation=True))
     if suite in ('all', 'formats'):
         cases += [dict(name='format_' + fmt, suite='formats', format=fmt, model=BASE_MODEL) for fmt in FORMATS]
+        cases.append(dict(name='format_avif_animated', suite='formats', format='avif', animation=True, model=BASE_MODEL))
     if suite in ('all', 'bitdepth'):
         import fixtures
         cases += [dict(name='depth_' + v['format'] + '_' + v['variant'], suite='bitdepth', model=BASE_MODEL, **v)
                   for v in fixtures.bitdepth_variants()]
     if suite in ('all', 'orientation'):
-        for fmt in ('png', 'jpg', 'webp', 'jxl'):
+        for fmt in ('png', 'jpg', 'webp', 'jxl', 'avif'):
             for orientation in range(1, 9):
                 for auto in (True, False):
                     cases.append(dict(name='orientation_{}_{}_{}'.format(fmt, orientation, 'on' if auto else 'off'),
@@ -74,6 +85,10 @@ def make_cases(suite, names):
 
 
 def worker(case, options, directory):
+    if case['suite'] == 'codec':
+        import codec_cases
+        codec_cases.run_codec_case(case, directory)
+        return
     import fixtures
     from PIL import Image
     from sr_vulkan import sr_vulkan as sr
@@ -93,6 +108,8 @@ def worker(case, options, directory):
         if res is None:
             raise AssertionError('convert returned None: ' + sr.getLastError())
         assert isinstance(res, dict), 'convert returned non-dict: {!r}'.format(type(res).__name__)
+        assert res.get('errorCode', 'ok') == 'ok', 'convert errorCode={!r}: {}'.format(
+            res.get('errorCode'), res.get('error'))
         output = res.get('data')
         err_msg = res.get('error') or (sr.getLastError() if hasattr(sr, 'getLastError') else '')
         assert isinstance(output, bytes) and output, 'convert returned empty or invalid bytes: ' + err_msg
@@ -144,8 +161,22 @@ def worker(case, options, directory):
             assert sr.setAutoTransform(case['auto']) == 0
         print('extension={} device={} threads={} GPUs={}'.format(sr.__file__, device, threads, infos), flush=True)
         data = (directory / prepared['input']).read_bytes()
-        expected = case['format'] if case['suite'] == 'formats' else 'png'
-        fmt_option = ('apng' if expected == 'apng' else '') if case['suite'] == 'formats' else 'png'
+        has_avif_encode = bool(getattr(sr, 'HAS_AVIF_ENCODE', False))
+        if case['suite'] == 'formats':
+            if case['format'] == 'avif' and not has_avif_encode:
+                expected = 'webp'
+                fmt_option = ''
+                # Verify explicit format='avif' returns structured unsupported error when encoder disabled.
+                unsup = sr.process(data, getattr(sr, case['model']), scale=2, format='avif')
+                assert isinstance(unsup, dict) and unsup.get('data') is None and unsup.get('errorCode') == 'unsupported', (
+                    'Expected unsupported error for explicit avif encode when disabled: {!r}'.format(unsup)
+                )
+            else:
+                expected = case['format']
+                fmt_option = 'apng' if expected == 'apng' else ''
+        else:
+            expected = 'png'
+            fmt_option = 'png'
         res = sr.process(data, getattr(sr, case['model']), scale=2, format=fmt_option)
         if isinstance(res, dict):
             logged_res = {k: ('<bytes:{}>'.format(len(v)) if isinstance(v, (bytes, bytearray, memoryview)) else v)
@@ -161,6 +192,7 @@ def worker(case, options, directory):
         (directory / ('output.' + expected)).write_bytes(output)
         assert fmt.lower() in ({'jpg', 'jpeg'} if expected == 'jpg' else {expected}), 'Wrong returned format: ' + fmt
         metrics = []
+        check_ori = prepared.get('check_orientation', True)
         with Image.open(io.BytesIO(output)) as image:
             container = {'jpg': 'JPEG', 'apng': 'PNG'}.get(expected, expected.upper())
             assert image.format == container, 'Wrong output container'
@@ -173,7 +205,7 @@ def worker(case, options, directory):
                 pixels = image.convert('RGB')
                 pixels.save(directory / ('output_{}.png'.format(index)))
                 with Image.open(directory / reference) as target:
-                    metrics.append(fixtures.assert_reference(pixels, target))
+                    metrics.append(fixtures.assert_reference(pixels, target, check_orientation=check_ori))
         details = dict(native_tick=tick, device=device, threads=threads, metrics=metrics,
                        output_format=expected, output_size=list(pixels.size))
         # PNG IHDR/BMP DIB describe the real output bit depth, not Pillow mode.
@@ -235,7 +267,7 @@ def main():
         print('Do not disable assertions with -O/PYTHONOPTIMIZE.', file=sys.stderr)
         return 1
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite', choices=('all', 'convert', 'formats', 'bitdepth', 'orientation', 'models'), default='all')
+    parser.add_argument('--suite', choices=('all', 'codec', 'convert', 'formats', 'bitdepth', 'orientation', 'models'), default='all')
     parser.add_argument('--source', default=str(Path(__file__).resolve().parent.parent / '0.jpg'))
     parser.add_argument('--models', help='Model root directory (defaults to auto-detected repo/test models/)')
     parser.add_argument('--device', choices=('auto', 'cpu', 'gpu'), default='auto')
@@ -279,12 +311,19 @@ def main():
             base = ImageOps.exif_transpose(original).convert('RGB')
             base.resize((96, max(1, round(base.height * 96 / base.width))), Image.Resampling.LANCZOS).save(root / 'base.png')
         import fixtures
+        from sr_vulkan import sr_vulkan as sr
+        environment['extension'] = sr.__file__
+        environment['extension_sha256'] = hashlib.sha256(Path(sr.__file__).read_bytes()).hexdigest()
+        environment['version'] = sr.getVersion() if hasattr(sr, 'getVersion') else ''
+        environment['has_auto_transform'] = hasattr(sr, 'setAutoTransform')
+        has_avif_encode = bool(getattr(sr, 'HAS_AVIF_ENCODE', False))
+        environment['has_avif_encode'] = has_avif_encode
         # Model enumeration is pure Python; do not initialize native in parent.
         names = []
         if options.suite in ('all', 'models'):
             from sr_vulkan import enum
             names = enum.AllModelNames
-        cases = make_cases(options.suite, names)
+        cases = make_cases(options.suite, names, has_avif_encode=has_avif_encode)
         for case in cases:
             results.append(dict(name=case['name'], suite=case['suite'], directory=case['name'], status='pending',
                                 seconds=0, error='', case=case))
@@ -294,17 +333,16 @@ def main():
             directory = root / case['name']
             directory.mkdir()
             try:
-                prepare = fixtures.prepare_convert if case['suite'] == 'convert' else fixtures.prepare
-                metadata = prepare(case, source, directory)
+                if case['suite'] == 'codec':
+                    metadata = {'codec_test': case['codec_test']}
+                else:
+                    prepare = fixtures.prepare_convert if case['suite'] == 'convert' else fixtures.prepare
+                    metadata = prepare(case, source, directory)
                 (directory / 'prepared.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
                 entry['metadata'] = metadata
                 runnable.append(case)
             except Exception:
                 entry.update(status='failed', error='Fixture preparation failed:\n' + traceback.format_exc())
-        from sr_vulkan import sr_vulkan as sr
-        environment['extension'] = sr.__file__
-        environment['extension_sha256'] = hashlib.sha256(Path(sr.__file__).read_bytes()).hexdigest()
-        environment['has_auto_transform'] = hasattr(sr, 'setAutoTransform')
         by_name = {entry['name']: entry for entry in results}
 
         last_report = time.monotonic()
