@@ -1,6 +1,6 @@
 # sr-vulkan
 
-简体中文 | [English](./README_EN.md)
+简体中文 | [English](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/README_EN.md)
 
 基于 [ncnn](https://github.com/Tencent/ncnn)（Vulkan GPU & CPU）的跨平台图像/视频超分辨率与多格式编解码 Python C 扩展库，整合了以下四大引擎：
 - [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)

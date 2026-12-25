@@ -1,6 +1,6 @@
 # sr-vulkan
 
-[简体中文](./README.md) | English
+[简体中文](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/README.md) | English
 
 A cross-platform Python C extension for image/video super-resolution and multi-format image conversion powered by [ncnn](https://github.com/Tencent/ncnn) (Vulkan GPU & CPU), integrating four engines:
 - [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)
