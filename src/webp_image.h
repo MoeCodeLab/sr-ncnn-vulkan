@@ -80,7 +80,7 @@ static inline void webp_attach_icc(uint8_t** data, size_t* size, const std::vect
     WebPMuxDelete(mux);
 }
 
-static bool load_webp_ani_impl(Task& v, bool has_alpha)
+static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation)
 {
     bool ok = false;
     uint32_t frame_index = 0;
@@ -106,12 +106,27 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha)
         goto End;
     }
 
-    if (anim_info.canvas_width == 0 || anim_info.canvas_height == 0 ||
-        anim_info.canvas_width > static_cast<uint32_t>(INT_MAX) ||
-        anim_info.canvas_height > static_cast<uint32_t>(INT_MAX))
+    if (!sr_check_decode_dims(anim_info.canvas_width, anim_info.canvas_height, v.err, v.err_code))
     {
         goto End;
     }
+
+    if (!v.first_frame_only)
+    {
+        uint64_t total_frames = anim_info.frame_count > 0 ? anim_info.frame_count : 1u;
+        uint64_t frame_bytes = static_cast<uint64_t>(anim_info.canvas_width) *
+                               static_cast<uint64_t>(anim_info.canvas_height) *
+                               static_cast<uint64_t>(out_channels);
+        if (total_frames > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
+        {
+            v.err = "animated webp decoded frames exceed memory limit";
+            v.err_code = "oom";
+            goto End;
+        }
+    }
+
+    v.isAnimated = (anim_info.frame_count > 1);
+    v.loop_count = (anim_info.frame_count <= 1) ? 1 : static_cast<int>(anim_info.loop_count);
 
     while (WebPAnimDecoderHasMoreFrames(dec))
     {
@@ -136,6 +151,8 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha)
         if (inimage->empty())
         {
             delete inimage;
+            v.err = "out of memory allocating webp frame";
+            v.err_code = "oom";
             goto End;
         }
 
@@ -158,11 +175,39 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha)
             }
         }
 
+        if (orientation != 1)
+        {
+            int out_w = inimage->w;
+            int out_h = inimage->h;
+            uint8_t* rotated = apply_orientation(static_cast<const uint8_t*>(inimage->data), out_w, out_h, out_channels, orientation);
+            if (rotated != nullptr)
+            {
+                ncnn::Mat* rotated_mat = new ncnn::Mat();
+                rotated_mat->create(out_w, out_h, static_cast<size_t>(out_channels), out_channels);
+                if (rotated_mat->empty())
+                {
+                    free(rotated);
+                    delete rotated_mat;
+                    delete inimage;
+                    v.err = "out of memory rotating webp frame";
+                    v.err_code = "oom";
+                    goto End;
+                }
+                std::memcpy(rotated_mat->data, rotated,
+                            static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * static_cast<size_t>(out_channels));
+                free(rotated);
+                delete inimage;
+                inimage = rotated_mat;
+            }
+        }
+
         v.inImage.push_back(inimage);
         v.inFrame.push_back(duration);
 
         ++frame_index;
         prev_frame_timestamp = timestamp;
+        if (v.first_frame_only)
+            break;
     }
 
     if (frame_index == 0)
@@ -196,11 +241,22 @@ bool load_webp_ani(Task& v)
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
     std::vector<uint8_t> icc;
     webp_extract_icc(demux, flags, icc);
+    int orientation = 1;
+    if (v.auto_transfom && (flags & EXIF_FLAG))
+    {
+        WebPChunkIterator chunk_iter;
+        if (WebPDemuxGetChunk(demux, "EXIF", 1, &chunk_iter))
+        {
+            orientation = get_exif_orientation(chunk_iter.chunk.bytes, chunk_iter.chunk.size);
+            WebPDemuxReleaseChunkIterator(&chunk_iter);
+        }
+    }
     WebPDemuxDelete(demux);
-    if (!load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0))
+    if (!load_webp_ani_impl(v, (flags & ALPHA_FLAG) != 0, orientation))
         return false;
     v.iccProfile.swap(icc);
     v.bitDepth = 8;
+    v.inBitDepth = 8;
     return true;
 }
 
@@ -217,21 +273,6 @@ bool load_webp(Task& v)
     uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
     std::vector<uint8_t> icc;
     webp_extract_icc(demux, flags, icc);
-    if (flags & ANIMATION_FLAG)
-    {
-        bool has_alpha = (flags & ALPHA_FLAG) != 0;
-        WebPDemuxDelete(demux);
-        if (!load_webp_ani_impl(v, has_alpha))
-            return false;
-        v.iccProfile.swap(icc);
-        v.bitDepth = 8;
-        return true;
-    }
-
-    uint32_t canvas_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
-    uint32_t canvas_h = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
-    int channels = (flags & ALPHA_FLAG) ? 4 : 3;
-
     int orientation = 1;
     if (v.auto_transfom && (flags & EXIF_FLAG))
     {
@@ -242,11 +283,24 @@ bool load_webp(Task& v)
             WebPDemuxReleaseChunkIterator(&chunk_iter);
         }
     }
+    if (flags & ANIMATION_FLAG)
+    {
+        bool has_alpha = (flags & ALPHA_FLAG) != 0;
+        WebPDemuxDelete(demux);
+        if (!load_webp_ani_impl(v, has_alpha, orientation))
+            return false;
+        v.iccProfile.swap(icc);
+        v.bitDepth = 8;
+        v.inBitDepth = 8;
+        return true;
+    }
+
+    uint32_t canvas_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
+    uint32_t canvas_h = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
+    int channels = (flags & ALPHA_FLAG) ? 4 : 3;
     WebPDemuxDelete(demux);
 
-    if (canvas_w == 0 || canvas_h == 0 ||
-        canvas_w > static_cast<uint32_t>(INT_MAX) ||
-        canvas_h > static_cast<uint32_t>(INT_MAX))
+    if (!sr_check_decode_dims(canvas_w, canvas_h, v.err, v.err_code))
     {
         return false;
     }
@@ -311,6 +365,9 @@ bool load_webp(Task& v)
 
     v.iccProfile.swap(icc);
     v.bitDepth = 8;
+    v.inBitDepth = 8;
+    v.isAnimated = false;
+    v.loop_count = 1;
     v.inImage.push_back(inimage);
     v.inFrame.push_back(100);
     if (v.save_format.length() == 0) v.save_format = "webp";
@@ -399,7 +456,7 @@ bool webp_save_ani(Task& v)
     if (!WebPAnimEncoderOptionsInit(&anim_options))
         return false;
     anim_options.anim_params.bgcolor = 0;
-    anim_options.anim_params.loop_count = 0;
+    anim_options.anim_params.loop_count = (v.loop_count >= 0 && v.loop_count <= 65535) ? v.loop_count : 0;
 
     WebPAnimEncoder* enc = WebPAnimEncoderNew(canvas_w, canvas_h, &anim_options);
     if (!enc)

@@ -11,7 +11,7 @@ IsMacosBuildUniversal2 = False
 this_directory = os.path.abspath(os.path.dirname(__file__))
 with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
     long_description = f.read()
-Version = "3.1.0"
+Version = "3.2.0"
 
 Plat = sys.platform
 
@@ -58,6 +58,7 @@ class BuildExt(build_ext):
         ]
         if Plat == "darwin":
             cmake_args += [
+                "-DUSE_STATIC_MOLTENVK=ON",
                 "-DOpenMP_C_FLAGS=\"-Xclang -fopenmp\"",
                 "-DOpenMP_CXX_FLAGS=\"-Xclang -fopenmp\"",
                 "-DOpenMP_C_LIB_NAMES=libomp",

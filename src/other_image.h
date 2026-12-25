@@ -24,6 +24,7 @@
 #include "png_image.h"
 #include "jpeg_image.h"
 #include "jxl_image.h"
+#include "avif_image.h"
 #include "common_image.h"
 
 static constexpr unsigned long SR_MAX_RESIZE_DIM = 65536UL;
@@ -46,7 +47,7 @@ static bool check_to_resize(Task& v)
                 static_cast<uint64_t>(v.toW) * static_cast<uint64_t>(v.toH) * static_cast<uint64_t>(inimage->elemsize) > SR_MAX_RESIZE_BYTES)
             {
                 v.err = "target resize dimensions exceed maximum supported limit";
-                v.err_code = "invalid_params";
+                v.err_code = "invalid_arg";
                 return false;
             }
             ncnn::Mat* new_mat = new ncnn::Mat();
@@ -216,31 +217,106 @@ bool stbi_xload(Task &v)
     void* pixeldata = 0;
     if (stbi__gif_test(&s))
     {
-        pixeldata = stbi__load_gif_main(&s, &delays, &x, &y, &frames, &c, 4);
-        if (!pixeldata || x <= 0 || y <= 0 || frames <= 0)
+        int gif_w = 0, gif_h = 0, gif_frames = 0, gif_loop = 1;
+        bool gif_alpha = false;
+        if (sr_gif_scan_info(static_cast<const uint8_t*>(v.fileDate), static_cast<size_t>(v.fileSize),
+                             gif_w, gif_h, gif_frames, gif_loop, gif_alpha))
         {
-            ok = false;
-            goto End;
-        }
-        format = "gif";
-        size_t totalSize = static_cast<size_t>(x) * static_cast<size_t>(y) * 4;
-        for (int i = 0; i < frames; i++)
-        {
-            ncnn::Mat* inimage = new ncnn::Mat();
-            inimage->create(x, y, (size_t)4, 4);
-            if (inimage->empty())
+            if (!sr_check_decode_dims(static_cast<uint64_t>(gif_w), static_cast<uint64_t>(gif_h), v.err, v.err_code))
             {
-                delete inimage;
-                v.clear_in_image();
-                v.inFrame.clear();
                 ok = false;
                 goto End;
             }
-            size_t blockOffset = totalSize * static_cast<size_t>(i);
-            std::memcpy(inimage->data, static_cast<const unsigned char*>(pixeldata) + blockOffset, totalSize);
-            int duration = delays ? delays[i] : 100;
+            if (!v.first_frame_only && gif_frames > 0)
+            {
+                uint64_t frame_bytes = static_cast<uint64_t>(gif_w) * static_cast<uint64_t>(gif_h) * 4ULL;
+                if (static_cast<uint64_t>(gif_frames) > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
+                {
+                    v.err = "animated gif decoded frames exceed memory limit";
+                    v.err_code = "oom";
+                    ok = false;
+                    goto End;
+                }
+            }
+        }
+
+        format = "gif";
+        v.isAnimated = (gif_frames > 1);
+        v.loop_count = gif_loop;
+
+        if (v.first_frame_only)
+        {
+            stbi__gif g;
+            std::memset(&g, 0, sizeof(g));
+            stbi_uc* u = stbi__gif_load_next(&s, &g, &c, 4, 0);
+            if (u == reinterpret_cast<stbi_uc*>(&s))
+                u = 0;
+            if (!u || g.w <= 0 || g.h <= 0)
+            {
+                if (g.out) STBI_FREE(g.out);
+                if (g.history) STBI_FREE(g.history);
+                if (g.background) STBI_FREE(g.background);
+                ok = false;
+                goto End;
+            }
+            if (!sr_check_decode_dims(static_cast<uint64_t>(g.w), static_cast<uint64_t>(g.h), v.err, v.err_code))
+            {
+                if (g.out) STBI_FREE(g.out);
+                if (g.history) STBI_FREE(g.history);
+                if (g.background) STBI_FREE(g.background);
+                ok = false;
+                goto End;
+            }
+            ncnn::Mat* inimage = new ncnn::Mat();
+            inimage->create(g.w, g.h, (size_t)4, 4);
+            if (inimage->empty())
+            {
+                delete inimage;
+                if (g.out) STBI_FREE(g.out);
+                if (g.history) STBI_FREE(g.history);
+                if (g.background) STBI_FREE(g.background);
+                v.err = "out of memory allocating gif frame";
+                v.err_code = "oom";
+                ok = false;
+                goto End;
+            }
+            std::memcpy(inimage->data, u, static_cast<size_t>(g.w) * static_cast<size_t>(g.h) * 4u);
             v.inImage.push_back(inimage);
-            v.inFrame.push_back(duration);
+            v.inFrame.push_back(g.delay > 0 ? g.delay : 0);
+            if (g.out) STBI_FREE(g.out);
+            if (g.history) STBI_FREE(g.history);
+            if (g.background) STBI_FREE(g.background);
+        }
+        else
+        {
+            pixeldata = stbi__load_gif_main(&s, &delays, &x, &y, &frames, &c, 4);
+            if (!pixeldata || x <= 0 || y <= 0 || frames <= 0)
+            {
+                ok = false;
+                goto End;
+            }
+            v.isAnimated = (frames > 1);
+            size_t totalSize = static_cast<size_t>(x) * static_cast<size_t>(y) * 4;
+            for (int i = 0; i < frames; i++)
+            {
+                ncnn::Mat* inimage = new ncnn::Mat();
+                inimage->create(x, y, (size_t)4, 4);
+                if (inimage->empty())
+                {
+                    delete inimage;
+                    v.clear_in_image();
+                    v.inFrame.clear();
+                    v.err = "out of memory allocating gif frame";
+                    v.err_code = "oom";
+                    ok = false;
+                    goto End;
+                }
+                size_t blockOffset = totalSize * static_cast<size_t>(i);
+                std::memcpy(inimage->data, static_cast<const unsigned char*>(pixeldata) + blockOffset, totalSize);
+                int duration = delays ? delays[i] : 100;
+                v.inImage.push_back(inimage);
+                v.inFrame.push_back(duration);
+            }
         }
     }
     else
@@ -251,10 +327,22 @@ bool stbi_xload(Task &v)
         ri.channel_order = STBI_ORDER_RGB;
         ri.num_channels = 0;
 
+        int info_x = 0, info_y = 0, info_c = 0;
+        if (stbi_info_from_memory(static_cast<const stbi_uc*>(v.fileDate), v.fileSize, &info_x, &info_y, &info_c))
+        {
+            if (!sr_check_decode_dims(static_cast<uint64_t>(info_x), static_cast<uint64_t>(info_y), v.err, v.err_code))
+            {
+                ok = false;
+                goto End;
+            }
+        }
+
         if (stbi__jpeg_test(&s)) { pixeldata = stbi__jpeg_load(&s, &x, &y, &c, req_comp, &ri); format = "jpg"; }
         else if (stbi__png_test(&s)) { pixeldata = stbi__png_load(&s, &x, &y, &c, req_comp, &ri); format = "png"; }
         else if (stbi__bmp_test(&s)) { pixeldata = stbi__bmp_load(&s, &x, &y, &c, req_comp, &ri); format = "bmp"; }
         if (!pixeldata || x <= 0 || y <= 0 || c <= 0) { ok = false; goto End; }
+        v.isAnimated = false;
+        v.loop_count = 1;
         if (ri.bits_per_channel != 8)
         {
             STBI_ASSERT(ri.bits_per_channel == 16);
@@ -295,6 +383,8 @@ bool stbi_xload(Task &v)
 End:
     if (ok)
     {
+        v.bitDepth = 8;
+        v.inBitDepth = 8;
         if (v.save_format.length() == 0) v.save_format = format;
         if (!v.save_format.compare("gif")) v.save_format = "webp";
         v.load_format = format;
@@ -315,33 +405,35 @@ End:
 
 bool to_load(Task& v)
 {
-
-    bool isSuc=true;
-    isSuc = load_webp(v);
-    if (!isSuc)
+    bool isSuc = load_webp(v);
+    if (!isSuc && v.err_code != "oom")
     {
         isSuc = load_apng(v);
     }
-    if (!isSuc)
+    if (!isSuc && v.err_code != "oom")
     {
         isSuc = load_jpeg(v);
     }
-    if (!isSuc)
+    if (!isSuc && v.err_code != "oom")
     {
         isSuc = load_spng(v);
     }
-    if (!isSuc)
+    if (!isSuc && v.err_code != "oom")
     {
         isSuc = load_png(v);
     }
-    if (!isSuc)
+    if (!isSuc && v.err_code != "oom")
     {
         isSuc = load_jxl(v);
     }
-    if(!isSuc)
+    if (!isSuc && v.err_code != "oom")
+    {
+        isSuc = load_avif(v);
+    }
+    if (!isSuc && v.err_code != "oom")
     {
         isSuc = stbi_xload(v);
-        if (!isSuc && v.err.empty()) 
+        if (!isSuc && v.err.empty())
         {
             const char* err = stbi_failure_reason();
             if (err && err[0] != '\0')

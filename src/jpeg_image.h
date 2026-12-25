@@ -57,10 +57,12 @@ struct jpeg_decode_out
     int orientation;
     unsigned char* icc_data;
     size_t icc_len;
+    bool oom;
 };
 
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or inlined destructors.
 SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int len, bool auto_transfom,
+                                             uint64_t max_pixels,
                                              jpeg_alloc_fn alloc_fn, void* alloc_ctx,
                                              jpeg_decode_out* out)
 {
@@ -126,6 +128,20 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
         }
     }
 
+    if (cinfo.image_width == 0 || cinfo.image_height == 0)
+    {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    if (static_cast<uint64_t>(cinfo.image_width) > SR_MAX_DECODE_DIM ||
+        static_cast<uint64_t>(cinfo.image_height) > SR_MAX_DECODE_DIM ||
+        (max_pixels > 0 && static_cast<uint64_t>(cinfo.image_width) > max_pixels / static_cast<uint64_t>(cinfo.image_height)))
+    {
+        out->oom = true;
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
     cinfo.out_color_space = JCS_RGB;
     cinfo.output_components = 3;
     cinfo.data_precision = 8;
@@ -145,6 +161,7 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
     unsigned char* dst = alloc_fn(alloc_ctx, width, height);
     if (!dst)
     {
+        out->oom = true;
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
@@ -262,9 +279,9 @@ unsigned char* jpeg_load_memery(const unsigned char* buffer, int len, int* w, in
         return NULL;
 
     unsigned char* pixeldata = NULL;
-    jpeg_decode_out out = { 0, 0, 1, NULL, 0 };
+    jpeg_decode_out out = { 0, 0, 1, NULL, 0, false };
 
-    if (!jpeg_decompress_core(buffer, len, auto_transfom, &jpeg_alloc_malloc_cb, &pixeldata, &out))
+    if (!jpeg_decompress_core(buffer, len, auto_transfom, sr_get_max_decode_pixels(), &jpeg_alloc_malloc_cb, &pixeldata, &out))
     {
         if (out.icc_data)
             free(out.icc_data);
@@ -330,11 +347,16 @@ bool load_jpeg(Task& v)
         return false;
 
     ncnn::Mat* mat = nullptr;
-    jpeg_decode_out out = { 0, 0, 1, NULL, 0 };
+    jpeg_decode_out out = { 0, 0, 1, NULL, 0, false };
 
     if (!jpeg_decompress_core(static_cast<const unsigned char*>(v.fileDate), v.fileSize,
-                              v.auto_transfom, &jpeg_alloc_mat_cb, &mat, &out))
+                              v.auto_transfom, sr_get_max_decode_pixels(), &jpeg_alloc_mat_cb, &mat, &out))
     {
+        if (out.oom)
+        {
+            v.err = "image dimensions exceed maximum decode limit";
+            v.err_code = "oom";
+        }
         if (out.icc_data)
             free(out.icc_data);
         if (mat)
@@ -373,6 +395,9 @@ bool load_jpeg(Task& v)
         free(out.icc_data);
     }
     v.bitDepth = 8;
+    v.inBitDepth = 8;
+    v.isAnimated = false;
+    v.loop_count = 1;
 
     v.inImage.push_back(mat);
     v.inFrame.push_back(100);

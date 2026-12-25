@@ -1,5 +1,5 @@
 $LIB_NAME='sr-vulkan'
-$TAG_NAME='v3.1.0'
+$TAG_NAME='v3.2.0'
 $PACKAGE_PREFIX=($LIB_NAME + '-' + $TAG_NAME)
 $PACKAGENAME=($PACKAGE_PREFIX + '-windows')
 

@@ -13,3 +13,9 @@
 [submodule "src/libjxl"]
 	path = src/libjxl
 	url = https://github.com/libjxl/libjxl
+[submodule "src/libavif"]
+	path = src/libavif
+	url = https://github.com/AOMediaCodec/libavif.git
+[submodule "src/aom"]
+	path = src/aom
+	url = https://aomedia.googlesource.com/aom

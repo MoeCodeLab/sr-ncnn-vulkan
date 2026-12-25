@@ -52,6 +52,7 @@ static bool sr_compute_target_dims(int inW, int inH, float scale, unsigned long&
 
 static void sr_trim_frames_for_single_frame_format(Task& v)
 {
+    v.isAnimated = v.isAnimated || (v.inImage.size() > 1);
     if (sr_format_is_single_frame(v.save_format) && v.inImage.size() > 1)
     {
         ncnn::Mat* first = v.inImage.front();
@@ -61,7 +62,6 @@ static void sr_trim_frames_for_single_frame_format(Task& v)
         if (v.inFrame.size() > 1)
             v.inFrame.resize(1);
     }
-    v.isAnimated = (v.inImage.size() > 1);
 }
 
 static TaskQueue Todecode;
@@ -123,7 +123,7 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
                 v.clear_out_image();
                 v.clear_in_image();
                 v.err = dimErr;
-                v.err_code = "invalid_params";
+                v.err_code = "invalid_arg";
                 sr_set_error(v.err.c_str());
                 v.isSuc = false;
                 v.update_proc_ms(start);
@@ -148,7 +148,7 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = "target output scale requires too many inference passes";
-                    v.err_code = "invalid_params";
+                    v.err_code = "invalid_arg";
                     sr_set_error(v.err.c_str());
                     v.isSuc = false;
                     v.update_proc_ms(start);
@@ -177,7 +177,7 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
             v.clear_out_image();
             v.clear_in_image();
             v.err = "target output dimensions exceed maximum supported limit";
-            v.err_code = "invalid_params";
+            v.err_code = "invalid_arg";
             sr_set_error(v.err.c_str());
             v.isSuc = false;
             v.update_proc_ms(start);
@@ -349,7 +349,7 @@ static void* sr_decode(void* args)
                 {
                     v.clear_in_image();
                     v.err = dimErr;
-                    v.err_code = "invalid_params";
+                    v.err_code = "invalid_arg";
                     v.isSuc = false;
                     Tosave.put(v);
                 }
@@ -369,7 +369,8 @@ static void* sr_decode(void* args)
         {
             if (v.err.empty())
                 v.err = "decode picture error";
-            v.err_code = "io_error";
+            if (v.err_code.empty() || v.err_code == "ok")
+                v.err_code = "io_error";
             v.isSuc = false;
             Tosave.put(v);
         }
@@ -682,7 +683,8 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     {
         if (v.err.empty())
             v.err = "decode picture error";
-        v.err_code = "io_error";
+        if (v.err_code.empty() || v.err_code == "ok")
+            v.err_code = "io_error";
         v.isSuc = false;
         v.update_all_ms();
         sr_fill_task_result(v, result, true);
@@ -703,7 +705,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
         {
             v.clear_in_image();
             v.err = dimErr;
-            v.err_code = "invalid_params";
+            v.err_code = "invalid_arg";
             v.isSuc = false;
             v.update_all_ms();
             sr_fill_task_result(v, result, true);
@@ -838,7 +840,7 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
         {
             v.clear_in_image();
             v.err = dimErr;
-            v.err_code = "invalid_params";
+            v.err_code = "invalid_arg";
             v.isSuc = false;
             sr_fill_task_result(v, result, true);
             return 1;

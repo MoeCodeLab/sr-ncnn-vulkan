@@ -3,6 +3,8 @@ option(USE_SYSTEM_JPEG "build with system libjpeg" OFF)
 option(USE_SYSTEM_ZLIB "build with system zlib" OFF)
 option(USE_SYSTEM_PNG "build with system libpng" OFF)
 option(USE_SYSTEM_WEBP "build with system libwebp" OFF)
+option(USE_SYSTEM_AVIF "build with system libavif" OFF)
+option(SR_ENABLE_AVIF_ENCODE "enable AVIF encoding via libaom encoder" OFF)
 
 if(USE_SYSTEM_JPEG)
     find_package(JPEG)
@@ -331,4 +333,162 @@ if(NOT USE_SYSTEM_JXL)
     endif()
 endif()
 
-set(DEPS_CODEC_LIBRARIES ${WebP_LIBRARIES} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} ${ZLIB_LIBRARIES} ${JXL_LIBRARIES})
+if(USE_SYSTEM_AVIF)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(SYSTEM_AVIF QUIET libavif)
+    endif()
+    if(SYSTEM_AVIF_FOUND)
+        target_include_directories(sr-vulkan PRIVATE ${SYSTEM_AVIF_INCLUDE_DIRS})
+        target_link_directories(sr-vulkan PRIVATE ${SYSTEM_AVIF_LIBRARY_DIRS})
+        set(AVIF_LIBRARIES ${SYSTEM_AVIF_LIBRARIES})
+    else()
+        find_package(libavif QUIET)
+        if(TARGET avif)
+            set(AVIF_LIBRARIES avif)
+        else()
+            message(WARNING "libavif not found! USE_SYSTEM_AVIF will be turned off.")
+            set(USE_SYSTEM_AVIF OFF)
+        endif()
+    endif()
+endif()
+
+if(NOT USE_SYSTEM_AVIF)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/aom/CMakeLists.txt" OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libavif/CMakeLists.txt")
+        message(FATAL_ERROR "The aom/libavif submodules were not downloaded! Please update submodules with \"git submodule update --init --recursive\" and try again.")
+    endif()
+
+    include(ExternalProject)
+
+    set(_SR_DEPS_INCDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    if(NOT _SR_DEPS_INCDIR)
+        set(_SR_DEPS_INCDIR "include")
+    endif()
+    set(_SR_DEPS_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    if(NOT _SR_DEPS_LIBDIR)
+        set(_SR_DEPS_LIBDIR "lib")
+    endif()
+
+    find_program(SR_PERL_EXECUTABLE NAMES perl
+        HINTS
+            "C:/Program Files/Git/usr/bin"
+            "C:/Program Files (x86)/Git/usr/bin"
+            "C:/Strawberry/perl/bin"
+            "C:/Perl64/bin"
+    )
+    if(NOT SR_PERL_EXECUTABLE)
+        message(FATAL_ERROR "Perl is required to build libaom. Install Perl or Git for Windows.")
+    endif()
+
+    set(_SR_AOM_EXTRA_ARGS -DPERL_EXECUTABLE=${SR_PERL_EXECUTABLE})
+
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        if(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=arm64)
+        elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=x86_64 -DENABLE_NASM=ON)
+        endif()
+    elseif(WIN32 OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+        find_program(SR_NASM_EXECUTABLE NAMES nasm HINTS "C:/NASM" "C:/Program Files/NASM")
+        if(SR_NASM_EXECUTABLE)
+            list(APPEND _SR_AOM_EXTRA_ARGS -DENABLE_NASM=ON -DCMAKE_ASM_NASM_COMPILER=${SR_NASM_EXECUTABLE})
+        else()
+            list(APPEND _SR_AOM_EXTRA_ARGS -DENABLE_NASM=ON)
+        endif()
+    endif()
+
+    if(SR_ENABLE_AVIF_ENCODE)
+        set(_SR_AOM_ENABLE_ENCODER 1)
+        set(_SR_AVIF_ENABLE_ENCODE ON)
+        set(_SR_AVIF_SHARPYUV SYSTEM)
+    else()
+        set(_SR_AOM_ENABLE_ENCODER 0)
+        set(_SR_AVIF_ENABLE_ENCODE OFF)
+        set(_SR_AVIF_SHARPYUV OFF)
+    endif()
+
+    ExternalProject_Add(deps-aom
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aom"
+        BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/aom"
+        INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
+        CMAKE_ARGS
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_LIBDIR=${_SR_DEPS_LIBDIR}
+            -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DBUILD_SHARED_LIBS=OFF
+            -DENABLE_DOCS=0
+            -DENABLE_EXAMPLES=0
+            -DENABLE_TESTS=0
+            -DENABLE_TESTDATA=0
+            -DENABLE_TOOLS=0
+            -DCONFIG_AV1_DECODER=1
+            -DCONFIG_AV1_ENCODER=${_SR_AOM_ENABLE_ENCODER}
+            -DCONFIG_AV1_HIGHBITDEPTH=1
+            -DCONFIG_ACCOUNTING=0
+            -DCONFIG_INSPECTION=0
+            -DCONFIG_MULTITHREAD=1
+            -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
+            -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
+            ${_SR_AOM_EXTRA_ARGS}
+            ${DEPS_PIC_CMAKE_ARGS}
+        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+        INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+    )
+
+    if(WIN32)
+        set(_SR_AOM_STATIC_LIB "<INSTALL_DIR>/${_SR_DEPS_LIBDIR}/aom.lib")
+    else()
+        set(_SR_AOM_STATIC_LIB "<INSTALL_DIR>/${_SR_DEPS_LIBDIR}/libaom.a")
+    endif()
+
+    ExternalProject_Add(deps-libavif
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libavif"
+        BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libavif"
+        INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
+        CMAKE_ARGS
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_LIBDIR=${_SR_DEPS_LIBDIR}
+            -DCMAKE_PREFIX_PATH=<INSTALL_DIR>
+            -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DBUILD_SHARED_LIBS=OFF
+            -DAVIF_CODEC_AOM=SYSTEM
+            -DAVIF_CODEC_AOM_DECODE=ON
+            -DAVIF_CODEC_AOM_ENCODE=${_SR_AVIF_ENABLE_ENCODE}
+            -DAOM_INCLUDE_DIR=<INSTALL_DIR>/${_SR_DEPS_INCDIR}
+            -DAOM_LIBRARY=${_SR_AOM_STATIC_LIB}
+            -DAVIF_LIBYUV=OFF
+            -DAVIF_LIBSHARPYUV=${_SR_AVIF_SHARPYUV}
+            -DAVIF_BUILD_APPS=OFF
+            -DAVIF_BUILD_TESTS=OFF
+            -DAVIF_BUILD_EXAMPLES=OFF
+            -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
+            -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
+            ${DEPS_PIC_CMAKE_ARGS}
+        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+        INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+    )
+
+    add_dependencies(deps-libavif deps-aom)
+    if(SR_ENABLE_AVIF_ENCODE AND NOT USE_SYSTEM_WEBP)
+        add_dependencies(deps-libavif deps-libwebp)
+    endif()
+    add_dependencies(sr-vulkan deps-libavif)
+
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${_SR_DEPS_INCDIR}")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${_SR_DEPS_LIBDIR}")
+    # Order matters on GNU ld: avif must appear before aom
+    set(AVIF_LIBRARIES avif aom)
+endif()
+
+target_compile_definitions(sr-vulkan PRIVATE SR_ENABLE_AVIF=1)
+if(SR_ENABLE_AVIF_ENCODE)
+    target_compile_definitions(sr-vulkan PRIVATE SR_ENABLE_AVIF_ENCODE=1)
+endif()
+
+set(DEPS_CODEC_LIBRARIES ${AVIF_LIBRARIES} ${WebP_LIBRARIES} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} ${ZLIB_LIBRARIES} ${JXL_LIBRARIES})

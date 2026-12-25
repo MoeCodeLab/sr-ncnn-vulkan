@@ -49,6 +49,33 @@ enum SrError {
     NotSupport = -30
 };
 
+static constexpr uint64_t SR_DEFAULT_MAX_DECODE_PIXELS = 256ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t SR_MAX_DECODE_DIM = 65536ULL;
+static constexpr uint64_t SR_MAX_BATCH_DECODE_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+int sr_set_max_decode_pixels(uint64_t maxPixels);
+uint64_t sr_get_max_decode_pixels();
+
+static inline bool sr_check_decode_dims(uint64_t w, uint64_t h, std::string& err, std::string& errCode)
+{
+    if (w == 0 || h == 0)
+    {
+        err = "invalid image dimensions";
+        errCode = "io_error";
+        return false;
+    }
+    const uint64_t maxPixels = sr_get_max_decode_pixels();
+    if (w > SR_MAX_DECODE_DIM || h > SR_MAX_DECODE_DIM ||
+        w > static_cast<uint64_t>(INT_MAX) || h > static_cast<uint64_t>(INT_MAX) ||
+        (maxPixels > 0 && w > maxPixels / h))
+    {
+        err = "image dimensions exceed maximum decode limit";
+        errCode = "oom";
+        return false;
+    }
+    return true;
+}
+
 class Task
 {
 public:
@@ -77,6 +104,9 @@ public:
     int webp_quality = 100;
     bool auto_transfom = true;
     int bitDepth = 8;
+    int inBitDepth = 8;
+    int loop_count = 0;
+    bool first_frame_only = false;
     std::vector<uint8_t> iccProfile;
 
     double decode_tick = 0;
@@ -313,11 +343,32 @@ struct SrDecodeRawResult
     int width = 0;
     int height = 0;
     int channels = 0;
+    std::string pixelFormat;
     int origWidth = 0;
     int origHeight = 0;
     int bitDepth = 0;
     std::string format;
+    bool isAnimated = false;
     std::string err;
+    std::string errorCode = "ok";
+    bool isSuc = false;
+};
+
+struct SrProbeResult
+{
+    std::string format;
+    int width = 0;
+    int height = 0;
+    int origWidth = 0;
+    int origHeight = 0;
+    bool isAnimated = false;
+    int frameCount = 0;
+    bool hasAlpha = false;
+    int bitDepth = 0;
+    int loopCount = 0;
+    int orientation = 1;
+    std::string err;
+    std::string errorCode = "ok";
     bool isSuc = false;
 };
 
@@ -327,7 +378,8 @@ int sr_getData2(SrTaskResult& result, unsigned int timeout = 10);
 int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
 int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
 int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride = -1);
-int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result);
+int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result, int maxWidth = 0, int maxHeight = 0, const char* pixelFormat = "auto");
+int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOverride, SrProbeResult& result);
 SrLifecycleState sr_get_lifecycle_state();
 bool sr_is_init();
 bool sr_is_init_set();

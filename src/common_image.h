@@ -215,4 +215,198 @@ static uint8_t* apply_orientation(const uint8_t* src, int& w, int& h, int bytesP
     return dst;
 }
 
+static inline uint32_t sr_read_be32(const uint8_t* p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+static inline uint16_t sr_read_le16(const uint8_t* p)
+{
+    return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8));
+}
+
+static int sr_png_find_exif_orientation(const uint8_t* data, size_t len)
+{
+    if (!data || len < 8)
+        return 1;
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    if (std::memcmp(data, sig, 8) != 0)
+        return 1;
+    size_t pos = 8;
+    while (pos + 12 <= len)
+    {
+        uint32_t chunk_len = sr_read_be32(data + pos);
+        const uint8_t* ctype = data + pos + 4;
+        if (chunk_len > len - pos - 12)
+            break;
+        if (std::memcmp(ctype, "eXIf", 4) == 0)
+        {
+            return get_exif_orientation(data + pos + 8, chunk_len);
+        }
+        if (std::memcmp(ctype, "IEND", 4) == 0)
+            break;
+        pos += 12 + static_cast<size_t>(chunk_len);
+    }
+    return 1;
+}
+
+static bool sr_png_scan_actl(const uint8_t* data, size_t len, uint32_t& num_frames, uint32_t& num_plays, bool& first_hidden)
+{
+    num_frames = 1;
+    num_plays = 0;
+    first_hidden = false;
+    if (!data || len < 8)
+        return false;
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    if (std::memcmp(data, sig, 8) != 0)
+        return false;
+    bool has_actl = false;
+    bool seen_fctl = false;
+    size_t pos = 8;
+    while (pos + 12 <= len)
+    {
+        uint32_t chunk_len = sr_read_be32(data + pos);
+        const uint8_t* ctype = data + pos + 4;
+        if (chunk_len > len - pos - 12)
+            break;
+        if (std::memcmp(ctype, "acTL", 4) == 0 && chunk_len >= 8)
+        {
+            num_frames = sr_read_be32(data + pos + 8);
+            num_plays = sr_read_be32(data + pos + 12);
+            has_actl = true;
+        }
+        else if (std::memcmp(ctype, "fcTL", 4) == 0)
+        {
+            seen_fctl = true;
+        }
+        else if (std::memcmp(ctype, "IDAT", 4) == 0 || std::memcmp(ctype, "IEND", 4) == 0)
+        {
+            break;
+        }
+        pos += 12 + static_cast<size_t>(chunk_len);
+    }
+    if (has_actl)
+        first_hidden = !seen_fctl;
+    return has_actl;
+}
+
+static bool sr_gif_scan_info(const uint8_t* data, size_t len, int& width, int& height, int& frame_count, int& loop_count, bool& has_alpha)
+{
+    width = 0;
+    height = 0;
+    frame_count = 0;
+    loop_count = 1;
+    has_alpha = false;
+    if (!data || len < 14)
+        return false;
+    if (std::memcmp(data, "GIF87a", 6) != 0 && std::memcmp(data, "GIF89a", 6) != 0)
+        return false;
+
+    width = static_cast<int>(sr_read_le16(data + 6));
+    height = static_cast<int>(sr_read_le16(data + 8));
+    if (width <= 0 || height <= 0)
+        return false;
+
+    uint8_t packed = data[10];
+    size_t pos = 13;
+    if (packed & 0x80)
+    {
+        size_t gct_size = static_cast<size_t>(3u) * (static_cast<size_t>(1u) << ((packed & 0x07) + 1));
+        if (gct_size > len - pos)
+            return false;
+        pos += gct_size;
+    }
+
+    bool has_netscape_loop = false;
+    int raw_repeat = 0;
+
+    while (pos < len)
+    {
+        uint8_t intro = data[pos++];
+        if (intro == 0x3B) // Trailer
+            break;
+        if (intro == 0x2C) // Image Descriptor
+        {
+            if (len - pos < 9)
+                break;
+            uint8_t img_packed = data[pos + 8];
+            pos += 9;
+            if (img_packed & 0x80)
+            {
+                size_t lct_size = static_cast<size_t>(3u) * (static_cast<size_t>(1u) << ((img_packed & 0x07) + 1));
+                if (lct_size > len - pos)
+                    break;
+                pos += lct_size;
+            }
+            if (pos >= len)
+                break;
+            pos += 1; // LZW minimum code size
+            while (pos < len)
+            {
+                uint8_t sub_len = data[pos++];
+                if (sub_len == 0)
+                    break;
+                if (sub_len > len - pos)
+                {
+                    pos = len;
+                    break;
+                }
+                pos += sub_len;
+            }
+            frame_count++;
+        }
+        else if (intro == 0x21) // Extension
+        {
+            if (pos >= len)
+                break;
+            uint8_t label = data[pos++];
+            if (label == 0xF9 && pos + 5 <= len && data[pos] == 4)
+            {
+                if (data[pos + 1] & 0x01)
+                    has_alpha = true;
+            }
+            if (label == 0xFF && pos + 12 <= len && data[pos] == 11)
+            {
+                bool is_netscape = (std::memcmp(data + pos + 1, "NETSCAPE2.0", 11) == 0) ||
+                                   (std::memcmp(data + pos + 1, "ANIMEXTS1.0", 11) == 0);
+                size_t sub_pos = pos + 12;
+                if (is_netscape && sub_pos + 4 <= len && data[sub_pos] == 3 && data[sub_pos + 1] == 1)
+                {
+                    raw_repeat = static_cast<int>(sr_read_le16(data + sub_pos + 2));
+                    has_netscape_loop = true;
+                }
+            }
+            while (pos < len)
+            {
+                uint8_t sub_len = data[pos++];
+                if (sub_len == 0)
+                    break;
+                if (sub_len > len - pos)
+                {
+                    pos = len;
+                    break;
+                }
+                pos += sub_len;
+            }
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (frame_count <= 0)
+        return false;
+    if (frame_count <= 1)
+        loop_count = 1;
+    else if (has_netscape_loop)
+        loop_count = (raw_repeat == 0) ? 0 : (raw_repeat + 1);
+    else
+        loop_count = 1;
+    return true;
+}
+
 #endif // COMMON_IMAGE_H

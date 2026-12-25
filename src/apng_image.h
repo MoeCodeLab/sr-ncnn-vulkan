@@ -35,6 +35,9 @@ struct apng_decode_buffers
     png_bytepp rows_image;
     png_bytepp rows_frame;
     int bit_depth;
+    int loop_count;
+    bool is_animated;
+    bool oom;
     unsigned char* icc_data;
     size_t icc_len;
 };
@@ -213,6 +216,7 @@ static bool apng_push_frame_cb(void* user_ctx, unsigned int width, unsigned int 
 
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or clobbers local pointers.
 SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decode_buffers* bufs,
+                                         bool first_frame_only, uint64_t max_pixels,
                                          apng_push_frame_fn push_frame, void* user_ctx)
 {
     bool ok = false;
@@ -242,13 +246,38 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
         unsigned int m_nPlays = 0;
         png_get_acTL(png_ptr, info_ptr, &nFrameCount, &m_nPlays);
         unsigned int first = (png_get_first_frame_is_hidden(png_ptr, info_ptr) != 0) ? 1u : 0u;
-        if (nFrameCount <= 1u + first)
+        unsigned int actualAnimFrames = (nFrameCount > first) ? (nFrameCount - first) : 0u;
+        if (actualAnimFrames <= 1u)
             goto End;
+        bufs->is_animated = true;
+        bufs->loop_count = static_cast<int>(m_nPlays);
+
+        png_uint_32 rawW = png_get_image_width(png_ptr, info_ptr);
+        png_uint_32 rawH = png_get_image_height(png_ptr, info_ptr);
+        if (rawW == 0 || rawH == 0)
+            goto End;
+        if (static_cast<uint64_t>(rawW) > SR_MAX_DECODE_DIM ||
+            static_cast<uint64_t>(rawH) > SR_MAX_DECODE_DIM ||
+            (max_pixels > 0 && static_cast<uint64_t>(rawW) > max_pixels / static_cast<uint64_t>(rawH)))
+        {
+            bufs->oom = true;
+            goto End;
+        }
 
         png_byte src_bit_depth = png_get_bit_depth(png_ptr, info_ptr);
         bool is16 = (src_bit_depth == 16);
         bufs->bit_depth = is16 ? 16 : 8;
         size_t bytes_per_pixel = is16 ? 8u : 4u;
+
+        if (!first_frame_only)
+        {
+            uint64_t frameBytes = static_cast<uint64_t>(rawW) * static_cast<uint64_t>(rawH) * static_cast<uint64_t>(bytes_per_pixel);
+            if (static_cast<uint64_t>(actualAnimFrames) > SR_MAX_BATCH_DECODE_BYTES / (frameBytes > 0 ? frameBytes : 1ULL))
+            {
+                bufs->oom = true;
+                goto End;
+            }
+        }
 
         png_set_expand(png_ptr);
         if (is16)
@@ -287,7 +316,10 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
         bufs->rows_frame = static_cast<png_bytepp>(malloc(static_cast<size_t>(m_nHeight) * sizeof(png_bytep)));
 
         if (!bufs->p_image || !bufs->p_frame || !bufs->p_temp || !bufs->rows_image || !bufs->rows_frame)
+        {
+            bufs->oom = true;
             goto End;
+        }
 
         for (unsigned int j = 0; j < m_nHeight; j++)
             bufs->rows_image[j] = bufs->p_image + static_cast<size_t>(j) * m_nRowSize;
@@ -357,6 +389,9 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
             if (!push_frame(user_ctx, m_nWidth, m_nHeight, m_nChannels, bufs->bit_depth, m_nRowSize, bufs->p_image, bufs->rows_image, duration_ms))
                 goto End;
 
+            if (first_frame_only)
+                break;
+
             if (dop == PNG_DISPOSE_OP_PREVIOUS)
             {
                 std::memcpy(bufs->p_image, bufs->p_temp, m_nFrameSize);
@@ -368,7 +403,8 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
             }
         }
 
-        png_read_end(png_ptr, info_ptr);
+        if (!first_frame_only)
+            png_read_end(png_ptr, info_ptr);
 #ifdef PNG_iCCP_SUPPORTED
         {
             png_charp icc_name = NULL;
@@ -412,9 +448,9 @@ bool load_apng(Task& v)
         return false;
 
     apng_read_context read_ctx = { raw_data, static_cast<size_t>(v.fileSize), 8 };
-    apng_decode_buffers bufs = { NULL, NULL, NULL, NULL, NULL, 8, NULL, 0 };
+    apng_decode_buffers bufs = { NULL, NULL, NULL, NULL, NULL, 8, 0, false, false, NULL, 0 };
 
-    bool ok = apng_decode_core(&read_ctx, &bufs, &apng_push_frame_cb, &v);
+    bool ok = apng_decode_core(&read_ctx, &bufs, v.first_frame_only, sr_get_max_decode_pixels(), &apng_push_frame_cb, &v);
 
     if (bufs.rows_frame) free(bufs.rows_frame);
     if (bufs.rows_image) free(bufs.rows_image);
@@ -424,10 +460,54 @@ bool load_apng(Task& v)
 
     if (!ok || v.inImage.empty())
     {
+        if (bufs.oom)
+        {
+            v.err = "image dimensions exceed maximum decode limit";
+            v.err_code = "oom";
+        }
         if (bufs.icc_data) free(bufs.icc_data);
         v.clear_in_image();
         v.inFrame.clear();
         return false;
+    }
+
+    if (v.auto_transfom)
+    {
+        int orientation = sr_png_find_exif_orientation(raw_data, static_cast<size_t>(v.fileSize));
+        if (orientation > 1 && orientation <= 8)
+        {
+            for (std::list<ncnn::Mat*>::iterator it = v.inImage.begin(); it != v.inImage.end(); ++it)
+            {
+                ncnn::Mat* frame = *it;
+                if (!frame || frame->empty())
+                    continue;
+                int out_w = frame->w;
+                int out_h = frame->h;
+                int bpp = static_cast<int>(frame->elemsize);
+                uint8_t* rotated = apply_orientation(static_cast<const uint8_t*>(frame->data), out_w, out_h, bpp, orientation);
+                if (rotated != nullptr)
+                {
+                    ncnn::Mat* rotated_mat = new ncnn::Mat();
+                    rotated_mat->create(out_w, out_h, frame->elemsize, frame->elempack);
+                    if (rotated_mat->empty())
+                    {
+                        free(rotated);
+                        delete rotated_mat;
+                        if (bufs.icc_data) free(bufs.icc_data);
+                        v.clear_in_image();
+                        v.inFrame.clear();
+                        v.err = "out of memory rotating apng frame";
+                        v.err_code = "oom";
+                        return false;
+                    }
+                    std::memcpy(rotated_mat->data, rotated,
+                                static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * frame->elemsize);
+                    free(rotated);
+                    delete frame;
+                    *it = rotated_mat;
+                }
+            }
+        }
     }
 
     if (bufs.icc_data && bufs.icc_len > 0)
@@ -436,6 +516,9 @@ bool load_apng(Task& v)
         free(bufs.icc_data);
     }
     v.bitDepth = bufs.bit_depth;
+    v.inBitDepth = bufs.bit_depth;
+    v.isAnimated = bufs.is_animated;
+    v.loop_count = bufs.loop_count;
     if (v.save_format.length() == 0) v.save_format = "apng";
     v.load_format = "apng";
     return true;
@@ -478,7 +561,8 @@ SR_NOINLINE static bool apng_encode_core(Task* v, int xres, int yres, int channe
     (void)icc_len;
 #endif
 
-    png_set_acTL(png_ptr, info_ptr, frame_count, 0);
+    png_uint_32 num_plays = (v && v->loop_count >= 0) ? static_cast<png_uint_32>(v->loop_count) : 0u;
+    png_set_acTL(png_ptr, info_ptr, frame_count, num_plays);
     png_set_first_frame_is_hidden(png_ptr, info_ptr, 0);
     png_write_info(png_ptr, info_ptr);
 

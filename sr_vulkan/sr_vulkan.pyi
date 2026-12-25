@@ -290,7 +290,8 @@ MODEL_JANAI_AUTO_ESRGAN_UP4X_TTA: int = ...
 # Type aliases
 _FORMAT = Literal["", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"]
 _ENGINE = Literal["realesrgan", "waifu2x", "realcugan", "realsr"]
-_ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg"]
+_ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg", "unsupported"]
+_PIXEL_FORMAT = Literal["auto", "rgb", "rgba", "bgra", "auto_bgra"]
 # Deprecated: used only by the deprecated ``load()`` tuple interface.
 _LOAD_RESULT = Tuple[Optional[bytes], str, int, float]
 
@@ -341,11 +342,89 @@ class DecodeRawResult(TypedDict):
     width: int
     height: int
     channels: int
+    pixelFormat: str
     origWidth: int
     origHeight: int
     bitDepth: int
     format: str
+    isAnimated: bool
     error: str
+    errorCode: _ERROR_CODE
+
+class ProbeResult(TypedDict):
+    """Result dictionary returned by ``probe()``."""
+    format: str
+    width: int
+    height: int
+    origWidth: int
+    origHeight: int
+    isAnimated: bool
+    frameCount: int
+    hasAlpha: bool
+    bitDepth: int
+    loopCount: int
+    orientation: int
+    error: str
+    errorCode: _ERROR_CODE
+
+class AnimFrameResult(TypedDict):
+    """Frame dictionary returned by ``AnimDecoder.nextFrame()``."""
+    data: Optional[bytes]
+    width: int
+    height: int
+    channels: int
+    pixelFormat: str
+    durationMs: int
+    frameIndex: int
+    error: str
+    errorCode: _ERROR_CODE
+
+class AnimDecoder:
+    """Streaming frame-by-frame animated image decoder (GIF/WebP/APNG/JXL/AVIF & static images).
+
+    Does not require ``init()`` or ``initSet()``; releases the GIL during decoding and
+    maintains an internal instance mutex for safe cross-thread usage.
+    """
+
+    def __init__(
+        self,
+        data: Union[bytes, bytearray, memoryview],
+        maxEdge: int = 0,
+        maxWidth: int = 0,
+        maxHeight: int = 0,
+        autoTransform: Optional[bool] = None,
+        pixelFormat: _PIXEL_FORMAT = "bgra",
+    ) -> None: ...
+
+    @property
+    def isValid(self) -> bool: ...
+    @property
+    def format(self) -> str: ...
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def origWidth(self) -> int: ...
+    @property
+    def origHeight(self) -> int: ...
+    @property
+    def isAnimated(self) -> bool: ...
+    @property
+    def frameCount(self) -> int: ...
+    @property
+    def loopCount(self) -> int: ...
+    @property
+    def error(self) -> str: ...
+    @property
+    def errorCode(self) -> str: ...
+
+    def nextFrame(self) -> Optional[AnimFrameResult]: ...
+    def setTargetSize(self, maxWidth: int = 0, maxHeight: int = 0, maxEdge: int = 0) -> bool: ...
+    def reset(self) -> bool: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "AnimDecoder": ...
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None: ...
 
 
 # ---------------------------------------------------------------------------
@@ -777,7 +856,8 @@ def load2(block: int = 0) -> Optional[LoadResult]:
             - ``"encodeTick"`` (``float``): Encode stage time in seconds.
             - ``"error"`` (``str``): Per-task error message (empty string on success).
             - ``"errorCode"`` (``str``): Machine-readable error code (``"ok"``, ``"oom"``,
-              ``"device_lost"``, ``"model_error"``, ``"io_error"``, ``"invalid_params"``).
+              ``"device_lost"``, ``"model_error"``, ``"io_error"``, ``"invalid_arg"``,
+              ``"unsupported"``).
 
         Returns None if not initialized, stopped, or no result is ready in non-blocking mode.
     """
@@ -816,22 +896,55 @@ def decodeRaw(
     data: Union[bytes, bytearray, memoryview],
     maxEdge: int = 0,
     autoTransform: Optional[bool] = None,
+    maxWidth: int = 0,
+    maxHeight: int = 0,
+    pixelFormat: _PIXEL_FORMAT = "auto",
 ) -> DecodeRawResult:
-    """Statelessly decode an image to contiguous 8-bit RGB/RGBA raw pixels.
+    """Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit raw pixels.
 
     Does not require ``init()`` or ``initSet()`` to be called first. Supports all
-    built-in formats (including JXL and 16-bit PNG), applies EXIF auto-orientation,
-    preserves alpha (3 or 4 channels), downscales proportionally when ``maxEdge > 0``,
-    and converts 16-bit inputs to 8-bit raw pixel bytes.
+    built-in formats (including JXL and 16-bit PNG), applies EXIF/container auto-orientation,
+    preserves alpha (or converts per ``pixelFormat``), downscales proportionally when
+    ``maxEdge`` / ``maxWidth`` / ``maxHeight > 0``, and converts high bit-depth inputs to 8-bit.
 
     Args:
         data: Input image bytes.
-        maxEdge: Optional maximum width/height edge in pixels (``<= 0`` disables downscaling).
-        autoTransform: Optional per-call EXIF orientation override (None uses global setting).
+        maxEdge: Optional maximum width/height edge in pixels (``<= 0`` disables).
+        autoTransform: Optional per-call orientation override (None uses global setting).
+        maxWidth: Optional maximum output width in pixels (``<= 0`` disables; downscale only).
+        maxHeight: Optional maximum output height in pixels (``<= 0`` disables; downscale only).
+        pixelFormat: Output layout: ``"auto"`` (default), ``"rgb"``, ``"rgba"``, ``"bgra"``, or ``"auto_bgra"``.
 
     Returns:
-        ``DecodeRawResult`` dict where ``data`` is contiguous 8-bit RGB/RGBA bytes (or None
-        on decode error) and ``bitDepth`` reports the source bit depth (8 or 16).
+        ``DecodeRawResult`` dict where ``data`` is contiguous 8-bit pixel bytes (or None
+        on error), ``bitDepth`` reports the source bit depth, and ``errorCode`` provides the
+        structured error code.
+    """
+
+def probe(
+    data: Union[bytes, bytearray, memoryview],
+    autoTransform: Optional[bool] = None,
+) -> ProbeResult:
+    """Read image header metadata without decoding pixels (no ``init()`` required).
+
+    Args:
+        data: Input image bytes.
+        autoTransform: Optional per-call orientation override (None uses global setting).
+
+    Returns:
+        ``ProbeResult`` dict containing format, dimensions, animation info, alpha, bit depth,
+        normalized ``loopCount`` (0=infinite, 1=play once/static, N=play N times), orientation,
+        and structured ``errorCode``.
+    """
+
+def setMaxDecodePixels(maxPixels: int) -> int:
+    """Configure the maximum decoded pixels per frame (decompression bomb guard).
+
+    Args:
+        maxPixels: Maximum pixels per frame (0 restores the 256M pixel default).
+
+    Returns:
+        0 on success, -1 on invalid value.
     """
 
 def remove(backIds: Iterable[int]) -> Optional[int]:

@@ -73,14 +73,16 @@ struct png_decode_state
     int height;
     int channels;
     int bit_depth;
+    int src_bit_depth;
     int orientation;
     unsigned char* icc_data;
     size_t icc_len;
+    bool oom;
 };
 
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or leaks buffers.
 SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len, bool auto_transfom,
-                                        bool preserve_16,
+                                        bool preserve_16, uint64_t max_pixels,
                                         png_alloc_fn alloc_fn, void* alloc_ctx,
                                         png_decode_state* state)
 {
@@ -112,6 +114,14 @@ SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len,
         raw_width > static_cast<png_uint_32>(INT_MAX) ||
         raw_height > static_cast<png_uint_32>(INT_MAX))
     {
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return false;
+    }
+    if (static_cast<uint64_t>(raw_width) > SR_MAX_DECODE_DIM ||
+        static_cast<uint64_t>(raw_height) > SR_MAX_DECODE_DIM ||
+        (max_pixels > 0 && static_cast<uint64_t>(raw_width) > max_pixels / static_cast<uint64_t>(raw_height)))
+    {
+        state->oom = true;
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
         return false;
     }
@@ -160,6 +170,7 @@ SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len,
     unsigned char* pixeldata = alloc_fn(alloc_ctx, width, height, channels, out_bit_depth);
     if (!pixeldata)
     {
+        state->oom = true;
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
         return false;
     }
@@ -219,6 +230,7 @@ SR_NOINLINE static bool png_decode_core(const unsigned char* buffer, size_t len,
     state->height = height;
     state->channels = channels;
     state->bit_depth = out_bit_depth;
+    state->src_bit_depth = (bit_depth == 16) ? 16 : 8;
     state->orientation = orientation;
     return true;
 }
@@ -253,9 +265,9 @@ unsigned char* png_load_memery(const unsigned char* buffer, int len, int* w, int
         return NULL;
 
     unsigned char* pixeldata = NULL;
-    png_decode_state state = { NULL, 0, 0, 0, 8, 1, NULL, 0 };
+    png_decode_state state = { NULL, 0, 0, 0, 8, 8, 1, NULL, 0, false };
 
-    bool ok = png_decode_core(buffer, static_cast<size_t>(len), false, false, &png_alloc_malloc_cb, &pixeldata, &state);
+    bool ok = png_decode_core(buffer, static_cast<size_t>(len), false, false, sr_get_max_decode_pixels(), &png_alloc_malloc_cb, &pixeldata, &state);
     if (state.row_pointers)
         free(state.row_pointers);
     if (state.icc_data)
@@ -359,15 +371,20 @@ bool load_png(Task& v)
         return false;
 
     ncnn::Mat* mat = nullptr;
-    png_decode_state state = { NULL, 0, 0, 0, 8, 1, NULL, 0 };
+    png_decode_state state = { NULL, 0, 0, 0, 8, 8, 1, NULL, 0, false };
 
     bool ok = png_decode_core(static_cast<const unsigned char*>(v.fileDate), static_cast<size_t>(v.fileSize),
-                              v.auto_transfom, true, &png_alloc_mat_cb, &mat, &state);
+                              v.auto_transfom, true, sr_get_max_decode_pixels(), &png_alloc_mat_cb, &mat, &state);
     if (state.row_pointers)
         free(state.row_pointers);
 
     if (!ok || !mat)
     {
+        if (state.oom)
+        {
+            v.err = "image dimensions exceed maximum decode limit";
+            v.err_code = "oom";
+        }
         if (state.icc_data)
             free(state.icc_data);
         if (mat)
@@ -408,6 +425,9 @@ bool load_png(Task& v)
         free(state.icc_data);
     }
     v.bitDepth = state.bit_depth;
+    v.inBitDepth = state.src_bit_depth;
+    v.isAnimated = false;
+    v.loop_count = 1;
     v.inImage.push_back(mat);
     v.inFrame.push_back(100);
     if (v.save_format.length() == 0) v.save_format = "png";
@@ -558,9 +578,7 @@ bool load_spng(Task& v)
         goto cleanup;
     }
 
-    if (ihdr.width == 0 || ihdr.height == 0 ||
-        ihdr.width > static_cast<uint32_t>(INT_MAX) ||
-        ihdr.height > static_cast<uint32_t>(INT_MAX))
+    if (!sr_check_decode_dims(ihdr.width, ihdr.height, v.err, v.err_code))
     {
         goto cleanup;
     }
@@ -654,6 +672,9 @@ bool load_spng(Task& v)
     if (!decoded_icc.empty())
         v.iccProfile.swap(decoded_icc);
     v.bitDepth = 8;
+    v.inBitDepth = 8;
+    v.isAnimated = false;
+    v.loop_count = 1;
     v.inImage.push_back(inimage);
     v.inFrame.push_back(100);
     inimage = nullptr;

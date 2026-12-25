@@ -12,5 +12,9 @@ bool sr_image_resize(Task& v);
 bool sr_image_ensure_8bit(Task& v);
 bool sr_image_is_grayscale(const Task& v);
 const char* sr_image_last_error();
+bool sr_resize_u8_pixels(const uint8_t* src, int srcW, int srcH, uint8_t* dst, int dstW, int dstH, int channels);
+bool sr_convert_pixel_format_u8(const uint8_t* src, int w, int h, int srcC,
+                                const std::string& reqPixelFmt,
+                                std::vector<uint8_t>& outBuf, int& outC, std::string& finalPixelFmt);
 
 #endif // SR_CODEC_H

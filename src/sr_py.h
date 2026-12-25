@@ -5,6 +5,7 @@
 #include <Python.h>
 #include <mutex>
 #include "sr_main.h"
+#include "sr_anim.h"
 
 static void sr_py_atexit_handler(void)
 {
@@ -76,6 +77,12 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
 sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
+sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
+sr_py_set_max_decode_pixels(PyObject* self, PyObject* args);
 
 // Deprecated: use sr_py_load2() instead.
 static PyObject*
@@ -231,16 +238,31 @@ static PyMethodDef SrMethods[] = {
      "    Dict with the same keys as load2() ('data' is None and 'error' is non-empty on codec error),\n"
      "    or None on invalid arguments/format (check getLastError()).\n"},
     {"decodeRaw", (PyCFunction)sr_py_decode_raw, METH_VARARGS | METH_KEYWORDS,
-     "decodeRaw(data, maxEdge=0, autoTransform=None) -> dict\n\n"
-     "Statelessly decode an image to contiguous 8-bit RGB/RGBA raw pixel bytes without init/initSet.\n"
-     "Supports all built-in formats (including JXL, 16-bit PNG, EXIF auto-orient) and preserves alpha.\n"
+     "decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat='auto') -> dict\n\n"
+     "Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit raw pixels without init/initSet.\n"
      "Args:\n"
      "    data: Input image bytes.\n"
-     "    maxEdge: Optional maximum width/height edge in pixels (<= 0 disables downscaling).\n"
-     "    autoTransform: Optional per-call EXIF orientation override (None uses global setting).\n"
+     "    maxEdge: Optional maximum width/height edge in pixels (<= 0 disables).\n"
+     "    autoTransform: Optional per-call EXIF/container orientation override (None uses global setting).\n"
+     "    maxWidth: Optional maximum output width in pixels (<= 0 disables; downscale only).\n"
+     "    maxHeight: Optional maximum output height in pixels (<= 0 disables; downscale only).\n"
+     "    pixelFormat: Output layout: 'auto' (default), 'rgb', 'rgba', 'bgra', or 'auto_bgra'.\n"
      "Returns:\n"
-     "    Dict with keys 'data' (bytes | None), 'width', 'height', 'channels' (3 or 4),\n"
-     "    'origWidth', 'origHeight', 'bitDepth', 'format', and 'error'.\n"},
+     "    Dict with keys 'data' (bytes | None), 'width', 'height', 'channels', 'pixelFormat',\n"
+     "    'origWidth', 'origHeight', 'bitDepth', 'format', 'isAnimated', 'error', and 'errorCode'.\n"},
+    {"probe", (PyCFunction)sr_py_probe, METH_VARARGS | METH_KEYWORDS,
+     "probe(data, autoTransform=None) -> dict\n\n"
+     "Read image header metadata without decoding pixels (no init/initSet required).\n"
+     "Args:\n"
+     "    data: Input image bytes.\n"
+     "    autoTransform: Optional orientation override (None uses global setting).\n"
+     "Returns:\n"
+     "    Dict with keys 'format', 'width', 'height', 'origWidth', 'origHeight', 'isAnimated',\n"
+     "    'frameCount', 'hasAlpha', 'bitDepth', 'loopCount', 'orientation', 'error', 'errorCode'.\n"},
+    {"setMaxDecodePixels", (PyCFunction)sr_py_set_max_decode_pixels, METH_VARARGS,
+     "setMaxDecodePixels(maxPixels) -> int\n\n"
+     "Configure maximum decoded pixels per frame (decompression bomb guard).\n"
+     "Pass 0 to restore default (256M pixels). Returns 0 on success, -1 on invalid value.\n"},
     {"getGpuInfo", (PyCFunction)sr_py_get_info, METH_VARARGS,
      "getGpuInfo() -> list[str] | None\n\n"
      "Get the list of available Vulkan GPU device names.\n"
@@ -315,7 +337,7 @@ static PyMethodDef SrMethods[] = {
      "        'procTick' (float): Inference stage time in seconds.\n"
      "        'encodeTick' (float): Encode stage time in seconds.\n"
      "        'error' (str): Per-task error message (empty string on success).\n"
-     "        'errorCode' (str): Structured error code ('ok', 'oom', 'device_lost', 'model_error', 'io_error', 'invalid_arg').\n"
+     "        'errorCode' (str): Structured error code ('ok', 'oom', 'device_lost', 'model_error', 'io_error', 'invalid_arg', 'unsupported').\n"
      "    Or None if not initialized, stopped, or no result is ready in non-blocking mode.\n"},
     {"getLastError", (PyCFunction)sr_py_get_error, METH_VARARGS,
      "getLastError() -> str\n\n"
@@ -388,7 +410,18 @@ static PyMethodDef SrMethods[] = {
     {NULL, NULL, 0, NULL}        /* Sentinel */
 };
 
+extern PyTypeObject SrAnimDecoderType;
+
 static int sr_vulkan_exec(PyObject *m) {
+    if (PyType_Ready(&SrAnimDecoderType) < 0) {
+        return -1;
+    }
+    Py_INCREF(&SrAnimDecoderType);
+    if (PyModule_AddObject(m, "AnimDecoder", reinterpret_cast<PyObject*>(&SrAnimDecoderType)) < 0) {
+        Py_DECREF(&SrAnimDecoderType);
+        return -1;
+    }
+
     sr_init_builtin_models();
     std::vector<SrModelInfo> models = sr_get_model_list();
     char modelName[256];
@@ -440,5 +473,5 @@ static struct PyModuleDef sr_vulkan_module = {
 };
 
 
-static const char* Version = "3.1.0";
+static const char* Version = "3.2.0";
 #endif 

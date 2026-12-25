@@ -718,17 +718,55 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
 static PyObject*
 sr_build_decode_raw_dict(const SrDecodeRawResult& result)
 {
-    return Py_BuildValue(
-        "{s:y#,s:i,s:i,s:i,s:i,s:i,s:i,s:s,s:s}",
-        "data", (char*)result.data, (Py_ssize_t)result.dataSize,
+    PyObject* dataObj = NULL;
+    if (result.data && result.dataSize > 0)
+    {
+        dataObj = PyBytes_FromStringAndSize(static_cast<const char*>(result.data), static_cast<Py_ssize_t>(result.dataSize));
+        if (!dataObj)
+            return NULL;
+    }
+    else
+    {
+        Py_INCREF(Py_None);
+        dataObj = Py_None;
+    }
+
+    PyObject* dict = Py_BuildValue(
+        "{s:N,s:i,s:i,s:i,s:s,s:i,s:i,s:i,s:s,s:O,s:s,s:s}",
+        "data", dataObj,
         "width", result.width,
         "height", result.height,
         "channels", result.channels,
+        "pixelFormat", result.pixelFormat.c_str(),
         "origWidth", result.origWidth,
         "origHeight", result.origHeight,
         "bitDepth", result.bitDepth,
         "format", result.format.c_str(),
-        "error", result.err.c_str()
+        "isAnimated", result.isAnimated ? Py_True : Py_False,
+        "error", result.err.c_str(),
+        "errorCode", result.errorCode.c_str()
+    );
+    return dict;
+}
+
+static PyObject*
+sr_build_probe_dict(const SrProbeResult& result)
+{
+    return Py_BuildValue(
+        "{s:s,s:i,s:i,s:i,s:i,s:O,s:i,s:O,s:i,s:i,s:i,s:s,s:s}",
+        "format", result.format.c_str(),
+        "width", result.width,
+        "height", result.height,
+        "origWidth", result.origWidth,
+        "origHeight", result.origHeight,
+        "isAnimated", result.isAnimated ? Py_True : Py_False,
+        "frameCount", result.frameCount,
+        "hasAlpha", result.hasAlpha ? Py_True : Py_False,
+        "bitDepth", result.bitDepth,
+        "loopCount", result.loopCount,
+        "orientation", result.orientation,
+        "error", result.err.c_str(),
+        "errorCode", result.errorCode.c_str()
     );
 }
 
@@ -916,16 +954,34 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
     }
 
     SrTaskResult result;
+    int sts = 0;
     PyThreadState* save = PyEval_SaveThread();
-    int sts = sr_convert(
-        static_cast<const unsigned char*>(view.buf),
-        static_cast<unsigned int>(view.len),
-        format,
-        static_cast<unsigned long>(width > 0 ? width : 0),
-        static_cast<unsigned long>(height > 0 ? height : 0),
-        result,
-        autoTransformOverride
-    );
+    try
+    {
+        sts = sr_convert(
+            static_cast<const unsigned char*>(view.buf),
+            static_cast<unsigned int>(view.len),
+            format,
+            static_cast<unsigned long>(width > 0 ? width : 0),
+            static_cast<unsigned long>(height > 0 ? height : 0),
+            result,
+            autoTransformOverride
+        );
+    }
+    catch (const std::bad_alloc&)
+    {
+        result.isSuc = false;
+        result.err = "out of memory";
+        result.errorCode = "oom";
+        sts = 1;
+    }
+    catch (...)
+    {
+        result.isSuc = false;
+        result.err = "unexpected internal error";
+        result.errorCode = "io_error";
+        sts = 1;
+    }
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
 
@@ -948,13 +1004,21 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
     std::memset(&view, 0, sizeof(view));
     int maxEdge = 0;
     PyObject* autoTransformObj = Py_None;
+    int maxWidth = 0;
+    int maxHeight = 0;
+    const char* pixelFormat = "auto";
 
-    char* kwarg_names[] = { (char*)"data", (char*)"maxEdge", (char*)"autoTransform", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iO", kwarg_names, &view, &maxEdge, &autoTransformObj))
+    char* kwarg_names[] = {
+        (char*)"data", (char*)"maxEdge", (char*)"autoTransform",
+        (char*)"maxWidth", (char*)"maxHeight", (char*)"pixelFormat", NULL
+    };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iOiis", kwarg_names,
+        &view, &maxEdge, &autoTransformObj, &maxWidth, &maxHeight, &pixelFormat))
     {
         PyErr_Clear();
         SrDecodeRawResult errRes;
         errRes.err = "invalid params";
+        errRes.errorCode = "invalid_arg";
         sr_set_error(errRes.err.c_str());
         return sr_build_decode_raw_dict(errRes);
     }
@@ -969,6 +1033,7 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
             PyErr_Clear();
             SrDecodeRawResult errRes;
             errRes.err = "invalid autoTransform";
+            errRes.errorCode = "invalid_arg";
             sr_set_error(errRes.err.c_str());
             return sr_build_decode_raw_dict(errRes);
         }
@@ -980,25 +1045,134 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
         PyBuffer_Release(&view);
         SrDecodeRawResult errRes;
         errRes.err = "invalid data";
+        errRes.errorCode = "invalid_arg";
         sr_set_error(errRes.err.c_str());
         return sr_build_decode_raw_dict(errRes);
     }
 
     SrDecodeRawResult result;
     PyThreadState* save = PyEval_SaveThread();
-    sr_decode_raw(
-        static_cast<const unsigned char*>(view.buf),
-        static_cast<unsigned int>(view.len),
-        maxEdge,
-        autoTransformOverride,
-        result
-    );
+    try
+    {
+        sr_decode_raw(
+            static_cast<const unsigned char*>(view.buf),
+            static_cast<unsigned int>(view.len),
+            maxEdge,
+            autoTransformOverride,
+            result,
+            maxWidth,
+            maxHeight,
+            pixelFormat
+        );
+    }
+    catch (const std::bad_alloc&)
+    {
+        result.err = "out of memory";
+        result.errorCode = "oom";
+        result.isSuc = false;
+    }
+    catch (...)
+    {
+        result.err = "unexpected internal error";
+        result.errorCode = "io_error";
+        result.isSuc = false;
+    }
     PyEval_RestoreThread(save);
     PyBuffer_Release(&view);
 
     PyObject* dict = sr_build_decode_raw_dict(result);
     if (result.data) free(result.data);
     return dict;
+}
+
+static PyObject*
+sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    (void)self;
+    Py_buffer view;
+    std::memset(&view, 0, sizeof(view));
+    PyObject* autoTransformObj = Py_None;
+
+    char* kwarg_names[] = { (char*)"data", (char*)"autoTransform", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|O", kwarg_names, &view, &autoTransformObj))
+    {
+        PyErr_Clear();
+        SrProbeResult errRes;
+        errRes.err = "invalid params";
+        errRes.errorCode = "invalid_arg";
+        sr_set_error(errRes.err.c_str());
+        return sr_build_probe_dict(errRes);
+    }
+
+    int autoTransformOverride = -1;
+    if (autoTransformObj && autoTransformObj != Py_None)
+    {
+        int truth = PyObject_IsTrue(autoTransformObj);
+        if (truth < 0)
+        {
+            PyBuffer_Release(&view);
+            PyErr_Clear();
+            SrProbeResult errRes;
+            errRes.err = "invalid autoTransform";
+            errRes.errorCode = "invalid_arg";
+            sr_set_error(errRes.err.c_str());
+            return sr_build_probe_dict(errRes);
+        }
+        autoTransformOverride = truth ? 1 : 0;
+    }
+
+    if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
+    {
+        PyBuffer_Release(&view);
+        SrProbeResult errRes;
+        errRes.err = "invalid data";
+        errRes.errorCode = "invalid_arg";
+        sr_set_error(errRes.err.c_str());
+        return sr_build_probe_dict(errRes);
+    }
+
+    SrProbeResult result;
+    PyThreadState* save = PyEval_SaveThread();
+    try
+    {
+        sr_probe(
+            static_cast<const unsigned char*>(view.buf),
+            static_cast<unsigned int>(view.len),
+            autoTransformOverride,
+            result
+        );
+    }
+    catch (const std::bad_alloc&)
+    {
+        result.err = "out of memory";
+        result.errorCode = "oom";
+        result.isSuc = false;
+    }
+    catch (...)
+    {
+        result.err = "unexpected internal error";
+        result.errorCode = "io_error";
+        result.isSuc = false;
+    }
+    PyEval_RestoreThread(save);
+    PyBuffer_Release(&view);
+
+    return sr_build_probe_dict(result);
+}
+
+static PyObject*
+sr_py_set_max_decode_pixels(PyObject* self, PyObject* args)
+{
+    (void)self;
+    long long maxPixels = 0;
+    if (!PyArg_ParseTuple(args, "L", &maxPixels) || maxPixels < 0)
+    {
+        PyErr_Clear();
+        sr_set_error("invalid maxPixels");
+        return PyLong_FromLong(-1);
+    }
+    int sts = sr_set_max_decode_pixels(static_cast<uint64_t>(maxPixels));
+    return PyLong_FromLong(sts);
 }
 
 static PyObject*
@@ -1152,3 +1326,368 @@ sr_py_version(PyObject* self, PyObject* args)
     PyObject* data = Py_BuildValue("s", Version);
     return data;
 }
+
+// ---------------------------------------------------------------------------
+// Python C-API Extension Type: sr_vulkan.AnimDecoder
+// ---------------------------------------------------------------------------
+typedef struct
+{
+    PyObject_HEAD
+    SrAnimDecoder* impl;
+} PySrAnimDecoderObject;
+
+static PyObject*
+sr_anim_py_new(PyTypeObject* type, PyObject* args, PyObject* kwargs)
+{
+    (void)args;
+    (void)kwargs;
+    PySrAnimDecoderObject* self = reinterpret_cast<PySrAnimDecoderObject*>(type->tp_alloc(type, 0));
+    if (!self)
+        return NULL;
+    self->impl = NULL;
+    return reinterpret_cast<PyObject*>(self);
+}
+
+static void
+sr_anim_py_dealloc(PySrAnimDecoderObject* self)
+{
+    SrAnimDecoder* impl = self->impl;
+    self->impl = NULL;
+    if (impl)
+    {
+        PyThreadState* save = PyEval_SaveThread();
+        delete impl;
+        PyEval_RestoreThread(save);
+    }
+    Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
+}
+
+static int
+sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
+{
+    Py_buffer view;
+    std::memset(&view, 0, sizeof(view));
+    int maxEdge = 0;
+    int maxWidth = 0;
+    int maxHeight = 0;
+    PyObject* autoTransformObj = Py_None;
+    const char* pixelFormat = "bgra";
+
+    char* kwarg_names[] = {
+        (char*)"data", (char*)"maxEdge", (char*)"maxWidth", (char*)"maxHeight",
+        (char*)"autoTransform", (char*)"pixelFormat", NULL
+    };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iiiOs", kwarg_names,
+        &view, &maxEdge, &maxWidth, &maxHeight, &autoTransformObj, &pixelFormat))
+    {
+        return -1;
+    }
+
+    int autoTransformOverride = -1;
+    if (autoTransformObj && autoTransformObj != Py_None)
+    {
+        int truth = PyObject_IsTrue(autoTransformObj);
+        if (truth < 0)
+        {
+            PyBuffer_Release(&view);
+            return -1;
+        }
+        autoTransformOverride = truth ? 1 : 0;
+    }
+
+    SrAnimDecoder* oldImpl = self->impl;
+    self->impl = NULL;
+
+    SrAnimDecoder* newImpl = NULL;
+    const uint8_t* rawPtr = static_cast<const uint8_t*>(view.buf);
+    const size_t rawLen = (view.len > 0) ? static_cast<size_t>(view.len) : 0u;
+
+    PyThreadState* save = PyEval_SaveThread();
+    if (oldImpl)
+        delete oldImpl;
+    try
+    {
+        newImpl = new SrAnimDecoder();
+        newImpl->init(rawPtr, rawLen, maxEdge, maxWidth, maxHeight, autoTransformOverride, pixelFormat);
+    }
+    catch (...)
+    {
+        delete newImpl;
+        newImpl = NULL;
+    }
+    PyEval_RestoreThread(save);
+    PyBuffer_Release(&view);
+
+    if (!newImpl)
+    {
+        PyErr_NoMemory();
+        return -1;
+    }
+    self->impl = newImpl;
+    return 0;
+}
+
+static SrAnimSnapshot sr_anim_py_snapshot(PySrAnimDecoderObject* self)
+{
+    if (!self->impl)
+        return SrAnimSnapshot();
+    SrAnimSnapshot snap;
+    PyThreadState* save = PyEval_SaveThread();
+    snap = self->impl->getSnapshot();
+    PyEval_RestoreThread(save);
+    return snap;
+}
+
+static PyObject* sr_anim_get_is_valid(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyBool_FromLong(sr_anim_py_snapshot(self).isValid ? 1 : 0);
+}
+static PyObject* sr_anim_get_format(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyUnicode_FromString(sr_anim_py_snapshot(self).format.c_str());
+}
+static PyObject* sr_anim_get_width(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(sr_anim_py_snapshot(self).width);
+}
+static PyObject* sr_anim_get_height(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(sr_anim_py_snapshot(self).height);
+}
+static PyObject* sr_anim_get_orig_width(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(sr_anim_py_snapshot(self).origWidth);
+}
+static PyObject* sr_anim_get_orig_height(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(sr_anim_py_snapshot(self).origHeight);
+}
+static PyObject* sr_anim_get_is_animated(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyBool_FromLong(sr_anim_py_snapshot(self).isAnimated ? 1 : 0);
+}
+static PyObject* sr_anim_get_frame_count(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(sr_anim_py_snapshot(self).frameCount);
+}
+static PyObject* sr_anim_get_loop_count(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(sr_anim_py_snapshot(self).loopCount);
+}
+static PyObject* sr_anim_get_error(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyUnicode_FromString(sr_anim_py_snapshot(self).error.c_str());
+}
+static PyObject* sr_anim_get_error_code(PySrAnimDecoderObject* self, void* closure)
+{
+    (void)closure;
+    return PyUnicode_FromString(sr_anim_py_snapshot(self).errorCode.c_str());
+}
+
+static PyObject*
+sr_anim_py_next_frame(PySrAnimDecoderObject* self, PyObject* args)
+{
+    (void)args;
+    if (!self->impl)
+        Py_RETURN_NONE;
+
+    SrAnimFrame frame;
+    PyThreadState* save = PyEval_SaveThread();
+    try
+    {
+        frame = self->impl->nextFrame();
+    }
+    catch (const std::bad_alloc&)
+    {
+        frame.status = SrAnimFrame::ERR;
+        frame.err = "out of memory";
+        frame.errorCode = "oom";
+    }
+    catch (...)
+    {
+        frame.status = SrAnimFrame::ERR;
+        frame.err = "unexpected internal error";
+        frame.errorCode = "io_error";
+    }
+    PyEval_RestoreThread(save);
+
+    if (frame.status == SrAnimFrame::EOF_REACHED)
+        Py_RETURN_NONE;
+
+    PyObject* dataObj = NULL;
+    if (frame.status == SrAnimFrame::OK && !frame.pixels.empty())
+    {
+        dataObj = PyBytes_FromStringAndSize(
+            reinterpret_cast<const char*>(frame.pixels.data()),
+            static_cast<Py_ssize_t>(frame.pixels.size()));
+        if (!dataObj)
+            return NULL;
+    }
+    else
+    {
+        Py_INCREF(Py_None);
+        dataObj = Py_None;
+    }
+
+    return Py_BuildValue(
+        "{s:N,s:i,s:i,s:i,s:s,s:i,s:i,s:s,s:s}",
+        "data", dataObj,
+        "width", frame.width,
+        "height", frame.height,
+        "channels", frame.channels,
+        "pixelFormat", frame.pixelFormat.c_str(),
+        "durationMs", frame.durationMs,
+        "frameIndex", frame.frameIndex,
+        "error", frame.err.c_str(),
+        "errorCode", frame.errorCode.c_str()
+    );
+}
+
+static PyObject*
+sr_anim_py_set_target_size(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
+{
+    int maxWidth = 0;
+    int maxHeight = 0;
+    int maxEdge = 0;
+    char* kwarg_names[] = { (char*)"maxWidth", (char*)"maxHeight", (char*)"maxEdge", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|iii", kwarg_names, &maxWidth, &maxHeight, &maxEdge))
+        return NULL;
+
+    if (!self->impl)
+        Py_RETURN_FALSE;
+
+    bool ok = false;
+    PyThreadState* save = PyEval_SaveThread();
+    ok = self->impl->setTargetSize(maxWidth, maxHeight, maxEdge);
+    PyEval_RestoreThread(save);
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+static PyObject*
+sr_anim_py_reset(PySrAnimDecoderObject* self, PyObject* args)
+{
+    (void)args;
+    if (!self->impl)
+        Py_RETURN_FALSE;
+
+    bool ok = false;
+    PyThreadState* save = PyEval_SaveThread();
+    try
+    {
+        ok = self->impl->reset();
+    }
+    catch (...)
+    {
+        ok = false;
+    }
+    PyEval_RestoreThread(save);
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+static PyObject*
+sr_anim_py_close(PySrAnimDecoderObject* self, PyObject* args)
+{
+    (void)args;
+    if (self->impl)
+    {
+        PyThreadState* save = PyEval_SaveThread();
+        self->impl->close();
+        PyEval_RestoreThread(save);
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject*
+sr_anim_py_enter(PySrAnimDecoderObject* self, PyObject* args)
+{
+    (void)args;
+    Py_INCREF(self);
+    return reinterpret_cast<PyObject*>(self);
+}
+
+static PyObject*
+sr_anim_py_exit(PySrAnimDecoderObject* self, PyObject* args)
+{
+    (void)args;
+    return sr_anim_py_close(self, NULL);
+}
+
+static PyGetSetDef sr_anim_py_getset[] = {
+    {"isValid", (getter)sr_anim_get_is_valid, NULL, "Whether the decoder initialized cleanly and is still open.", NULL},
+    {"format", (getter)sr_anim_get_format, NULL, "Detected source format string.", NULL},
+    {"width", (getter)sr_anim_get_width, NULL, "Current output frame width in pixels.", NULL},
+    {"height", (getter)sr_anim_get_height, NULL, "Current output frame height in pixels.", NULL},
+    {"origWidth", (getter)sr_anim_get_orig_width, NULL, "Original oriented canvas width in pixels.", NULL},
+    {"origHeight", (getter)sr_anim_get_orig_height, NULL, "Original oriented canvas height in pixels.", NULL},
+    {"isAnimated", (getter)sr_anim_get_is_animated, NULL, "Whether the input is a multi-frame animation.", NULL},
+    {"frameCount", (getter)sr_anim_get_frame_count, NULL, "Total frame count if known, else 0.", NULL},
+    {"loopCount", (getter)sr_anim_get_loop_count, NULL, "Normalized loop count (0=infinite, 1=play once, N=play N times).", NULL},
+    {"error", (getter)sr_anim_get_error, NULL, "Error message if initialization or reset failed.", NULL},
+    {"errorCode", (getter)sr_anim_get_error_code, NULL, "Structured error code.", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef sr_anim_py_methods[] = {
+    {"nextFrame", (PyCFunction)sr_anim_py_next_frame, METH_NOARGS,
+     "Decode and return the next composited frame dict, or None on EOF (releases GIL)."},
+    {"setTargetSize", (PyCFunction)sr_anim_py_set_target_size, METH_VARARGS | METH_KEYWORDS,
+     "setTargetSize(maxWidth=0, maxHeight=0, maxEdge=0) -> bool\nDynamically update output downscale target size."},
+    {"reset", (PyCFunction)sr_anim_py_reset, METH_NOARGS,
+     "Reset decoder stream back to frame 0 for looping playback (releases GIL)."},
+    {"close", (PyCFunction)sr_anim_py_close, METH_NOARGS,
+     "Immediately release underlying decoder handles, canvas buffers, and compressed bytes (idempotent)."},
+    {"__enter__", (PyCFunction)sr_anim_py_enter, METH_NOARGS, "Context manager entry."},
+    {"__exit__", (PyCFunction)sr_anim_py_exit, METH_VARARGS, "Context manager exit (calls close())."},
+    {NULL, NULL, 0, NULL}
+};
+
+PyTypeObject SrAnimDecoderType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    "sr_vulkan.AnimDecoder",                    /* tp_name */
+    sizeof(PySrAnimDecoderObject),              /* tp_basicsize */
+    0,                                          /* tp_itemsize */
+    (destructor)sr_anim_py_dealloc,             /* tp_dealloc */
+    0,                                          /* tp_vectorcall_offset */
+    0,                                          /* tp_getattr */
+    0,                                          /* tp_setattr */
+    0,                                          /* tp_as_async */
+    0,                                          /* tp_repr */
+    0,                                          /* tp_as_number */
+    0,                                          /* tp_as_sequence */
+    0,                                          /* tp_as_mapping */
+    0,                                          /* tp_hash */
+    0,                                          /* tp_call */
+    0,                                          /* tp_str */
+    0,                                          /* tp_getattro */
+    0,                                          /* tp_setattro */
+    0,                                          /* tp_as_buffer */
+    Py_TPFLAGS_DEFAULT,                         /* tp_flags */
+    "Streaming frame-by-frame animated image decoder (GIF/WebP/APNG/JXL/AVIF & static images).", /* tp_doc */
+    0,                                          /* tp_traverse */
+    0,                                          /* tp_clear */
+    0,                                          /* tp_richcompare */
+    0,                                          /* tp_weaklistoffset */
+    0,                                          /* tp_iter */
+    0,                                          /* tp_iternext */
+    sr_anim_py_methods,                         /* tp_methods */
+    0,                                          /* tp_members */
+    sr_anim_py_getset,                          /* tp_getset */
+    0,                                          /* tp_base */
+    0,                                          /* tp_dict */
+    0,                                          /* tp_descr_get */
+    0,                                          /* tp_descr_set */
+    0,                                          /* tp_dictoffset */
+    (initproc)sr_anim_py_init,                  /* tp_init */
+    0,                                          /* tp_alloc */
+    sr_anim_py_new,                             /* tp_new */
+};

@@ -37,6 +37,7 @@ _EXT_TO_FORMAT = {
     ".webp": "webp",
     ".apng": "apng",
     ".jxl": "jxl",
+    ".avif": "avif",
 }
 
 

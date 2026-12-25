@@ -42,6 +42,8 @@ bool load_jxl(Task& v)
         return false;
     }
 
+    JxlDecoderSetUnpremultiplyAlpha(dec, JXL_TRUE);
+
     if (JxlDecoderSetInput(dec, raw_data, raw_size) != JXL_DEC_SUCCESS)
     {
         JxlDecoderDestroy(dec);
@@ -65,6 +67,10 @@ bool load_jxl(Task& v)
     int duration_ms = 100;
     bool has_basic_info = false;
     bool is_animation = false;
+    bool is_first_frame_last = false;
+    int src_bit_depth = 8;
+    int jxl_loop_count = 1;
+    uint64_t total_decoded_bytes = 0;
     ncnn::Mat* current_frame = NULL;
     std::vector<uint8_t> decoded_icc;
     bool success = false;
@@ -86,15 +92,13 @@ bool load_jxl(Task& v)
             if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS)
                 break;
 
-            if (info.xsize == 0 || info.ysize == 0 ||
-                info.xsize > static_cast<uint32_t>(INT_MAX) ||
-                info.ysize > static_cast<uint32_t>(INT_MAX))
-            {
+            if (!sr_check_decode_dims(info.xsize, info.ysize, v.err, v.err_code))
                 break;
-            }
 
             is_animation = (info.have_animation == JXL_TRUE);
+            jxl_loop_count = is_animation ? static_cast<int>(info.animation.num_loops) : 1;
             channels = (info.alpha_bits > 0) ? 4 : 3;
+            src_bit_depth = (info.bits_per_sample > 0) ? static_cast<int>(info.bits_per_sample) : 8;
             is16 = (info.bits_per_sample > 8);
             bytes_per_sample = is16 ? 2u : 1u;
             format.num_channels = static_cast<uint32_t>(channels);
@@ -152,15 +156,23 @@ bool load_jxl(Task& v)
 
             if (is_animation)
             {
-                if (JxlDecoderGetFrameHeader(dec, &frame_header) == JXL_DEC_SUCCESS &&
-                    info.animation.tps_numerator > 0)
+                if (JxlDecoderGetFrameHeader(dec, &frame_header) == JXL_DEC_SUCCESS)
                 {
-                    duration_ms = static_cast<int>(
-                        static_cast<double>(frame_header.duration) * 1000.0 *
-                        static_cast<double>(info.animation.tps_denominator) /
-                        static_cast<double>(info.animation.tps_numerator));
-                    if (duration_ms < 0)
-                        duration_ms = 0;
+                    if (v.inImage.empty() && frame_header.is_last == JXL_TRUE)
+                        is_first_frame_last = true;
+                    if (info.animation.tps_numerator > 0)
+                    {
+                        duration_ms = static_cast<int>(
+                            static_cast<double>(frame_header.duration) * 1000.0 *
+                            static_cast<double>(info.animation.tps_denominator) /
+                            static_cast<double>(info.animation.tps_numerator));
+                        if (duration_ms < 0)
+                            duration_ms = 0;
+                    }
+                    else
+                    {
+                        duration_ms = 100;
+                    }
                 }
                 else
                 {
@@ -170,6 +182,19 @@ bool load_jxl(Task& v)
             else
             {
                 duration_ms = 100;
+            }
+
+            if (!v.first_frame_only)
+            {
+                uint64_t frame_sz = static_cast<uint64_t>(info.xsize) * static_cast<uint64_t>(info.ysize) *
+                                    static_cast<uint64_t>(channels) * static_cast<uint64_t>(bytes_per_sample);
+                if (total_decoded_bytes > SR_MAX_BATCH_DECODE_BYTES - frame_sz)
+                {
+                    v.err = "animated jxl decoded frames exceed memory limit";
+                    v.err_code = "oom";
+                    break;
+                }
+                total_decoded_bytes += frame_sz;
             }
 
             if (current_frame)
@@ -202,6 +227,11 @@ bool load_jxl(Task& v)
                 v.inImage.push_back(current_frame);
                 v.inFrame.push_back(duration_ms);
                 current_frame = NULL;
+                if (v.first_frame_only)
+                {
+                    success = true;
+                    break;
+                }
             }
         }
         else if (status == JXL_DEC_SUCCESS)
@@ -222,6 +252,10 @@ bool load_jxl(Task& v)
     {
         v.iccProfile.swap(decoded_icc);
         v.bitDepth = is16 ? 16 : 8;
+        v.inBitDepth = src_bit_depth;
+        bool multi_frame = is_animation && !is_first_frame_last;
+        v.isAnimated = multi_frame || (v.inImage.size() > 1);
+        v.loop_count = v.isAnimated ? jxl_loop_count : 1;
         if (v.save_format.length() == 0) v.save_format = "jxl";
         v.load_format = "jxl";
         return true;
@@ -295,7 +329,7 @@ bool jxl_save(Task& v)
         basic_info.have_animation = JXL_TRUE;
         basic_info.animation.tps_numerator = 1000;
         basic_info.animation.tps_denominator = 1;
-        basic_info.animation.num_loops = 0;
+        basic_info.animation.num_loops = (v.loop_count >= 0) ? static_cast<uint32_t>(v.loop_count) : 0u;
         basic_info.animation.have_timecodes = JXL_FALSE;
     }
     else

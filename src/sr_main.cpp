@@ -498,14 +498,46 @@ int sr_printf(void* p, const wchar_t* fmt, ...)
     return 0;
 }
 
+static std::atomic<uint64_t> g_max_decode_pixels(SR_DEFAULT_MAX_DECODE_PIXELS);
+static thread_local std::string tl_err_msg;
+static thread_local bool tl_has_err = false;
+
+int sr_set_max_decode_pixels(uint64_t maxPixels)
+{
+    if (maxPixels == 0)
+    {
+        g_max_decode_pixels.store(SR_DEFAULT_MAX_DECODE_PIXELS);
+        return 0;
+    }
+    if (maxPixels > SR_MAX_DECODE_DIM * SR_MAX_DECODE_DIM)
+    {
+        sr_set_error("maxDecodePixels exceeds maximum limit");
+        return -1;
+    }
+    g_max_decode_pixels.store(maxPixels);
+    return 0;
+}
+
+uint64_t sr_get_max_decode_pixels()
+{
+    return g_max_decode_pixels.load();
+}
+
 void sr_set_error(const char* err)
 {
+    const char* safe_err = err ? err : "";
+    tl_err_msg = safe_err;
+    tl_has_err = true;
     std::lock_guard<std::mutex> lock(g_mutex);
-    ErrMsg = err;
+    ErrMsg = safe_err;
 }
 
 std::string sr_get_error()
 {
+    if (tl_has_err)
+    {
+        return tl_err_msg;
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     return ErrMsg;
 }
