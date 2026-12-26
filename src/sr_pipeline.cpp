@@ -105,15 +105,27 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
     }
     else
     {
-        sr_printf(stdout, "[SR_VULKAN] start encode thread: %d, imageId :%d, gpu:%s, format:%s, model:%s, noise:%d, scale:%d, to_size:%d_%d, tta:%d, tileSize:%d, to_tile:%d\n",
+        sr_printf(stdout, "[SR_VULKAN] start encode thread: %d, imageId :%d, gpu:%s, format:%s, model:%s, noise:%d, scale:%d, to_size:%lu_%lu, tta:%d, tileSize:%d, to_tile:%d\n",
             thread_id, v.callBack, name, v.save_format.c_str(), waifu2x->mode_name.c_str(), waifu2x->noise, waifu2x->scale, v.toW, v.toH, tta_mode, waifu2x->tilesize, v.tileSize);
     }
 
     int scale_run_count = 1;
     int frame = 0;
+    uint64_t total_out_bytes = 0;
     for (std::list<ncnn::Mat*>::iterator in = v.inImage.begin(); in != v.inImage.end(); in++)
     {
         frame++;
+        if (!*in || (*in)->empty() || (*in)->w <= 0 || (*in)->h <= 0)
+        {
+            v.clear_out_image();
+            v.clear_in_image();
+            v.err = "invalid empty image frame";
+            v.err_code = "io_error";
+            sr_set_error(v.err.c_str());
+            v.isSuc = false;
+            v.update_proc_ms(start);
+            return false;
+        }
         ncnn::Mat& inimage = **in;
         if (in == v.inImage.begin())
         {
@@ -183,6 +195,19 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
             v.update_proc_ms(start);
             return false;
         }
+        const uint64_t frame_out_bytes = outW64 * outH64 * static_cast<uint64_t>(inimage.elemsize);
+        if (frame_out_bytes > SR_MAX_OUTPUT_BYTES || total_out_bytes > SR_MAX_OUTPUT_BYTES - frame_out_bytes)
+        {
+            v.clear_out_image();
+            v.clear_in_image();
+            v.err = "animated output frames exceed maximum memory limit";
+            v.err_code = "oom";
+            sr_set_error(v.err.c_str());
+            v.isSuc = false;
+            v.update_proc_ms(start);
+            return false;
+        }
+        total_out_bytes += frame_out_bytes;
         int toW = static_cast<int>(outW64);
         int toH = static_cast<int>(outH64);
         ncnn::Mat* outimage = new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, inimage.elempack);
@@ -328,22 +353,43 @@ static void* sr_decode(void* args)
         v.first_frame_only = sr_format_is_single_frame(v.save_format);
         struct timespec start;
         timespec_get(&start, TIME_UTC);
-        bool isSuc = sr_image_load(v);
+        bool isSuc = false;
+#if SR_HAS_EXCEPTIONS
+        try
+        {
+            isSuc = sr_image_load(v);
+        }
+        catch (const std::bad_alloc&)
+        {
+            v.clear_in_image();
+            v.inFrame.clear();
+            v.err = "out of memory";
+            v.err_code = "oom";
+            isSuc = false;
+        }
+        catch (...)
+        {
+            v.clear_in_image();
+            v.inFrame.clear();
+            v.err = "internal decode error";
+            v.err_code = "internal_error";
+            isSuc = false;
+        }
+#else
+        isSuc = sr_image_load(v);
+#endif
         v.update_decode_ms(start);
         if (v.fileDate)
         {
             free(v.fileDate);
             v.fileDate = NULL;
         }
-        if (isSuc)
+        if (isSuc && !v.inImage.empty() && v.inImage.front() && !v.inImage.front()->empty())
         {
-            if (!v.inImage.empty() && v.inImage.front())
-            {
-                v.inWidth = v.inImage.front()->w;
-                v.inHeight = v.inImage.front()->h;
-                sr_trim_frames_for_single_frame_format(v);
-            }
-            if (v.modelIndex < 0 && !v.inImage.empty())
+            v.inWidth = v.inImage.front()->w;
+            v.inHeight = v.inImage.front()->h;
+            sr_trim_frames_for_single_frame_format(v);
+            if (v.modelIndex < 0)
             {
                 std::string dimErr;
                 if (!sr_compute_target_dims(v.inImage.front()->w, v.inImage.front()->h, v.scale, v.toW, v.toH, dimErr))
@@ -368,6 +414,7 @@ static void* sr_decode(void* args)
         }
         else
         {
+            v.clear_in_image();
             if (v.err.empty())
                 v.err = "decode picture error";
             if (v.err_code.empty() || v.err_code == "ok")
@@ -394,7 +441,39 @@ static void* sr_encode(void* args)
 
         struct timespec start;
         timespec_get(&start, TIME_UTC);
-        bool isSuc = sr_image_save(v);
+        bool isSuc = false;
+#if SR_HAS_EXCEPTIONS
+        try
+        {
+            isSuc = sr_image_save(v);
+        }
+        catch (const std::bad_alloc&)
+        {
+            if (v.out)
+            {
+                free(v.out);
+                v.out = NULL;
+            }
+            v.outSize = 0;
+            v.err = "out of memory";
+            v.err_code = "oom";
+            isSuc = false;
+        }
+        catch (...)
+        {
+            if (v.out)
+            {
+                free(v.out);
+                v.out = NULL;
+            }
+            v.outSize = 0;
+            v.err = "internal encode error";
+            v.err_code = "internal_error";
+            isSuc = false;
+        }
+#else
+        isSuc = sr_image_save(v);
+#endif
         if (isSuc && !v.outImage.empty() && v.outImage.front())
         {
             v.outWidth = v.outImage.front()->w;
@@ -435,7 +514,34 @@ static void* sr_proc(void* args)
             v.clear_all();
             break;
         }
-        if (!sr_resolve_load_and_infer(v, ltp, "async"))
+        bool inferOk = false;
+#if SR_HAS_EXCEPTIONS
+        try
+        {
+            inferOk = sr_resolve_load_and_infer(v, ltp, "async");
+        }
+        catch (const std::bad_alloc&)
+        {
+            v.clear_out_image();
+            v.clear_in_image();
+            v.err = "out of memory";
+            v.err_code = "oom";
+            v.isSuc = false;
+            inferOk = false;
+        }
+        catch (...)
+        {
+            v.clear_out_image();
+            v.clear_in_image();
+            v.err = "internal inference error";
+            v.err_code = "internal_error";
+            v.isSuc = false;
+            inferOk = false;
+        }
+#else
+        inferOk = sr_resolve_load_and_infer(v, ltp, "async");
+#endif
+        if (!inferOk)
         {
             Tosave.put(v);
             continue;
@@ -568,7 +674,7 @@ int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, 
     return sts;
 }
 
-int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize)
+int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, int qualityOverride)
 {
     SrLifecycleCallGuard guard(true);
     if (!guard.acquired)
@@ -585,9 +691,21 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
         sr_set_error("async queue threads disabled");
         return -1;
     }
+    if (!sr_is_valid_quality_override(qualityOverride))
+    {
+        if (data)
+            free((void*)data);
+        sr_set_error("quality must be in range 1..100");
+        return -1;
+    }
     Task v;
-    AutoTaskId++;
-    v.id = AutoTaskId;
+    int nextId = 0;
+    do
+    {
+        unsigned int raw = static_cast<unsigned int>(AutoTaskId.fetch_add(1)) + 1u;
+        nextId = static_cast<int>(raw & 0x7fffffffu);
+    } while (nextId <= 0 || nextId == -233);
+    v.id = nextId;
     v.fileDate = (void*)data;
     v.fileSize = size;
     v.callBack = callBack;
@@ -596,11 +714,10 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     v.toW = toW;
     v.scale = scale;
     v.tileSize = tileSize;
-    v.webp_quality = sr_get_global_webp_quality();
-    v.avif_quality = sr_get_global_avif_quality();
+    sr_apply_task_quality(v, qualityOverride);
     v.avif_speed = sr_get_global_avif_speed();
     v.auto_transfom = sr_get_global_auto_transform();
-    if ((toH <= 0 || toW <= 0) && scale <= 0)
+    if ((toH <= 0 || toW <= 0) && (!std::isfinite(scale) || scale <= 0.0f))
     {
         if (v.fileDate)
         {
@@ -629,7 +746,7 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     return -1;
 }
 
-int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result)
+int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result, int qualityOverride)
 {
     SrLifecycleCallGuard guard(true);
     if (!guard.acquired)
@@ -637,10 +754,20 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
         sr_set_error("sr_vulkan not init");
         return -1;
     }
-    if ((toH <= 0 || toW <= 0) && scale <= 0)
+    if ((toH <= 0 || toW <= 0) && (!std::isfinite(scale) || scale <= 0.0f))
     {
         sr_set_error("invalid scale params");
         return -1;
+    }
+    if (!sr_is_valid_quality_override(qualityOverride))
+    {
+        Task errTask;
+        errTask.modelIndex = modelIndex;
+        errTask.isSuc = false;
+        errTask.err = "quality must be in range 1..100";
+        errTask.err_code = "invalid_arg";
+        sr_fill_task_result(errTask, result, true);
+        return 1;
     }
 
     std::string saveFormat;
@@ -654,7 +781,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
         errTask.isSuc = false;
         if (sr_format_is_known_unsupported_save(saveFormat))
         {
-            errTask.err = (saveFormat == "avif") ? "avif encoding is not enabled" : "gif encoding is not supported";
+            errTask.err = (saveFormat == "avif") ? "avif encoding is not enabled" : (saveFormat + " encoding is not supported");
             errTask.err_code = "unsupported";
         }
         else
@@ -676,8 +803,7 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     v.toW = toW;
     v.scale = scale;
     v.tileSize = tileSize;
-    v.webp_quality = sr_get_global_webp_quality();
-    v.avif_quality = sr_get_global_avif_quality();
+    sr_apply_task_quality(v, qualityOverride);
     v.avif_speed = sr_get_global_avif_speed();
     v.auto_transfom = sr_get_global_auto_transform();
     v.save_format = saveFormat;
@@ -698,8 +824,9 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
     v.update_decode_ms(decodeStart);
     v.fileDate = NULL;
 
-    if (!isSuc)
+    if (!isSuc || v.inImage.empty() || !v.inImage.front() || v.inImage.front()->empty())
     {
+        v.clear_in_image();
         if (v.err.empty())
             v.err = "decode picture error";
         if (v.err_code.empty() || v.err_code == "ok")
@@ -710,14 +837,11 @@ int sr_process(const unsigned char* data, unsigned int size, int modelIndex, con
         return 1;
     }
 
-    if (!v.inImage.empty() && v.inImage.front())
-    {
-        v.inWidth = v.inImage.front()->w;
-        v.inHeight = v.inImage.front()->h;
-        sr_trim_frames_for_single_frame_format(v);
-    }
+    v.inWidth = v.inImage.front()->w;
+    v.inHeight = v.inImage.front()->h;
+    sr_trim_frames_for_single_frame_format(v);
 
-    if (v.modelIndex < 0 && !v.inImage.empty())
+    if (v.modelIndex < 0)
     {
         std::string dimErr;
         if (!sr_compute_target_dims(v.inImage.front()->w, v.inImage.front()->h, v.scale, v.toW, v.toH, dimErr))
@@ -782,6 +906,14 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
         sr_set_error("invalid raw image dimensions");
         return -1;
     }
+    {
+        std::string dimErr, dimCode;
+        if (!sr_check_decode_dims(static_cast<uint64_t>(width), static_cast<uint64_t>(height), dimErr, dimCode))
+        {
+            sr_set_error(dimErr.c_str());
+            return -1;
+        }
+    }
     if (channels != 3 && channels != 4)
     {
         sr_set_error("channels must be 3 or 4");
@@ -792,7 +924,7 @@ int sr_process_raw(const unsigned char* data, size_t size, int width, int height
         sr_set_error("bitDepth must be 8 or 16");
         return -1;
     }
-    if ((toH <= 0 || toW <= 0) && scale <= 0)
+    if ((toH <= 0 || toW <= 0) && (!std::isfinite(scale) || scale <= 0.0f))
     {
         sr_set_error("invalid scale params");
         return -1;

@@ -7,8 +7,6 @@
 //#else // _WIN32
 // image decoder and encoder with stb
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_PSD
-#define STBI_NO_TGA
 #define STBI_NO_HDR
 #define STBI_NO_PNM
 #define STBI_NO_PIC
@@ -25,6 +23,12 @@
 #include "jpeg_image.h"
 #include "jxl_image.h"
 #include "avif_image.h"
+#include "heif_image.h"
+#include "tiff_image.h"
+#include "jp2_image.h"
+#include "ico_image.h"
+#include "pnm_psd_tga_image.h"
+#include "gif_image.h"
 #include "common_image.h"
 
 static constexpr unsigned long SR_MAX_RESIZE_DIM = 65536UL;
@@ -48,6 +52,10 @@ static bool check_to_resize(Task& v)
             {
                 v.err = "target resize dimensions exceed maximum supported limit";
                 v.err_code = "invalid_arg";
+                return false;
+            }
+            if (!sr_check_resize_work_mem(inimage->w, inimage->h, static_cast<int>(v.toW), static_cast<int>(v.toH), inimage->elempack, v.err, v.err_code))
+            {
                 return false;
             }
             ncnn::Mat* new_mat = new ncnn::Mat();
@@ -119,6 +127,22 @@ bool bmp_save(Task &v)
         return false;
 
     ncnn::Mat& outimage = *v.outImage.front();
+    if (outimage.w <= 0 || outimage.h <= 0 ||
+        (outimage.elempack != 3 && outimage.elempack != 4) ||
+        outimage.elemsize != static_cast<size_t>(outimage.elempack))
+        return false;
+
+    // stbi_write_bmp uses signed 32-bit pixel/file offsets internally
+    const uint64_t src_bytes = static_cast<uint64_t>(outimage.w) * static_cast<uint64_t>(outimage.h) * static_cast<uint64_t>(outimage.elempack);
+    const uint64_t bmp_stride = (static_cast<uint64_t>(outimage.w) * 3ULL + 3ULL) & ~3ULL;
+    const uint64_t bmp_total = 54ULL + bmp_stride * static_cast<uint64_t>(outimage.h);
+    if (src_bytes > static_cast<uint64_t>(INT_MAX) || bmp_total > static_cast<uint64_t>(INT_MAX))
+    {
+        v.err = "bmp image exceeds 2GB limit";
+        v.err_code = "oom";
+        return false;
+    }
+
     WriteData data(outimage.h, outimage.w, outimage.elempack);
     if (data.failed)
         return false;
@@ -150,6 +174,45 @@ bool jpg_save(Task& v)
     return jpeg_save_memery(v, outimage.w, outimage.h, outimage.elempack, (const unsigned char*)outimage.data) != 0;
 }
 
+
+bool tga_save(Task& v)
+{
+    if (v.outImage.empty() || !v.outImage.front() || v.outImage.front()->empty())
+        return false;
+
+    ncnn::Mat& outimage = *v.outImage.front();
+    if (outimage.w <= 0 || outimage.h <= 0 ||
+        (outimage.elempack != 3 && outimage.elempack != 4) ||
+        outimage.elemsize != static_cast<size_t>(outimage.elempack))
+        return false;
+
+    if (outimage.w > 65535 || outimage.h > 65535)
+    {
+        v.err = "tga dimensions exceed 65535 limit";
+        v.err_code = "invalid_arg";
+        return false;
+    }
+
+    const uint64_t src_bytes = static_cast<uint64_t>(outimage.w) * static_cast<uint64_t>(outimage.h) * static_cast<uint64_t>(outimage.elempack);
+    if (src_bytes > static_cast<uint64_t>(INT_MAX) - 64ULL)
+    {
+        v.err = "tga image exceeds 2GB limit";
+        v.err_code = "oom";
+        return false;
+    }
+
+    WriteData data(outimage.h, outimage.w, outimage.elempack);
+    if (data.failed)
+        return false;
+
+    int ok = stbi_write_tga_to_func((stbi_write_func*)write_jpg_to_mem, (void*)&data, outimage.w, outimage.h, outimage.elempack, outimage.data);
+    if (!ok || data.failed || data.writeSize == 0 || data.writeSize > static_cast<size_t>(INT_MAX))
+        return false;
+
+    v.out = data.detach();
+    v.outSize = static_cast<int>(data.writeSize);
+    return true;
+}
 
 bool to_save(Task &v)
 {
@@ -198,6 +261,14 @@ bool to_save(Task &v)
             return false;
         return jxl_save(v);
     }
+    else if (!v.save_format.compare("gif"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        if (!ensure_8bit_outimage(v))
+            return false;
+        return gif_save(v);
+    }
 #ifdef SR_ENABLE_AVIF_ENCODE
     else if (!v.save_format.compare("avif"))
     {
@@ -206,6 +277,40 @@ bool to_save(Task &v)
         return save_avif(v);
     }
 #endif
+    else if (!v.save_format.compare("tiff") || !v.save_format.compare("tif"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        return tiff_save(v);
+    }
+    else if (!v.save_format.compare("jp2"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        return jp2_save(v, false);
+    }
+    else if (!v.save_format.compare("j2k"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        return jp2_save(v, true);
+    }
+    else if (!v.save_format.compare("ico"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        if (!ensure_8bit_outimage(v))
+            return false;
+        return ico_save(v);
+    }
+    else if (!v.save_format.compare("tga"))
+    {
+        if (!check_to_resize(v))
+            return false;
+        if (!ensure_8bit_outimage(v))
+            return false;
+        return tga_save(v);
+    }
     return false;
 }
 
@@ -228,24 +333,30 @@ bool stbi_xload(Task &v)
         int gif_w = 0, gif_h = 0, gif_frames = 0, gif_loop = 1;
         bool gif_alpha = false;
         bool gif_has_dispose_prev = false;
-        if (sr_gif_scan_info(static_cast<const uint8_t*>(v.fileDate), static_cast<size_t>(v.fileSize),
-                             gif_w, gif_h, gif_frames, gif_loop, gif_alpha, &gif_has_dispose_prev))
+        if (!sr_gif_scan_info(static_cast<const uint8_t*>(v.fileDate), static_cast<size_t>(v.fileSize),
+                              gif_w, gif_h, gif_frames, gif_loop, gif_alpha, &gif_has_dispose_prev))
         {
-            if (!sr_check_decode_dims(static_cast<uint64_t>(gif_w), static_cast<uint64_t>(gif_h), v.err, v.err_code))
+            v.err = "invalid or truncated gif";
+            v.err_code = "io_error";
+            ok = false;
+            goto End;
+        }
+        if (!sr_check_decode_dims(static_cast<uint64_t>(gif_w), static_cast<uint64_t>(gif_h), v.err, v.err_code))
+        {
+            ok = false;
+            goto End;
+        }
+        if (!v.first_frame_only && gif_frames > 0)
+        {
+            uint64_t frame_bytes = static_cast<uint64_t>(gif_w) * static_cast<uint64_t>(gif_h) * 4ULL;
+            if (static_cast<uint64_t>(gif_frames) > SR_MAX_BATCH_DECODE_FRAMES ||
+                frame_bytes > SR_MAX_BATCH_DECODE_BYTES ||
+                static_cast<uint64_t>(gif_frames) > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
             {
+                v.err = "animated gif decoded frames exceed memory limit";
+                v.err_code = "oom";
                 ok = false;
                 goto End;
-            }
-            if (!v.first_frame_only && gif_frames > 0)
-            {
-                uint64_t frame_bytes = static_cast<uint64_t>(gif_w) * static_cast<uint64_t>(gif_h) * 4ULL;
-                if (static_cast<uint64_t>(gif_frames) > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
-                {
-                    v.err = "animated gif decoded frames exceed memory limit";
-                    v.err_code = "oom";
-                    ok = false;
-                    goto End;
-                }
             }
         }
 
@@ -283,6 +394,13 @@ bool stbi_xload(Task &v)
                     }
                 }
 
+                if (!v.first_frame_only && static_cast<uint64_t>(decoded_frames) >= SR_MAX_BATCH_DECODE_FRAMES)
+                {
+                    v.err = "animated gif decoded frames exceed frame limit";
+                    v.err_code = "oom";
+                    gif_ok = false;
+                    break;
+                }
                 const size_t pixel_count = static_cast<size_t>(g.w) * static_cast<size_t>(g.h);
                 const size_t frame_bytes = pixel_count * 4u;
                 if (!v.first_frame_only)
@@ -367,7 +485,12 @@ bool stbi_xload(Task &v)
         int info_x = 0, info_y = 0, info_c = 0;
         if (stbi_info_from_memory(static_cast<const stbi_uc*>(v.fileDate), v.fileSize, &info_x, &info_y, &info_c))
         {
-            if (!sr_check_decode_dims(static_cast<uint64_t>(info_x), static_cast<uint64_t>(info_y), v.err, v.err_code))
+            // stbi__bmp_info returns negative height for top-down BMPs
+            const uint64_t abs_x = (info_x < 0) ? 0ULL : static_cast<uint64_t>(info_x);
+            const uint64_t abs_y = (info_y < 0)
+                ? ((info_y == INT_MIN) ? (static_cast<uint64_t>(INT_MAX) + 1ULL) : static_cast<uint64_t>(-static_cast<int64_t>(info_y)))
+                : static_cast<uint64_t>(info_y);
+            if (!sr_check_decode_dims(abs_x, abs_y, v.err, v.err_code))
             {
                 ok = false;
                 goto End;
@@ -376,7 +499,74 @@ bool stbi_xload(Task &v)
 
         if (stbi__jpeg_test(&s)) { pixeldata = stbi__jpeg_load(&s, &x, &y, &c, req_comp, &ri); format = "jpg"; }
         else if (stbi__png_test(&s)) { pixeldata = stbi__png_load(&s, &x, &y, &c, req_comp, &ri); format = "png"; }
-        else if (stbi__bmp_test(&s)) { pixeldata = stbi__bmp_load(&s, &x, &y, &c, req_comp, &ri); format = "bmp"; }
+        else if (stbi__bmp_test(&s))
+        {
+            // Pre-validate BMP header offsets to guard against stbi__bmp_load assertions / negative psize
+            const uint8_t* raw_bmp = static_cast<const uint8_t*>(v.fileDate);
+            const size_t bmp_len = static_cast<size_t>(v.fileSize);
+            bool bmp_hdr_ok = false;
+            if (bmp_len >= 26)
+            {
+                const uint32_t bf_off = static_cast<uint32_t>(raw_bmp[10]) |
+                    (static_cast<uint32_t>(raw_bmp[11]) << 8) |
+                    (static_cast<uint32_t>(raw_bmp[12]) << 16) |
+                    (static_cast<uint32_t>(raw_bmp[13]) << 24);
+                const uint32_t dib_sz = static_cast<uint32_t>(raw_bmp[14]) |
+                    (static_cast<uint32_t>(raw_bmp[15]) << 8) |
+                    (static_cast<uint32_t>(raw_bmp[16]) << 16) |
+                    (static_cast<uint32_t>(raw_bmp[17]) << 24);
+                if (dib_sz == 12 || dib_sz == 40 || dib_sz == 52 || dib_sz == 56 || dib_sz == 108 || dib_sz == 124)
+                {
+                    const uint64_t min_hdr = 14ULL + static_cast<uint64_t>(dib_sz);
+                    if (bmp_len >= min_hdr && bf_off >= min_hdr && bf_off <= bmp_len)
+                        bmp_hdr_ok = true;
+                }
+            }
+            if (!bmp_hdr_ok) { ok = false; goto End; }
+            pixeldata = stbi__bmp_load(&s, &x, &y, &c, req_comp, &ri);
+            format = "bmp";
+        }
+        else
+        {
+            const uint8_t* raw_bytes = static_cast<const uint8_t*>(v.fileDate);
+            const size_t raw_len = static_cast<size_t>(v.fileSize);
+            bool psd_sig = false;
+            SrPsdHeaderInfo psd_info;
+            if (sr_parse_psd_header(raw_bytes, raw_len, psd_info, psd_sig, v.err, v.err_code))
+            {
+                if (!sr_check_decode_dims(static_cast<uint64_t>(psd_info.width), static_cast<uint64_t>(psd_info.height), v.err, v.err_code))
+                {
+                    ok = false;
+                    goto End;
+                }
+                pixeldata = stbi__psd_load(&s, &x, &y, &c, req_comp, &ri, 8);
+                format = "psd";
+                if (!pixeldata && v.err.empty())
+                {
+                    v.err = "failed to decode psd composite image (ensure Maximize Compatibility is enabled)";
+                    v.err_code = "unsupported";
+                }
+            }
+            else if (psd_sig)
+            {
+                ok = false;
+                goto End;
+            }
+            else
+            {
+                SrTgaHeaderInfo tga_info;
+                if (sr_parse_tga_header(raw_bytes, raw_len, tga_info))
+                {
+                    if (!sr_check_decode_dims(static_cast<uint64_t>(tga_info.width), static_cast<uint64_t>(tga_info.height), v.err, v.err_code))
+                    {
+                        ok = false;
+                        goto End;
+                    }
+                    pixeldata = stbi__tga_load(&s, &x, &y, &c, req_comp, &ri);
+                    format = "tga";
+                }
+            }
+        }
         if (!pixeldata || x <= 0 || y <= 0 || c <= 0) { ok = false; goto End; }
         v.isAnimated = false;
         v.loop_count = 1;
@@ -422,8 +612,8 @@ End:
     {
         v.bitDepth = 8;
         v.inBitDepth = 8;
-        if (v.save_format.length() == 0) v.save_format = format;
-        if (!v.save_format.compare("gif")) v.save_format = "webp";
+        if (v.save_format.length() == 0)
+            v.save_format = (format == "psd") ? "png" : format;
         v.load_format = format;
     }
 
@@ -443,31 +633,51 @@ End:
 bool to_load(Task& v)
 {
     bool isSuc = load_webp(v);
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_apng(v);
     }
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_jpeg(v);
     }
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_spng(v);
     }
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_png(v);
     }
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_jxl(v);
     }
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_avif(v);
     }
-    if (!isSuc && v.err_code != "oom")
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
+    {
+        isSuc = load_heif(v);
+    }
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
+    {
+        isSuc = load_tiff(v);
+    }
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
+    {
+        isSuc = load_jp2(v);
+    }
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
+    {
+        isSuc = load_ico(v);
+    }
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
+    {
+        isSuc = load_pnm(v);
+    }
+    if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = stbi_xload(v);
         if (!isSuc && v.err.empty())

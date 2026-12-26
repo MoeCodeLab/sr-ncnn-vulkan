@@ -11,17 +11,18 @@ A cross-platform Python C extension for image/video super-resolution and multi-f
 ### Features
 - **Cross-platform**: Windows, Linux, macOS (Vulkan GPU acceleration & automatic CPU fallback; pure-CPU codec APIs work even without a GPU or Vulkan runtime)
 - **Multi-format Image Codec**:
-  - Supported Input Formats: JPG/JPEG, PNG, BMP, GIF (static/animated), WebP (static/animated), APNG, JPEG XL (JXL, static/animated), AVIF (static/animated)
-  - Supported Output Formats: JPG/JPEG, PNG, BMP, WebP (static/animated), APNG, JPEG XL (JXL, static/animated), AVIF (static/animated, when `sr.HAS_AVIF_ENCODE` is `True`) *(GIF input defaults to WebP when `format=""`)*
+  - **Decode & Encode**: JPG/JPEG, PNG, BMP, GIF (static/animated), WebP (static/animated), APNG, JPEG XL (JXL, static/animated), AVIF (static/animated; encoding requires `sr.HAS_AVIF_ENCODE`), **TIFF (`.tif`/`.tiff`)**, **JPEG 2000 (`.jp2`/`.j2k`)**, **ICO** (≤256×256 PNG-in-ICO), and **TGA**
+  - **Decode Only**: **CUR**, **PNM (`P1`–`P6`)**, **PSD** (RGB composite layer), plus **HEIF / HEIC** via the optional runtime plugin [sr-vulkan-plugin-heif](https://github.com/MoeCodeLab/sr-vulkan-plugin-heif)
+  - Ships with visually lossless sweet-spot default qualities (WebP `80` / JPEG `85` / AVIF `75` / JXL `90` / GIF `90`) plus per-call `quality` override
 - **High Bit-Depth & Color Management**:
-  - Supports 16-bit input/output for PNG / APNG / JXL and 8/10/12-bit AVIF input (8/12-bit AVIF output); automatically downcasts to 8-bit when exporting to JPG / WebP / BMP
-  - Preserves embedded RGB ICC profiles across PNG, APNG, JXL, JPEG, WebP, and AVIF; raw pixel decoders (`decodeRaw` / `AnimDecoder`) automatically convert wide-gamut ICC (e.g. Display P3) to sRGB
+  - Supports 16-bit input/output for PNG / APNG / JXL / TIFF / JP2 / J2K, 16-bit PNM input, 8/10/12-bit AVIF input (8/12-bit AVIF output), and 8/10/12-bit HEIF plugin input; automatically downcasts to 8-bit when exporting to JPG / WebP / BMP / ICO / TGA
+  - Preserves/extracts embedded RGB ICC profiles across PNG, APNG, JXL, JPEG, WebP, AVIF, TIFF, JP2, and HEIF; raw pixel decoders (`decodeRaw` / `AnimDecoder`) automatically convert wide-gamut ICC (e.g. Display P3) to sRGB
 - **Rich Model Support & Dynamic Registration**: Built-in presets across Waifu2x, Real-CUGAN, RealSR, Real-ESRGAN, APISR, ClearReality, Ani4K v2, Nomos8k, AnimeJaNai / IllustrationJaNai / MangaJaNai, OpenModelDB models, and auto-routing presets (standard & TTA modes), plus runtime custom ncnn model registration via `registerModel()`
 - **Flexible Execution Modes**:
   - **Synchronous SR**: `process()` for single-image calls; `processRaw()` for zero-codec raw RGB/RGBA pixel buffers
   - **Asynchronous Pipeline**: `add()` + `load2()` multi-threaded queues for high-throughput batch workloads
   - **Video Super-Resolution**: `upscale_video()` via dual FFmpeg raw pipes, supporting 8-bit and 10-bit SDR/HDR video with lossless audio/subtitle stream copy
-  - **Standalone Pure-CPU Codec**: Without calling `init()` / `initSet()`, use `probe()` for header inspection, `decodeRaw()` for raw pixels (including `bgra` for Qt `QImage`), `AnimDecoder` for streaming frame-by-frame animation playback, and `convert()` for format conversion & resizing
+  - **Standalone Pure-CPU Codec**: Without calling `init()` / `initSet()`, use `probe()` for header inspection, `decodeRaw()` for raw pixels (including `bgra` for Qt `QImage`), `AnimDecoder` for streaming frame-by-frame animation playback, `convert()` for format conversion & resizing, and `convertSlices()` for GIL-free image slice rearrangement
 
 ---
 
@@ -159,16 +160,16 @@ models/
 
 ### 0. One-Line File Upscaling (`upscale_image`, pass input & output paths directly)
 
-The fastest way to get started: automatically initializes GPU/CPU, infers output format from the file extension (`.jpg`/`.png`/`.webp`/`.bmp`/`.apng`/`.jxl`/`.avif`), and defaults to the model's native scale:
+The fastest way to get started: automatically initializes GPU/CPU, infers output format from the file extension (`.jpg`/`.png`/`.webp`/`.bmp`/`.gif`/`.apng`/`.jxl`/`.avif`), and defaults to the model's native scale:
 
 ```python
 from sr_vulkan import upscale_image
 
 res = upscale_image("input.jpg", "output.png", model_path="/path/to/models")
 print(res)
-# Or customize model / scale / exact dimensions:
-# upscale_image("in.png", "out.jxl", model_index=sr.MODEL_REALCUGAN_PRO_UP2X, scale=2.0)
-# upscale_image("in.jpg", "out.webp", width=1920, height=1080)
+# Or customize model / scale / exact dimensions / quality:
+# upscale_image("in.png", "out.jxl", model_index=sr.MODEL_REALCUGAN_PRO_UP2X, scale=2.0, quality=90)
+# upscale_image("in.jpg", "out.webp", width=1920, height=1080, quality=85)
 ```
 
 > If `sr.init()` / `sr.setModelPath()` / `sr.initSet()` were already called, `upscale_image()` reuses the active device and loaded model cache with zero re-initialization overhead.
@@ -202,10 +203,11 @@ res = sr.process(
     data=img_data,
     modelIndex=sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X,
     scale=2.0,
-    format="png",  # "" keeps input format; supported: "", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"
+    format="png",  # "" keeps input format; supported: "", "jpg", "jpeg", "png", "bmp", "gif", "webp", "apng", "jxl", "avif"
+    quality=None,  # optional 1..100 per-call output quality override (does not mutate global defaults)
 )
 # Or resize to exact output dimensions:
-# res = sr.process(img_data, sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X, width=1000, height=1000, format="webp", tileSize=200)
+# res = sr.process(img_data, sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X, width=1000, height=1000, format="webp", tileSize=200, quality=85)
 
 if res and res["data"]:
     with open(f"output.{res['format']}", "wb") as f:
@@ -358,7 +360,7 @@ sr.registerModel(
 - Returns a registered odd `modelIndex >= 1` for standard mode, or `-1` on error (check `sr.getLastError()`).
 - **TTA Mode**: Use `modelIndex + 1` to run the same registered model with Test-Time Augmentation.
 - **Idempotent Re-registration**: Calling `registerModel()` again with the same `(modelName, modelDir)` updates its metadata if changed and returns the existing `modelIndex`.
-- **CPU vs. GPU**: Models using `"realesrgan"` require a Vulkan GPU (`gpuId >= 0`); `"waifu2x"`, `"realcugan"`, and `"realsr"` support both Vulkan GPU and CPU (`gpuId = -1`).
+- **Device Support**: All four engines (`"realesrgan"`, `"waifu2x"`, `"realcugan"`, and `"realsr"`) support both Vulkan GPU (`gpuId >= 0`) and CPU (`gpuId = -1`).
 
 ### Example
 
@@ -394,7 +396,7 @@ sr.stop(wait=True)
 
 ---
 
-## Standalone Pure-CPU Codec (`probe` / `decodeRaw` / `AnimDecoder` / `convert`)
+## Standalone Pure-CPU Codec (`probe` / `decodeRaw` / `AnimDecoder` / `convert` / `convertSlices`)
 
 All APIs below run **without calling `init()` or `initSet()`** (no GPU or Vulkan required), release the GIL throughout C++ execution, and use conservative resolution-adaptive multithreading for large images while keeping small images single-threaded.
 
@@ -435,21 +437,63 @@ with sr.AnimDecoder(anim_bytes, maxEdge=1080, pixelFormat="bgra") as dec:
 
 ### 3. Synchronous Format Conversion & Resize (`convert`)
 
-Preserves high bit depth (e.g. 16-bit PNG ↔ 16-bit JXL / 12-bit AVIF) and RGB ICC profiles, returning a `load2()` / `process()`-compatible dict:
+Preserves high bit depth (e.g. 16-bit PNG ↔ 16-bit JXL / TIFF / JP2 / 12-bit AVIF), static/animated GIF encoding, and RGB ICC profiles, returning a `load2()` / `process()`-compatible dict. All encoding APIs accept an optional per-call `quality` (`1..100`) overriding global defaults (WebP `80` / JPEG `85` / AVIF `75` / JXL `90` / GIF `90`):
 
 ```python
 sr.setWebpQuality(85)
 sr.setAutoTransform(True)
 
-# Format conversion (keep original resolution; supports webp / jxl / avif / png / jpg / apng / bmp)
+# Format conversion (keep original resolution; supports webp / jxl / avif / png / jpg / gif / apng / bmp / tiff / jp2 / j2k / ico / tga)
 res = sr.convert(img_data, "webp")
 if res and res["data"]:
     webp_bytes = res["data"]
 
-# Format conversion + resize (both width > 0 and height > 0 required to resize)
-resized_res = sr.convert(img_data, "jxl", width=320, height=240)
+# Format conversion + resize + per-call quality (100 = lossless for WebP/AVIF/JXL)
+resized_res = sr.convert(img_data, "jxl", width=320, height=240, quality=90)
 if resized_res and resized_res["data"]:
     resized_bytes = resized_res["data"]
+```
+
+### 4. GIL-Free Image Slice Rearrangement (`convertSlices`)
+
+Splits an image into `N` strips along `axis="y"` (vertical, default) or `axis="x"` (horizontal), with the last slice absorbing `dim % N`, and reassembles them in the requested 0-based order entirely in C++ with the GIL released:
+
+```python
+# 1. Integer N shorthand: reverse vertical order [N-1, ..., 1, 0]
+res = sr.convertSlices(img_data, 10, quality=80)
+
+# 2. Custom 0-based permutation (slices[i] is the source slice placed at output index i)
+res2 = sr.convertSlices(img_data, [0, 2, 1], format="jpg", axis="x", quality=85)
+if res and res["errorCode"] == "ok":
+    out_bytes = res["data"]
+```
+
+### 5. Supported Formats & Optional HEIF/HEIC Plugin
+
+| Format | Decode (`probe` / `decodeRaw` / Input) | Encode (`convert` / `add` / `process`) | Bit Depth & Notes |
+| :--- | :---: | :---: | :--- |
+| `jpg` / `jpeg` | ✅ | ✅ | 8-bit, EXIF orientation, ICC & fast DCT downscaling |
+| `png` / `apng` | ✅ (animated) | ✅ (animated) | 8/16-bit, EXIF & ICC |
+| `webp` | ✅ (animated) | ✅ (animated) | 8-bit, EXIF, ICC & native scaling |
+| `gif` | ✅ (animated) | ✅ (animated) | 8-bit, built-in palette quantization encoder |
+| `jxl` | ✅ (animated) | ✅ (animated) | 8/16-bit, EXIF, ICC, lossy & lossless |
+| `avif` | ✅ (animated) | ✅ (animated, `HAS_AVIF_ENCODE`) | 8/10/12-bit input, 8/12-bit output |
+| `tiff` / `tif` | ✅ | ✅ | 8/16-bit, all 8 EXIF orientations, ICC & lossless Deflate write |
+| `jp2` / `j2k` | ✅ | ✅ | 8/16-bit, JP2 container & raw J2K codestream, sYCC & ICC |
+| `bmp` | ✅ | ✅ | 8-bit |
+| `ico` / `cur` | ✅ | `ico` ✅ / `cur` ❌ | Picks largest entry (PNG & DIB+AND mask); `ico` write ≤256×256, `cur` defaults to `png` |
+| `tga` | ✅ | ✅ | 8-bit (uncompressed & RLE decode; 24/32-bit write) |
+| `pnm` (`pbm`/`pgm`/`ppm`) | ✅ | ❌ | `P1`–`P6` (8/16-bit) decode; defaults to `png` on save |
+| `psd` | ✅ | ❌ | 8/16-bit RGB composite layer decode; defaults to `png` on save |
+| `heic` / `heif` | 🔌 Plugin | ❌ | Enabled automatically via [sr-vulkan-plugin-heif](https://github.com/MoeCodeLab/sr-vulkan-plugin-heif) (8/10/12-bit + ICC); defaults to `png` on save |
+
+The core `sr-vulkan` package remains **100% MIT-licensed** with zero bundled HEVC codec binaries. Installing the optional `sr-vulkan-plugin-heif` package enables automatic discovery on `import sr_vulkan` (you can also point to a system `libheif` shared library via `SR_VULKAN_HEIF_LIB` or `sr.registerHeifLibrary(path)`):
+
+```python
+import sr_vulkan as sr
+
+print("HEIF plugin:", sr.hasHeifPlugin(), sr.getHeifVersion())
+# Once sr-vulkan-plugin-heif is installed, probe / decodeRaw / convert / process / AnimDecoder support .heic/.heif seamlessly.
 ```
 
 ---
@@ -462,12 +506,13 @@ For full type annotations, docstrings, and built-in `MODEL_*` constants, see [sr
 | :--- | :--- |
 | **Lifecycle & Device** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop(wait=False)` |
 | **Models** | `setModelPath(path=None)`, `registerModel(...)`, `unregisterModel(modelIndex)`, `getModelName(modelIndex)`, `getModelList()` |
-| **Configuration** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAvifQuality(quality)`, `setAvifSpeed(speed)`, `setAutoTransform(flag)`, `setMaxDecodePixels(maxPixels)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
-| **Standalone Codec** | `probe(data, autoTransform=None)`, `decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat="auto")`, `AnimDecoder(...)`, `convert(data, format="", width=0, height=0, autoTransform=None)` |
+| **Configuration** | `setDebug(isDebug)`, `setWebpQuality(quality)` *(default 80)*, `setAvifQuality(quality)` *(default 75)*, `setAvifSpeed(speed)` *(default 6)*, `setJpegQuality(quality)` *(default 85)*, `setJxlQuality(quality)` *(default 90)*, `setGifQuality(quality)` *(default 90)*, `setAutoTransform(flag)`, `setMaxDecodePixels(maxPixels)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
+| **Standalone Codec** | `probe(data, autoTransform=None)`, `decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat="auto", bitDepth=8)`, `AnimDecoder(...)`, `convert(data, format="", width=0, height=0, autoTransform=None, quality=None)`, `convertSlices(data, slices, format="", width=0, height=0, autoTransform=False, axis="y", quality=None)` |
+| **HEIF Runtime Plugin** | `registerHeifLibrary(path)`, `hasHeifPlugin()`, `getHeifVersion()` |
 | **Synchronous SR** | `process(...)`, `processRaw(...)` |
 | **Async Task Queue** | `add(...)`, `load2(block=0)`, `load(block=0)` *(deprecated)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
 | **High-Level File & Video Helpers** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
-| **Diagnostics & Capabilities** | `getLastError()`, `getVersion()`, `HAS_AVIF_ENCODE` |
+| **Diagnostics & Capabilities** | `getLastError()`, `getVersion()`, `HAS_AVIF_ENCODE`, `HAS_SYNC_STOP` |
 
 ---
 
@@ -477,7 +522,7 @@ For full type annotations, docstrings, and built-in `MODEL_*` constants, see [sr
   - [test/demo_sync_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_sync_sr.py) — Synchronous single-image super-resolution (`init` → `setModelPath` → `initSet` → `process` → `stop`)
   - [test/demo_threading_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_threading_sr.py) — Asynchronous multi-threaded batch super-resolution (`add` / `load2`)
   - [test/demo_custom_model.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_custom_model.py) — Custom model registration (`registerModel` + `process`)
-  - [test/demo_convert_fmt.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_convert_fmt.py) — Synchronous format conversion & resizing (`convert`)
+  - [test/demo_convert_fmt.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_convert_fmt.py) — Synchronous format conversion, resizing, slice rearrangement & per-call quality (`convert` / `convertSlices`)
   - [test/demo_video_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_video_sr.py) — Synchronous video super-resolution (`upscale_video`, 8-bit & 10-bit)
 - **Integration Tests**: See [test/integration/README.md](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/integration/README.md)
 
@@ -485,9 +530,10 @@ For full type annotations, docstrings, and built-in `MODEL_*` constants, see [sr
 
 ## Build from Source
 
-Building bundled `libaom` (AVIF support) requires `perl` (plus `nasm` or `yasm` on x86/x64). CMake enables AVIF decoding only by default; pass `-DSR_ENABLE_AVIF_ENCODE=ON` to include AVIF encoding.
+Initialize all submodules first (`ncnn`, `libwebp`, `libjpeg-turbo`, `zlib-ng`, `libjxl`, `libavif`, `aom`, `libtiff`, `openjpeg`). Building bundled `libaom` (AVIF support) requires `perl` (plus `nasm` or `yasm` on x86/x64). CMake enables AVIF encoding by default (`-DSR_ENABLE_AVIF_ENCODE=ON`; pass `OFF` for decode-only builds).
 
 ```shell
+git submodule update --init --recursive
 pip install wheel
 python setup.py bdist_wheel
 ```

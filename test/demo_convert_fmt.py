@@ -1,5 +1,5 @@
-"""同步图片格式转换与缩放示例（无需 init / initSet）。
-Synchronous image format conversion and resize demo (no init / initSet required).
+"""同步图片格式转换、缩放、切片重排与质量覆盖示例（无需 init / initSet）。
+Synchronous image format conversion, resize, slice rearrangement, and per-call quality demo (no init / initSet required).
 """
 
 from pathlib import Path
@@ -40,6 +40,19 @@ def main():
     print(
         f"Saved: {resized_path} ({resized_res['outWidth']}x{resized_res['outHeight']}, "
         f"{resized_res['bitDepth']}-bit, {len(resized)} bytes, tick={resized_res['tick']:.3f}s)"
+    )
+
+    # 3. 切片重排 + 单次质量覆盖（全程释放 GIL）
+    # 3. Slice rearrangement + per-call quality override (GIL released)
+    sliced_res = sr.convertSlices(data, 10, format="webp", quality=80)
+    if not sliced_res or not sliced_res["data"]:
+        err = (sliced_res["error"] if sliced_res else "") or sr.getLastError()
+        raise RuntimeError(f"convertSlices failed: {err}")
+    sliced_path = OUTPUT_DIR / f"convert_slices.{sliced_res['format']}"
+    sliced_path.write_bytes(sliced_res["data"])
+    print(
+        f"Saved: {sliced_path} ({sliced_res['outWidth']}x{sliced_res['outHeight']}, "
+        f"{len(sliced_res['data'])} bytes, tick={sliced_res['tick']:.3f}s)"
     )
 
 

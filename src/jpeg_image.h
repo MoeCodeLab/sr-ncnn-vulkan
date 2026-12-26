@@ -240,6 +240,7 @@ SR_NOINLINE static bool jpeg_decompress_core(const unsigned char* buffer, int le
 }
 
 SR_NOINLINE static bool jpeg_compress_core(int w, int h, int c, const unsigned char* pixeldata,
+                                           int quality,
                                            const uint8_t* icc_data, size_t icc_len,
                                            unsigned char** outbuf, unsigned long* outlen)
 {
@@ -287,7 +288,8 @@ SR_NOINLINE static bool jpeg_compress_core(int w, int h, int c, const unsigned c
     cinfo.comp_info[2].h_samp_factor = 1;
     cinfo.comp_info[2].v_samp_factor = 1;
 
-    jpeg_set_quality(&cinfo, 98, TRUE);
+    const int clamped_quality = (quality < 1) ? 1 : ((quality > 100) ? 100 : quality);
+    jpeg_set_quality(&cinfo, clamped_quality, TRUE);
 
     jpeg_start_compress(&cinfo, TRUE);
 
@@ -381,7 +383,7 @@ int jpeg_save_memery(Task& v, int w, int h, int c, const unsigned char* pixeldat
     const uint8_t* icc_data = v.iccProfile.empty() ? NULL : v.iccProfile.data();
     size_t icc_len = v.iccProfile.size();
 
-    if (!jpeg_compress_core(w, h, c, pixeldata, icc_data, icc_len, &outbuf, &outlen))
+    if (!jpeg_compress_core(w, h, c, pixeldata, v.jpeg_quality, icc_data, icc_len, &outbuf, &outlen))
     {
         if (outbuf)
             free(outbuf);

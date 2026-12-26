@@ -46,6 +46,15 @@ static PyObject*
 sr_py_set_avif_speed(PyObject* self, PyObject* args);
 
 static PyObject*
+sr_py_set_jpeg_quality(PyObject* self, PyObject* args);
+
+static PyObject*
+sr_py_set_jxl_quality(PyObject* self, PyObject* args);
+
+static PyObject*
+sr_py_set_gif_quality(PyObject* self, PyObject* args);
+
+static PyObject*
 sr_py_set_auto_transform(PyObject* self, PyObject* args);
 
 static PyObject*
@@ -82,6 +91,9 @@ static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
+sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
 sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
@@ -89,6 +101,15 @@ sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs);
 
 static PyObject*
 sr_py_set_max_decode_pixels(PyObject* self, PyObject* args);
+
+static PyObject*
+sr_py_register_heif_library(PyObject* self, PyObject* args);
+
+static PyObject*
+sr_py_has_heif_plugin(PyObject* self, PyObject* args);
+
+static PyObject*
+sr_py_get_heif_version(PyObject* self, PyObject* args);
 
 // Deprecated: use sr_py_load2() instead.
 static PyObject*
@@ -151,14 +172,14 @@ static PyMethodDef SrMethods[] = {
      "setWebpQuality(quality) -> int\n\n"
      "Set WebP output encoding quality (positional argument only).\n"
      "Args:\n"
-     "    quality: Quality from 1 (smaller output, lower quality) to 100 (best quality, default 100).\n"
+     "    quality: Quality from 1 to 99 (lossy WebP) or 100 (lossless WebP, default 80).\n"
      "Returns:\n"
      "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
     {"setAvifQuality", (PyCFunction)sr_py_set_avif_quality, METH_VARARGS,
      "setAvifQuality(quality) -> int\n\n"
      "Set AVIF output encoding quality (positional argument only).\n"
      "Args:\n"
-     "    quality: Quality from 1 to 100 (100 = lossless, default 80).\n"
+     "    quality: Quality from 1 to 100 (100 = lossless, default 75).\n"
      "Returns:\n"
      "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
     {"setAvifSpeed", (PyCFunction)sr_py_set_avif_speed, METH_VARARGS,
@@ -168,6 +189,27 @@ static PyMethodDef SrMethods[] = {
      "    speed: Speed from 0 (slowest, best compression) to 10 (fastest, default 6).\n"
      "Returns:\n"
      "    0 on success, -1 if speed is out of range (0..10) or invalid.\n"},
+    {"setJpegQuality", (PyCFunction)sr_py_set_jpeg_quality, METH_VARARGS,
+     "setJpegQuality(quality) -> int\n\n"
+     "Set JPEG output encoding quality (positional argument only).\n"
+     "Args:\n"
+     "    quality: Quality from 1 to 100 (default 85).\n"
+     "Returns:\n"
+     "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
+    {"setJxlQuality", (PyCFunction)sr_py_set_jxl_quality, METH_VARARGS,
+     "setJxlQuality(quality) -> int\n\n"
+     "Set JPEG XL output encoding quality (positional argument only).\n"
+     "Args:\n"
+     "    quality: Quality from 1 to 99 (lossy via Butteraugli distance; 90 = distance 1.0, default 90) or 100 (lossless).\n"
+     "Returns:\n"
+     "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
+    {"setGifQuality", (PyCFunction)sr_py_set_gif_quality, METH_VARARGS,
+     "setGifQuality(quality) -> int\n\n"
+     "Set GIF output quantization quality (positional argument only).\n"
+     "Args:\n"
+     "    quality: Quality from 1 to 100 (default 90).\n"
+     "Returns:\n"
+     "    0 on success, -1 if quality is out of range (1..100) or invalid.\n"},
     {"setAutoTransform", (PyCFunction)sr_py_set_auto_transform, METH_VARARGS,
      "setAutoTransform(flag) -> int\n\n"
      "Enable or disable automatic EXIF orientation transform on decode (positional argument only).\n"
@@ -196,35 +238,39 @@ static PyMethodDef SrMethods[] = {
      "Returns:\n"
      "    Current LRU cache capacity (default 6; 0 means caching is disabled).\n"},
     {"add", (PyCFunction)sr_py_add, METH_VARARGS | METH_KEYWORDS,
-     "add(data, modelIndex, backId, scale, format='', tileSize=0) -> int\n"
-     "add(data, modelIndex, backId, width, height, format='', tileSize=0) -> int\n\n"
+     "add(data, modelIndex, backId, scale, format='', tileSize=0, quality=None) -> int\n"
+     "add(data, modelIndex, backId, width, height, format='', tileSize=0, quality=None) -> int\n\n"
      "Enqueue an asynchronous super-resolution (or resize/format-conversion) task.\n"
      "Args:\n"
-     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl).\n"
+     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl, avif).\n"
      "    modelIndex: Built-in MODEL_* constant, custom index from registerModel() (index + 1 for TTA),\n"
      "        or < 0 to skip SR inference and only resize/convert.\n"
      "    backId: User-defined integer callback ID returned with the result in load2() (or deprecated load()).\n"
      "    scale: Target upscale ratio (> 0; mutually exclusive with width/height).\n"
      "    width, height: Target output dimensions in pixels (> 0; mutually exclusive with scale).\n"
      "    format: Optional export format ('' keeps input format; gif defaults to webp).\n"
-     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl'.\n"
+     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl', and 'avif' (when HAS_AVIF_ENCODE is True).\n"
      "    tileSize: Optional tile size (0 = auto-select by model and GPU memory; lower reduces memory).\n"
+     "    quality: Optional per-call output quality (1..100, applies to jpg/webp/avif/jxl; 100 = lossless for webp/avif/jxl).\n"
+     "        None (default) uses global/default quality settings.\n"
      "Returns:\n"
-     "    Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format;\n"
+     "    Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format/quality;\n"
      "    -2 on invalid parameters; -3 on invalid data.\n"},
     {"process", (PyCFunction)sr_py_process, METH_VARARGS | METH_KEYWORDS,
-     "process(data, modelIndex, scale, format='', tileSize=0) -> dict | None\n"
-     "process(data, modelIndex, width, height, format='', tileSize=0) -> dict | None\n\n"
+     "process(data, modelIndex, scale, format='', tileSize=0, quality=None) -> dict | None\n"
+     "process(data, modelIndex, width, height, format='', tileSize=0, quality=None) -> dict | None\n\n"
      "Synchronously run super-resolution (or resize/format-conversion) and return a load2()-compatible dict.\n"
      "Args:\n"
-     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl; 8/16-bit).\n"
+     "    data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp, apng, jxl, avif; 8/16-bit).\n"
      "    modelIndex: Built-in MODEL_* constant, custom index from registerModel() (index + 1 for TTA),\n"
      "        or < 0 to skip SR inference and only resize/convert.\n"
      "    scale: Target upscale ratio (> 0; mutually exclusive with width/height).\n"
      "    width, height: Target output dimensions in pixels (> 0; mutually exclusive with scale).\n"
      "    format: Optional export format ('' keeps input format; gif defaults to webp).\n"
-     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl'.\n"
+     "        Supported: '', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'apng', 'jxl', and 'avif' (when HAS_AVIF_ENCODE is True).\n"
      "    tileSize: Optional tile size (0 = auto-select by model and GPU memory; lower reduces memory).\n"
+     "    quality: Optional per-call output quality (1..100, applies to jpg/webp/avif/jxl; 100 = lossless for webp/avif/jxl).\n"
+     "        None (default) uses global/default quality settings.\n"
      "Returns:\n"
      "    Dict with the same keys as load2() (including 'bitDepth'), or None if not initialized or invalid args.\n"},
     {"processRaw", (PyCFunction)sr_py_process_raw, METH_VARARGS | METH_KEYWORDS,
@@ -244,7 +290,7 @@ static PyMethodDef SrMethods[] = {
      "    Dict with load2()-compatible keys plus 'channels' and 'bitDepth', where 'data' is raw RGB/RGBA bytes,\n"
      "    or None if not initialized or invalid args.\n"},
     {"convert", (PyCFunction)sr_py_convert, METH_VARARGS | METH_KEYWORDS,
-     "convert(data, format='', width=0, height=0, autoTransform=None) -> dict | None\n\n"
+     "convert(data, format='', width=0, height=0, autoTransform=None, quality=None) -> dict | None\n\n"
      "Synchronously convert image format and/or resize an image (does not require init/initSet),\n"
      "returning a load2()-compatible dict.\n"
      "Args:\n"
@@ -254,22 +300,44 @@ static PyMethodDef SrMethods[] = {
      "    width: Optional target width in pixels (resize occurs only when both width > 0 and height > 0).\n"
      "    height: Optional target height in pixels (resize occurs only when both width > 0 and height > 0).\n"
      "    autoTransform: Optional per-call EXIF/container orientation override (None uses global setting).\n"
+     "    quality: Optional per-call output quality (1..100, applies to jpg/webp/avif/jxl; 100 = lossless for webp/avif/jxl).\n"
+     "        None (default) uses global/default quality settings.\n"
      "Returns:\n"
      "    Dict with the same keys as load2() ('data' is None and 'errorCode' is 'unsupported'/'invalid_arg'/'io_error'/'oom' on error),\n"
      "    or None on Python argument-type failure.\n"},
+    {"convertSlices", (PyCFunction)sr_py_convert_slices, METH_VARARGS | METH_KEYWORDS,
+     "convertSlices(data, slices, format='', width=0, height=0, autoTransform=False, axis='y', quality=None) -> dict | None\n\n"
+     "Split an image into N slices along `axis` (the last slice absorbs remainder dim % N)\n"
+     "and reassemble them in the requested 0-based order with GIL released (does not require init/initSet).\n"
+     "Args:\n"
+     "    data: Input image bytes (bytes/bytearray/memoryview).\n"
+     "    slices: Either an int N (shorthand for reverse order [N-1, ..., 1, 0]; N <= 1 is a no-op),\n"
+     "        or a 0-based permutation of 0..N-1 (e.g. [0, 2, 1]) where slices[i] is the source slice\n"
+     "        placed at output position i. Identity orders without format/resize/quality bypass decode/re-encode.\n"
+     "    format: Optional export format ('' keeps input format; same options as convert()).\n"
+     "    width, height: Optional target resize dimensions applied after slice rearrangement.\n"
+     "    autoTransform: EXIF/container orientation handling (default False to match PIL raw pixel layout;\n"
+     "        pass None to use global setAutoTransform(), or True to apply orientation before slicing).\n"
+     "    axis: Slicing axis: 'y' for horizontal strips stacked vertically (default) or 'x' for vertical strips.\n"
+     "    quality: Optional per-call output quality (1..100, applies to jpg/webp/avif/jxl; 100 = lossless for webp/avif/jxl).\n"
+     "        None (default) uses global/default quality settings.\n"
+     "Returns:\n"
+     "    Dict with the same keys as load2()/convert(), or None on Python argument-type failure.\n"},
     {"decodeRaw", (PyCFunction)sr_py_decode_raw, METH_VARARGS | METH_KEYWORDS,
-     "decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat='auto') -> dict\n\n"
-     "Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit raw pixels without init/initSet.\n"
+     "decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat='auto', bitDepth=8) -> dict\n\n"
+     "Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit or 16-bit raw pixels without init/initSet.\n"
      "Args:\n"
      "    data: Input image bytes.\n"
      "    maxEdge: Optional maximum width/height edge in pixels (<= 0 disables).\n"
      "    autoTransform: Optional per-call EXIF/container orientation override (None uses global setting).\n"
      "    maxWidth: Optional maximum output width in pixels (<= 0 disables; downscale only).\n"
      "    maxHeight: Optional maximum output height in pixels (<= 0 disables; downscale only).\n"
-     "    pixelFormat: Output layout: 'auto' (default), 'rgb', 'rgba', 'bgra', or 'auto_bgra'.\n"
+     "    pixelFormat: Output layout: 'auto' (default), 'rgb', 'rgba', 'bgra', 'auto_bgra', or 'auto_qt'\n"
+     "        ('auto_qt': 8-bit -> rgb/bgra for Qt RGB888/ARGB32; 16-bit -> 4ch rgba for Qt RGBX64/RGBA64).\n"
+     "    bitDepth: Output bit depth per channel: 8 (default, uint8), 16 (native uint16), or 0 (adaptive).\n"
      "Returns:\n"
      "    Dict with keys 'data' (bytes | None), 'width', 'height', 'channels', 'pixelFormat',\n"
-     "    'origWidth', 'origHeight', 'bitDepth', 'format', 'isAnimated', 'error', and 'errorCode'.\n"},
+     "    'origWidth', 'origHeight', 'bitDepth', 'outBitDepth', 'hasAlpha', 'format', 'isAnimated', 'error', and 'errorCode'.\n"},
     {"probe", (PyCFunction)sr_py_probe, METH_VARARGS | METH_KEYWORDS,
      "probe(data, autoTransform=None) -> dict\n\n"
      "Read image header metadata without decoding pixels (no init/initSet required).\n"
@@ -427,6 +495,20 @@ static PyMethodDef SrMethods[] = {
      "    modelIndex: Model index returned by registerModel() (normal or TTA index).\n"
      "Returns:\n"
      "    0 on success, or -1 if invalid or built-in (check getLastError()).\n"},
+    {"registerHeifLibrary", (PyCFunction)sr_py_register_heif_library, METH_VARARGS,
+     "registerHeifLibrary(path) -> bool\n\n"
+     "Register and load an external libheif shared library (e.g. from sr-vulkan-plugin-heif)\n"
+     "for runtime HEIF/HEIC decoding.\n"
+     "Args:\n"
+     "    path: Path to libheif shared library (heif.dll / libheif.so.1 / libheif.dylib).\n"
+     "Returns:\n"
+     "    True if loaded successfully, else False (check getLastError()).\n"},
+    {"hasHeifPlugin", (PyCFunction)sr_py_has_heif_plugin, METH_NOARGS,
+     "hasHeifPlugin() -> bool\n\n"
+     "Return True if a compatible libheif shared library is loaded and ready for HEIF/HEIC decoding.\n"},
+    {"getHeifVersion", (PyCFunction)sr_py_get_heif_version, METH_NOARGS,
+     "getHeifVersion() -> str\n\n"
+     "Return the loaded libheif version string, or '' if no HEIF plugin is loaded.\n"},
     {NULL, NULL, 0, NULL}        /* Sentinel */
 };
 
@@ -506,5 +588,5 @@ static struct PyModuleDef sr_vulkan_module = {
 };
 
 
-static const char* Version = "3.2.0";
+static const char* Version = "3.3.0";
 #endif 

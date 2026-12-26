@@ -2,7 +2,7 @@
 ##
 ## MIT License
 ##
-## Copyright (c) 2021 tonquer
+## Copyright (c) 2021 mengnitj
 ##
 ## Permission is hereby granted, free of charge, to any person obtaining a copy
 ## of this software and associated documentation files (the "Software"), to deal
@@ -288,10 +288,27 @@ MODEL_JANAI_AUTO_ESRGAN_UP2X_TTA: int = ...
 MODEL_JANAI_AUTO_ESRGAN_UP4X_TTA: int = ...
 
 # Type aliases
-_FORMAT = Literal["", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl", "avif"]
+_FORMAT = Literal[
+    "",
+    "jpg",
+    "jpeg",
+    "png",
+    "bmp",
+    "webp",
+    "apng",
+    "jxl",
+    "avif",
+    "gif",
+    "tiff",
+    "tif",
+    "jp2",
+    "j2k",
+    "ico",
+    "tga",
+]
 _ENGINE = Literal["realesrgan", "waifu2x", "realcugan", "realsr"]
 _ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg", "unsupported"]
-_PIXEL_FORMAT = Literal["auto", "rgb", "rgba", "bgra", "auto_bgra"]
+_PIXEL_FORMAT = Literal["auto", "rgb", "rgba", "bgra", "auto_bgra", "auto_qt"]
 # Deprecated: used only by the deprecated ``load()`` tuple interface.
 _LOAD_RESULT = Tuple[Optional[bytes], str, int, float]
 
@@ -347,6 +364,8 @@ class DecodeRawResult(TypedDict):
     origWidth: int
     origHeight: int
     bitDepth: int
+    outBitDepth: int
+    hasAlpha: bool
     format: str
     isAnimated: bool
     error: str
@@ -530,7 +549,7 @@ def setWebpQuality(quality: int, /) -> int:
     """Set WebP output encoding quality (positional argument only).
 
     Args:
-        quality: Quality from 1 to 99 (lossy WebP) or 100 (lossless WebP, default 100).
+        quality: Quality from 1 to 99 (lossy WebP) or 100 (lossless WebP, default 80).
 
     Returns:
         0 on success, or -1 if ``quality`` is outside 1..100.
@@ -540,7 +559,7 @@ def setAvifQuality(quality: int, /) -> int:
     """Set AVIF output encoding quality (positional argument only).
 
     Args:
-        quality: Quality from 1 to 99 (lossy AVIF) or 100 (lossless AVIF, default 80).
+        quality: Quality from 1 to 99 (lossy AVIF) or 100 (lossless AVIF, default 75).
 
     Returns:
         0 on success, or -1 if ``quality`` is outside 1..100.
@@ -554,6 +573,37 @@ def setAvifSpeed(speed: int, /) -> int:
 
     Returns:
         0 on success, or -1 if ``speed`` is outside 0..10.
+    """
+
+def setJpegQuality(quality: int, /) -> int:
+    """Set JPEG output encoding quality (positional argument only).
+
+    Args:
+        quality: Quality from 1 to 100 (default 85).
+
+    Returns:
+        0 on success, or -1 if ``quality`` is outside 1..100.
+    """
+
+def setJxlQuality(quality: int, /) -> int:
+    """Set JPEG XL output encoding quality (positional argument only).
+
+    Args:
+        quality: Quality from 1 to 99 (lossy via Butteraugli distance; 90 = distance 1.0,
+            default 90) or 100 (mathematically lossless).
+
+    Returns:
+        0 on success, or -1 if ``quality`` is outside 1..100.
+    """
+
+def setGifQuality(quality: int, /) -> int:
+    """Set GIF output quantization quality (positional argument only).
+
+    Args:
+        quality: Quality from 1 to 100 (default 90).
+
+    Returns:
+        0 on success, or -1 if ``quality`` is outside 1..100.
     """
 
 def setAutoTransform(flag: bool, /) -> int:
@@ -688,24 +738,27 @@ def add(
     scale: float,
     format: _FORMAT = "",
     tileSize: int = 0,
+    quality: Optional[int] = None,
 ) -> int:
     """Enqueue an asynchronous super-resolution task scaled by a target ratio.
 
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl).
+            apng, jxl, avif).
         modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
             (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
         backId: User-defined integer callback ID returned with the result in ``load2()``.
         scale: Target upscale factor (> 0).
-        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+        format: Export format (``""`` keeps input format).
             Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
-            ``"apng"``, ``"jxl"``.
+            ``"apng"``, ``"jxl"``, ``"gif"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
         tileSize: Tile size in pixels (0 = auto-select by model and GPU heap budget;
             lower values reduce VRAM/RAM usage).
+        quality: Optional per-call output quality (``1..100`` for ``jpg``/``webp``/``avif``/``jxl``/``gif``;
+            ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
-        Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format;
+        Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format/quality;
         -2 on invalid parameters; -3 on invalid data.
     """
 
@@ -718,25 +771,28 @@ def add(
     height: int,
     format: _FORMAT = "",
     tileSize: int = 0,
+    quality: Optional[int] = None,
 ) -> int:
     """Enqueue an asynchronous super-resolution task resized to exact output dimensions.
 
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl).
+            apng, jxl, avif).
         modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
             (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
         backId: User-defined integer callback ID returned with the result in ``load2()``.
         width: Target output width in pixels (> 0).
         height: Target output height in pixels (> 0).
-        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+        format: Export format (``""`` keeps input format).
             Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
-            ``"apng"``, ``"jxl"``.
+            ``"apng"``, ``"jxl"``, ``"gif"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
         tileSize: Tile size in pixels (0 = auto-select by model and GPU heap budget;
             lower values reduce VRAM/RAM usage).
+        quality: Optional per-call output quality (``1..100`` for ``jpg``/``webp``/``avif``/``jxl``/``gif``;
+            ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
-        Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format;
+        Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format/quality;
         -2 on invalid parameters; -3 on invalid data.
     """
 
@@ -747,6 +803,7 @@ def process(
     scale: float,
     format: _FORMAT = "",
     tileSize: int = 0,
+    quality: Optional[int] = None,
 ) -> Optional[LoadResult]:
     """Synchronously run super-resolution scaled by a target ratio.
 
@@ -755,12 +812,14 @@ def process(
 
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl; preserves 16-bit for png/apng/jxl).
+            apng, jxl, avif; preserves 16-bit for png/apng/jxl).
         modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
             (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
         scale: Target upscale factor (> 0).
-        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+        format: Export format (``""`` keeps input format).
         tileSize: Tile size in pixels (0 = auto-select).
+        quality: Optional per-call output quality (``1..100`` for ``jpg``/``webp``/``avif``/``jxl``/``gif``;
+            ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
         ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on task error),
@@ -775,18 +834,21 @@ def process(
     height: int,
     format: _FORMAT = "",
     tileSize: int = 0,
+    quality: Optional[int] = None,
 ) -> Optional[LoadResult]:
     """Synchronously run super-resolution resized to exact output dimensions.
 
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl; preserves 16-bit for png/apng/jxl).
+            apng, jxl, avif; preserves 16-bit for png/apng/jxl).
         modelIndex: Built-in ``MODEL_*`` constant, custom index from ``registerModel()``
             (``modelIndex + 1`` for TTA), or < 0 to skip SR inference and only resize/convert.
         width: Target output width in pixels (> 0).
         height: Target output height in pixels (> 0).
-        format: Export format (``""`` keeps input format; ``gif`` defaults to ``webp``).
+        format: Export format (``""`` keeps input format).
         tileSize: Tile size in pixels (0 = auto-select).
+        quality: Optional per-call output quality (``1..100`` for ``jpg``/``webp``/``avif``/``jxl``/``gif``;
+            ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
         ``LoadResult`` dict (``data`` is None and ``error`` is non-empty on task error),
@@ -889,6 +951,7 @@ def convert(
     width: int = 0,
     height: int = 0,
     autoTransform: Optional[bool] = None,
+    quality: Optional[int] = None,
 ) -> Optional[LoadResult]:
     """Synchronously convert image format and/or resize an image.
 
@@ -899,19 +962,62 @@ def convert(
     Args:
         data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
             apng, jxl, avif; preserves 16-bit for png/apng/jxl and 12-bit for avif).
-        format: Optional export format (``""`` keeps input format; ``gif`` defaults to ``webp``;
+        format: Optional export format (``""`` keeps input format;
             ``avif`` defaults to ``avif`` when ``HAS_AVIF_ENCODE`` is True else ``webp``).
             Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
-            ``"apng"``, ``"jxl"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
+            ``"apng"``, ``"jxl"``, ``"gif"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
         width: Target output width in pixels (resizing occurs only when both
             ``width > 0`` and ``height > 0``).
         height: Target output height in pixels (resizing occurs only when both
             ``width > 0`` and ``height > 0``).
         autoTransform: Optional per-call EXIF/container orientation override (None uses global setting).
+        quality: Optional per-call output quality (``1..100`` for ``jpg``/``webp``/``avif``/``jxl``/``gif``;
+            ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
         ``LoadResult`` dict (``data`` is None and ``errorCode`` is ``"unsupported"`` /
         ``"invalid_arg"`` / ``"io_error"`` / ``"oom"`` on error), or None on invalid
+        Python argument types (check ``getLastError()``).
+    """
+
+def convertSlices(
+    data: Union[bytes, bytearray, memoryview],
+    slices: Union[int, Iterable[int]],
+    format: _FORMAT = "",
+    width: int = 0,
+    height: int = 0,
+    autoTransform: Optional[bool] = False,
+    axis: Literal["y", "x"] = "y",
+    quality: Optional[int] = None,
+) -> Optional[LoadResult]:
+    """Split an image into ``N`` slices along ``axis`` and reassemble them in the requested order.
+
+    Does not require ``init()`` or ``initSet()`` to be called first, and releases the GIL
+    for the entire decode, slice rearrangement, optional resize, and encode pipeline.
+    Each slice has base size ``floor(dim / N)`` and the last slice (index ``N - 1``) absorbs
+    the remainder ``dim % N``.
+
+    Args:
+        data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
+            apng, jxl, avif; preserves 16-bit for png/apng/jxl and 12-bit for avif).
+        slices: Either an ``int`` ``N`` (shorthand for reverse order ``[N-1, ..., 1, 0]``;
+            ``N <= 1`` is a no-op), or a 0-based permutation of ``0..N-1`` (e.g. ``[0, 2, 1]``)
+            where ``slices[i]`` specifies which source slice is placed at output position ``i``.
+            Identity orders (e.g. ``N <= 1``, ``[]``, ``[0]``, ``[0, 1, 2]``) without format
+            conversion, resize, or quality override return the original bytes without pixel decode/re-encode.
+        format: Optional export format (``""`` keeps input format; same options as ``convert()``).
+        width: Target output width in pixels applied after slice rearrangement (requires ``height > 0``).
+        height: Target output height in pixels applied after slice rearrangement (requires ``width > 0``).
+        autoTransform: EXIF/container orientation override. Defaults to ``False`` (matches
+            ``PIL.Image.open`` raw pixel order); pass ``None`` to use global ``setAutoTransform()``,
+            or ``True`` to apply orientation before slicing.
+        axis: Slicing axis: ``"y"`` for horizontal strips stacked vertically (default), or
+            ``"x"`` for vertical strips arranged horizontally.
+        quality: Optional per-call output quality (``1..100`` for ``jpg``/``webp``/``avif``/``jxl``/``gif``;
+            ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
+
+    Returns:
+        ``LoadResult`` dict identical to ``convert()``/``load2()``, or None on invalid
         Python argument types (check ``getLastError()``).
     """
 
@@ -922,13 +1028,15 @@ def decodeRaw(
     maxWidth: int = 0,
     maxHeight: int = 0,
     pixelFormat: _PIXEL_FORMAT = "auto",
+    bitDepth: int = 8,
 ) -> DecodeRawResult:
-    """Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit raw pixels.
+    """Statelessly decode an image (first frame only for animated inputs) to contiguous 8-bit or 16-bit raw pixels.
 
     Does not require ``init()`` or ``initSet()`` to be called first. Supports all
-    built-in formats (including JXL and 16-bit PNG), applies EXIF/container auto-orientation,
-    preserves alpha (or converts per ``pixelFormat``), downscales proportionally when
-    ``maxEdge`` / ``maxWidth`` / ``maxHeight > 0``, and converts high bit-depth inputs to 8-bit.
+    built-in formats (including JXL, AVIF, and 16-bit PNG), applies EXIF/container
+    auto-orientation and wide-gamut ICC -> sRGB conversion, preserves alpha (or converts
+    per ``pixelFormat``), and downscales proportionally when ``maxEdge`` / ``maxWidth`` /
+    ``maxHeight > 0``.
 
     Args:
         data: Input image bytes.
@@ -936,11 +1044,17 @@ def decodeRaw(
         autoTransform: Optional per-call orientation override (None uses global setting).
         maxWidth: Optional maximum output width in pixels (``<= 0`` disables; downscale only).
         maxHeight: Optional maximum output height in pixels (``<= 0`` disables; downscale only).
-        pixelFormat: Output layout: ``"auto"`` (default), ``"rgb"``, ``"rgba"``, ``"bgra"``, or ``"auto_bgra"``.
+        pixelFormat: Output layout: ``"auto"`` (default), ``"rgb"``, ``"rgba"``, ``"bgra"``, ``"auto_bgra"``,
+            or ``"auto_qt"`` (8-bit -> ``rgb``/``bgra`` for Qt ``RGB888``/``ARGB32``; 16-bit -> 4-channel ``rgba``
+            for Qt ``RGBX64``/``RGBA64``).
+        bitDepth: Output bit depth per channel: ``8`` (default, always ``uint8``),
+            ``16`` (always native-endian ``uint16``), or ``0`` (adaptive: ``16`` for
+            ``> 8``-bit sources, ``8`` for 8-bit sources).
 
     Returns:
-        ``DecodeRawResult`` dict where ``data`` is contiguous 8-bit pixel bytes (or None
-        on error), ``bitDepth`` reports the source bit depth, and ``errorCode`` provides the
+        ``DecodeRawResult`` dict where ``data`` is contiguous raw pixel bytes (or None
+        on error), ``bitDepth`` reports the source bit depth, ``outBitDepth`` reports the
+        actual output buffer bit depth (``8`` or ``16``), and ``errorCode`` provides the
         structured error code.
     """
 
@@ -969,6 +1083,22 @@ def setMaxDecodePixels(maxPixels: int) -> int:
     Returns:
         0 on success, -1 on invalid value.
     """
+
+def registerHeifLibrary(path: str) -> bool:
+    """Register and load an external ``libheif`` shared library for runtime HEIF/HEIC decoding.
+
+    Args:
+        path: Absolute or system path to ``heif.dll`` / ``libheif.so.1`` / ``libheif.dylib``.
+
+    Returns:
+        True if loaded successfully, else False (check ``getLastError()``).
+    """
+
+def hasHeifPlugin() -> bool:
+    """Return True if a compatible ``libheif`` shared library is loaded for HEIF/HEIC decoding."""
+
+def getHeifVersion() -> str:
+    """Return the loaded ``libheif`` version string, or ``""`` if no HEIF plugin is loaded."""
 
 def remove(backIds: Iterable[int]) -> Optional[int]:
     """Remove tasks matching ``backIds`` from all queues (decode, proc, encode, and output).

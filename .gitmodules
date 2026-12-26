@@ -19,3 +19,9 @@
 [submodule "src/aom"]
 	path = src/aom
 	url = https://aomedia.googlesource.com/aom
+[submodule "src/libtiff"]
+	path = src/libtiff
+	url = https://gitlab.com/libtiff/libtiff.git
+[submodule "src/openjpeg"]
+	path = src/openjpeg
+	url = https://github.com/uclouvain/openjpeg.git

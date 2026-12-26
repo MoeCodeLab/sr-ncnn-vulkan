@@ -52,7 +52,7 @@ def _make_png_bytes(width: int, height: int, bit_depth: int = 8, rgba: bool = Fa
 
 
 def test_version_capabilities_and_model_metadata() -> None:
-    assert sr.getVersion() == "3.1.0", f"unexpected version: {sr.getVersion()!r}"
+    assert sr.getVersion() == "3.3.0", f"unexpected version: {sr.getVersion()!r}"
     assert getattr(sr, "HAS_SYNC_STOP", False) is True, "HAS_SYNC_STOP must be True"
 
     models = sr.getModelList()
@@ -154,6 +154,16 @@ def test_sync_only_mode_error_codes_and_stop_wait_stress(models_dir: str = "") -
     assert res_bad_model is not None and res_bad_model["data"] is None
     assert res_bad_model["errorCode"] == "model_error"
 
+    # Per-call quality override in process()
+    res_q_low = sr.process(png_bytes, -1, 2.0, format="jpg", quality=20)
+    res_q_hi = sr.process(png_bytes, -1, 2.0, format="jpg", quality=95)
+    assert res_q_low is not None and res_q_low["errorCode"] == "ok"
+    assert res_q_hi is not None and res_q_hi["errorCode"] == "ok"
+    assert len(res_q_low["data"]) < len(res_q_hi["data"])
+    res_q_bad = sr.process(png_bytes, -1, 2.0, format="jpg", quality=0)
+    assert res_q_bad is not None and res_q_bad["errorCode"] == "invalid_arg"
+    assert sr.process(png_bytes, -1, 2.0, format="jpg", quality=True) is None
+
     # Register a custom model, then stop(wait=True) must clean non-builtin models
     cidx = sr.registerModel("temp_custom_cleanup", "tmp", 2)
     assert cidx >= 1
@@ -235,7 +245,7 @@ def test_sync_only_mode_error_codes_and_stop_wait_stress(models_dir: str = "") -
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Test sr_vulkan v3.1.0 lifecycle and decodeRaw")
+    parser = argparse.ArgumentParser(description="Test sr_vulkan v3.3.0 lifecycle, quality, and decodeRaw")
     parser.add_argument("--models", default="", help="Optional models root directory for real-model stress test")
     args = parser.parse_args()
 

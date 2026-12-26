@@ -200,6 +200,99 @@ class ImageHelperTests(unittest.TestCase):
             self.assertEqual(calls[0]["format"], "avif")
             self.assertEqual(res["format"], "avif")
 
+    def test_upscale_image_gif_extension_inference(self):
+        calls = []
+        fake_sr = SimpleNamespace(
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            init=lambda: 0,
+            setModelPath=lambda p: 0,
+            getGpuInfo=lambda: ["Fake GPU"],
+            getCpuCoreNum=lambda: 8,
+            initSet=lambda gpu, cpu=0: 0,
+            getModelList=lambda: [{"index": 17, "ttaIndex": 18, "scale": 2}],
+            process=lambda data, model, **kw: (
+                calls.append(kw)
+                or {
+                    "data": b"GIF89a...",
+                    "format": kw["format"],
+                    "inFormat": "gif",
+                    "inWidth": 64,
+                    "inHeight": 64,
+                    "outWidth": 128,
+                    "outHeight": 128,
+                    "bitDepth": 8,
+                    "modelIndex": model,
+                    "isAnimated": True,
+                    "tick": 0.02,
+                    "decodeTick": 0.002,
+                    "procTick": 0.015,
+                    "encodeTick": 0.003,
+                    "error": "",
+                    "errorCode": "ok",
+                }
+            ),
+            getLastError=lambda: "",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.gif"
+            dst = Path(tmp) / "out.gif"
+            src.write_bytes(b"RAW_GIF")
+            res = upscale_image(src, dst, auto_init=False, sr_module=fake_sr)
+            self.assertEqual(dst.read_bytes(), b"GIF89a...")
+            self.assertEqual(calls[0]["format"], "gif")
+            self.assertEqual(res["format"], "gif")
+
+    def test_upscale_image_quality_forwarding_and_validation(self):
+        calls = []
+        fake_sr = SimpleNamespace(
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            init=lambda: 0,
+            setModelPath=lambda p: 0,
+            getGpuInfo=lambda: ["Fake GPU"],
+            getCpuCoreNum=lambda: 8,
+            initSet=lambda gpu, cpu=0: 0,
+            getModelList=lambda: [{"index": 17, "ttaIndex": 18, "scale": 2}],
+            process=lambda data, model, **kw: (
+                calls.append(kw)
+                or {
+                    "data": b"OUT_JPG",
+                    "format": kw["format"],
+                    "inFormat": "jpg",
+                    "inWidth": 64,
+                    "inHeight": 64,
+                    "outWidth": 128,
+                    "outHeight": 128,
+                    "bitDepth": 8,
+                    "modelIndex": model,
+                    "isAnimated": False,
+                    "tick": 0.01,
+                    "decodeTick": 0.001,
+                    "procTick": 0.008,
+                    "encodeTick": 0.001,
+                    "error": "",
+                    "errorCode": "ok",
+                }
+            ),
+            getLastError=lambda: "",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.jpg"
+            dst = Path(tmp) / "out.jpg"
+            src.write_bytes(b"RAW_JPG")
+
+            # Explicit quality is forwarded
+            upscale_image(src, dst, quality=85, auto_init=False, sr_module=fake_sr)
+            self.assertEqual(calls[-1].get("quality"), 85)
+
+            # Default quality=None omits kwarg for mock/legacy compatibility
+            upscale_image(src, dst, auto_init=False, sr_module=fake_sr)
+            self.assertNotIn("quality", calls[-1])
+
+            # Invalid quality raises ValueError
+            for bad in (0, -1, 101, True, "85"):
+                with self.assertRaises(ValueError):
+                    upscale_image(src, dst, quality=bad, auto_init=False, sr_module=fake_sr)
+
 
 if __name__ == "__main__":
     unittest.main()

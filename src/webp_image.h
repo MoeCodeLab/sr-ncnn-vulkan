@@ -121,7 +121,9 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation, uint32_
         uint64_t frame_bytes = static_cast<uint64_t>(anim_info.canvas_width) *
                                static_cast<uint64_t>(anim_info.canvas_height) *
                                static_cast<uint64_t>(out_channels);
-        if (total_frames > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
+        if (total_frames > SR_MAX_BATCH_DECODE_FRAMES ||
+            frame_bytes > SR_MAX_BATCH_DECODE_BYTES ||
+            total_frames > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
         {
             v.err = "animated webp decoded frames exceed memory limit";
             v.err_code = "oom";
@@ -137,9 +139,15 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation, uint32_
         uint8_t* frame_rgba = NULL;
         int timestamp = 0;
 
-        if (!WebPAnimDecoderGetNext(dec, &frame_rgba, &timestamp))
+        if (!WebPAnimDecoderGetNext(dec, &frame_rgba, &timestamp) || !frame_rgba)
         {
             fprintf(stderr, "Error decoding frame #%u\n", frame_index);
+            goto End;
+        }
+        if (!v.first_frame_only && frame_index >= SR_MAX_BATCH_DECODE_FRAMES)
+        {
+            v.err = "animated webp decoded frames exceed frame limit";
+            v.err_code = "oom";
             goto End;
         }
 
@@ -184,7 +192,13 @@ static bool load_webp_ani_impl(Task& v, bool has_alpha, int orientation, uint32_
             int out_w = inimage->w;
             int out_h = inimage->h;
             uint8_t* rotated = apply_orientation(static_cast<const uint8_t*>(inimage->data), out_w, out_h, out_channels, orientation);
-            if (rotated != nullptr)
+            if (!rotated)
+            {
+                delete inimage;
+                v.err = "out of memory rotating webp frame";
+                v.err_code = "oom";
+                goto End;
+            }
             {
                 ncnn::Mat* rotated_mat = new ncnn::Mat();
                 rotated_mat->create(out_w, out_h, static_cast<size_t>(out_channels), out_channels);
@@ -512,7 +526,7 @@ bool webp_save_ani(Task& v)
         return false;
 
     bool ok = false;
-    int timestamp_ms = 0;
+    int64_t timestamp_ms = 0;
     WebPData outputData;
     WebPDataInit(&outputData);
 
@@ -524,7 +538,8 @@ bool webp_save_ani(Task& v)
             goto End;
 
         ncnn::Mat& frame = **i;
-        if (frame.w <= 0 || frame.h <= 0 || (frame.elemsize != 3 && frame.elemsize != 4))
+        if (frame.w <= 0 || frame.h <= 0 || frame.w > WEBP_MAX_DIMENSION || frame.h > WEBP_MAX_DIMENSION ||
+            (frame.elemsize != 3 && frame.elemsize != 4))
             goto End;
 
         int duration = 100;
@@ -562,24 +577,41 @@ bool webp_save_ani(Task& v)
             }
         }
 
-        int add_ok = WebPAnimEncoderAdd(enc, &pic, timestamp_ms, &config);
+        int add_ok = WebPAnimEncoderAdd(enc, &pic, static_cast<int>(timestamp_ms), &config);
         WebPPictureFree(&pic);
         if (!add_ok)
             goto End;
 
-        timestamp_ms += duration;
+        timestamp_ms += static_cast<int64_t>(duration);
+        if (timestamp_ms > static_cast<int64_t>(INT_MAX))
+            timestamp_ms = static_cast<int64_t>(INT_MAX);
     }
 
-    if (!WebPAnimEncoderAdd(enc, NULL, timestamp_ms, NULL))
+    if (!WebPAnimEncoderAdd(enc, NULL, static_cast<int>(timestamp_ms), NULL))
         goto End;
 
     if (!WebPAnimEncoderAssemble(enc, &outputData))
         goto End;
 
+    if (outputData.size == 0 || outputData.size > static_cast<size_t>(INT_MAX))
+    {
+        v.err = "encoded webp exceeds 2GB limit";
+        v.err_code = "oom";
+        goto End;
+    }
+
     {
         uint8_t* out_bytes = const_cast<uint8_t*>(outputData.bytes);
         size_t out_size = outputData.size;
         webp_attach_icc(&out_bytes, &out_size, v.iccProfile);
+        if (out_size == 0 || out_size > static_cast<size_t>(INT_MAX))
+        {
+            if (out_bytes && out_bytes != outputData.bytes)
+                WebPFree(out_bytes);
+            v.err = "encoded webp exceeds 2GB limit";
+            v.err_code = "oom";
+            goto End;
+        }
         v.out = (void*)out_bytes;
         v.outSize = static_cast<int>(out_size);
     }
@@ -616,6 +648,13 @@ bool webp_save(Task& v)
         return false;
 
     webp_attach_icc(&output, &length, v.iccProfile);
+    if (length == 0 || length > static_cast<size_t>(INT_MAX))
+    {
+        WebPFree(output);
+        v.err = "encoded webp exceeds 2GB limit";
+        v.err_code = "oom";
+        return false;
+    }
 
     v.out = (void*)output;
     v.outSize = static_cast<int>(length);

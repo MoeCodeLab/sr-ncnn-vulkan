@@ -1,6 +1,8 @@
 #ifndef SR_BASE_H
 #define SR_BASE_H
 
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -31,6 +33,8 @@ static inline uint16_t sr_f255_to_u16(float v, float subtract_bias)
 // Convert interleaved uint16 RGB/RGBA pixels to CHW float Mat in [0.0f, 255.0f]
 static inline ncnn::Mat sr_from_pixels_16(const uint16_t* pixels, int channels, int w, int h)
 {
+    if (!pixels || w <= 0 || h <= 0 || (channels != 3 && channels != 4))
+        return ncnn::Mat();
     ncnn::Mat m(w, h, channels);
     if (m.empty())
         return m;
@@ -67,7 +71,10 @@ static inline ncnn::Mat sr_from_pixels_16(const uint16_t* pixels, int channels, 
 // Convert ROI of interleaved uint16 RGB/RGBA pixels to CHW float Mat in [0.0f, 255.0f]
 static inline ncnn::Mat sr_from_pixels_roi_16(const uint16_t* pixels, int channels, int w, int h, int roix, int roiy, int roiw, int roih)
 {
-    (void)h;
+    if (!pixels || w <= 0 || h <= 0 || (channels != 3 && channels != 4) ||
+        roix < 0 || roiy < 0 || roiw <= 0 || roih <= 0 ||
+        roix > w - roiw || roiy > h - roih)
+        return ncnn::Mat();
     ncnn::Mat m(roiw, roih, channels);
     if (m.empty())
         return m;
@@ -109,6 +116,8 @@ static inline ncnn::Mat sr_from_pixels_roi_16(const uint16_t* pixels, int channe
 // Convert CHW float Mat (in [0.0f, 255.0f] + bias) to interleaved uint16 RGB/RGBA pixels
 static inline void sr_to_pixels_16(const ncnn::Mat& m, uint16_t* dst, int channels, size_t dst_row_stride_elems, float rgb_bias, float alpha_bias)
 {
+    if (m.empty() || !dst || m.w <= 0 || m.h <= 0 || (channels != 3 && channels != 4) || m.c < channels)
+        return;
     const int w = m.w;
     const int h = m.h;
     const float* r = m.channel(0);
@@ -211,6 +220,50 @@ static inline void sr_apply_vk_workarounds(const ncnn::VulkanDevice* vkdev, ncnn
         // silently producing NaN/black output with VK_SUCCESS.
         opt.use_shader_local_memory = false;
     }
+}
+
+static inline int sr_safe_border_type(int w, int h, int pad_top, int pad_bottom, int pad_left, int pad_right)
+{
+    return (w > std::max(pad_left, pad_right) && h > std::max(pad_top, pad_bottom))
+        ? ncnn::BORDER_REFLECT
+        : ncnn::BORDER_REPLICATE;
+}
+
+static inline bool sr_validate_process_io(
+    const ncnn::Mat& inimage,
+    const ncnn::Mat& outimage,
+    int scale,
+    int& effective_tilesize,
+    int default_tilesize)
+{
+    if (inimage.empty() || !inimage.data || inimage.w <= 0 || inimage.h <= 0)
+        return false;
+    if (inimage.elempack != 3 && inimage.elempack != 4)
+        return false;
+    const size_t elem8 = static_cast<size_t>(inimage.elempack);
+    const size_t elem16 = elem8 * 2u;
+    if (inimage.elemsize != elem8 && inimage.elemsize != elem16)
+        return false;
+    if (scale < 1 || scale > 4)
+        return false;
+    const int64_t expected_w = static_cast<int64_t>(inimage.w) * static_cast<int64_t>(scale);
+    const int64_t expected_h = static_cast<int64_t>(inimage.h) * static_cast<int64_t>(scale);
+    if (expected_w <= 0 || expected_h <= 0 || expected_w > INT_MAX || expected_h > INT_MAX)
+        return false;
+    if (outimage.empty() || !outimage.data ||
+        outimage.w != static_cast<int>(expected_w) || outimage.h != static_cast<int>(expected_h) ||
+        outimage.elempack != inimage.elempack || outimage.elemsize != inimage.elemsize)
+        return false;
+    if (effective_tilesize <= 0)
+        effective_tilesize = default_tilesize;
+    if (effective_tilesize <= 0)
+        effective_tilesize = 200;
+    const int max_side = std::max(inimage.w, inimage.h);
+    if (effective_tilesize > max_side)
+        effective_tilesize = max_side;
+    if (effective_tilesize > 65536)
+        effective_tilesize = 65536;
+    return true;
 }
 
 static inline int sr_check_extract_ret(const ncnn::VulkanDevice* vkdev, int ret, bool empty)

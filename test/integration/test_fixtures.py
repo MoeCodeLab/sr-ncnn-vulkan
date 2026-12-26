@@ -32,6 +32,10 @@ class FixtureTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "BMP.*orientation"):
                             fixtures.generate(name, orientation)
                         continue
+                    if name == "gif" and orientation != 1:
+                        with self.assertRaisesRegex(ValueError, "GIF.*orientation"):
+                            fixtures.generate(name, orientation)
+                        continue
                     data = fixtures.generate(name, orientation)
                     fixtures.check_format(data, name)
                     frames = fixtures.decode_frames(data)
@@ -148,7 +152,7 @@ class FixtureTests(unittest.TestCase):
             fixtures.pattern().save(source)
             for fmt in fixtures.FORMATS:
                 for orientation in range(1, 9):
-                    if fmt == 'bmp' and orientation != 1:
+                    if fmt in ('bmp', 'gif') and orientation != 1:
                         continue
                     for auto in (True, False):
                         with self.subTest(format=fmt, orientation=orientation, auto=auto):

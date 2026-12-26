@@ -25,6 +25,20 @@ else:
         __all__.append(_name)
     del _name, _pkg_globals
 
+    # Auto-discover optional external HEIF/HEIC decoder plugin if installed
+    if hasattr(sr_vulkan, "registerHeifLibrary"):
+        try:
+            import sr_vulkan_plugin_heif as _sr_heif_plugin
+
+            _heif_lib = _sr_heif_plugin.get_library_path()
+            if _heif_lib:
+                sr_vulkan.registerHeifLibrary(str(_heif_lib))
+        except Exception:
+            pass
+        finally:
+            _sr_heif_plugin = None
+            _heif_lib = None
+
 
 def get_hook_dirs():
     package_folder = Path(__file__).parent

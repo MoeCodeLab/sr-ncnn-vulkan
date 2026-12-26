@@ -11,17 +11,18 @@
 ### 核心特性
 - **跨平台**：支持 Windows、Linux、macOS（Vulkan GPU 加速与 CPU 自动回退；无显卡/无 Vulkan 环境下纯 CPU 编解码接口仍可直接使用）
 - **多格式图像编解码**：
-  - 输入支持：JPG/JPEG、PNG、BMP、GIF（静/动）、WebP（静/动）、APNG、JPEG XL (JXL，静/动)、AVIF（静/动）
-  - 输出支持：JPG/JPEG、PNG、BMP、WebP（静/动）、APNG、JPEG XL (JXL，静/动)、AVIF（静/动，`sr.HAS_AVIF_ENCODE` 可用时） *（输入 GIF 且 `format=""` 时自动导出为 WebP）*
+  - **双向读写**：JPG/JPEG、PNG、BMP、GIF（静/动）、WebP（静/动）、APNG、JPEG XL（JXL，静/动）、AVIF（静/动，编码需 `sr.HAS_AVIF_ENCODE` 可用）、**TIFF（`.tif`/`.tiff`）**、**JPEG 2000（`.jp2`/`.j2k`）**、**ICO**（≤256×256 PNG-in-ICO 极简写）、**TGA**
+  - **只读解码**：**CUR**、**PNM（`P1`–`P6`）**、**PSD**（RGB 合成层），以及通过可选插件 [sr-vulkan-plugin-heif](https://github.com/MoeCodeLab/sr-vulkan-plugin-heif) 运行时加载的 **HEIF / HEIC**
+  - 内置各格式视觉无损甜点默认质量（WebP `80` / JPEG `85` / AVIF `75` / JXL `90` / GIF `90`），并支持按次通过 `quality` 覆盖
 - **高精度与色彩管理**：
-  - PNG / APNG / JXL 支持 16-bit 输入输出，AVIF 支持 8/10/12-bit 输入与 8/12-bit 输出；导出 JPG / WebP / BMP 时自动转为 8-bit
-  - 保留 PNG / APNG / JXL / JPEG / WebP / AVIF 的 RGB ICC 色彩配置文件；原始像素解码（`decodeRaw` / `AnimDecoder`）自动将 Display P3 等广色域 ICC 转为 sRGB
+  - PNG / APNG / JXL / TIFF / JP2 / J2K 支持 16-bit 输入输出，PNM 支持 16-bit 输入，AVIF 支持 8/10/12-bit 输入与 8/12-bit 输出，HEIF 插件支持 8/10/12-bit 输入；导出 JPG / WebP / BMP / ICO / TGA 时自动转为 8-bit
+  - 保留/提取 PNG / APNG / JXL / JPEG / WebP / AVIF / TIFF / JP2 / HEIF 的 RGB ICC 色彩配置文件；原始像素解码（`decodeRaw` / `AnimDecoder`）自动将 Display P3 等广色域 ICC 转为 sRGB
 - **丰富模型与动态注册**：内置 Waifu2x、Real-CUGAN、RealSR、Real-ESRGAN、APISR、ClearReality、Ani4K v2、Nomos8k、AnimeJaNai / IllustrationJaNai / MangaJaNai、OpenModelDB 等 93 组权重与自动路由预设（89 组具体权重 + 4 组自动路由，共 186 个标准 & TTA 枚举），并支持通过 `registerModel()` 动态加载第三方 ncnn 模型
 - **多种调用方式**：
   - **同步超分**：`process()` 单图直出、`processRaw()` 原始 RGB/RGBA 像素零编解码直出
   - **异步流水线**：`add()` + `load2()` 多线程并发批量处理
   - **视频超分**：`upscale_video()` 基于 FFmpeg 原始流双管道同步超分，自动适配 8-bit 与 10-bit SDR/HDR 视频并无损拷贝音轨/字幕
-  - **免初始化纯 CPU 编解码**：无需 `init()` / `initSet()` 即可使用 `probe()` 探测头信息、`decodeRaw()` 解码裸像素（支持 `bgra` 直出 Qt `QImage`）、`AnimDecoder` 流式逐帧解码动图，以及 `convert()` 格式互转与缩放
+  - **免初始化纯 CPU 编解码**：无需 `init()` / `initSet()` 即可使用 `probe()` 探测头信息、`decodeRaw()` 解码裸像素（支持 `bgra` 直出 Qt `QImage`）、`AnimDecoder` 流式逐帧解码动图、`convert()` 格式互转与缩放，以及 `convertSlices()` 无 GIL 图像切片重排
 
 ---
 
@@ -159,16 +160,16 @@ models/
 
 ### 0. 一行文件快速超分（`upscale_image`，直接传输入/输出文件名）
 
-适合最简单的场景：自动初始化设备、自动根据输出后缀决定格式（支持 `.jpg`/`.png`/`.webp`/`.bmp`/`.apng`/`.jxl`/`.avif`）、自动使用模型原生倍率：
+适合最简单的场景：自动初始化设备、自动根据输出后缀决定格式（支持 `.jpg`/`.png`/`.webp`/`.bmp`/`.gif`/`.apng`/`.jxl`/`.avif`）、自动使用模型原生倍率：
 
 ```python
 from sr_vulkan import upscale_image
 
 res = upscale_image("input.jpg", "output.png", model_path="/path/to/models")
 print(res)
-# 也可自定义模型 / 倍率 / 精确尺寸：
-# upscale_image("in.png", "out.jxl", model_index=sr.MODEL_REALCUGAN_PRO_UP2X, scale=2.0)
-# upscale_image("in.jpg", "out.webp", width=1920, height=1080)
+# 也可自定义模型 / 倍率 / 精确尺寸 / 输出质量：
+# upscale_image("in.png", "out.jxl", model_index=sr.MODEL_REALCUGAN_PRO_UP2X, scale=2.0, quality=90)
+# upscale_image("in.jpg", "out.webp", width=1920, height=1080, quality=85)
 ```
 
 > 若此前已手动调用过 `sr.init()` / `sr.setModelPath()` / `sr.initSet()`，`upscale_image()` 会直接复用已有设备与模型缓存，无重复初始化开销。
@@ -202,10 +203,11 @@ res = sr.process(
     data=img_data,
     modelIndex=sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X,
     scale=2.0,
-    format="png",  # "" 保留原格式；支持 "", "jpg", "jpeg", "png", "bmp", "webp", "apng", "jxl"
+    format="png",  # "" 保留原格式；支持 "", "jpg", "jpeg", "png", "bmp", "gif", "webp", "apng", "jxl", "avif"
+    quality=None,  # 可选 1..100 单次覆盖输出质量（不修改全局默认）
 )
 # 或指定精确目标宽高：
-# res = sr.process(img_data, sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X, width=1000, height=1000, format="webp", tileSize=200)
+# res = sr.process(img_data, sr.MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X, width=1000, height=1000, format="webp", tileSize=200, quality=85)
 
 if res and res["data"]:
     with open(f"output.{res['format']}", "wb") as f:
@@ -394,7 +396,7 @@ sr.stop(wait=True)
 
 ---
 
-## 免初始化纯 CPU 编解码（`probe` / `decodeRaw` / `AnimDecoder` / `convert`）
+## 免初始化纯 CPU 编解码（`probe` / `decodeRaw` / `AnimDecoder` / `convert` / `convertSlices`）
 
 以下接口均**无需调用 `init()` 或 `initSet()`**，无显卡/无 Vulkan 环境下可直接运行，全程释放 GIL；对大图自动启用保守自适应多线程，小图保持单线程零额外开销。
 
@@ -435,21 +437,63 @@ with sr.AnimDecoder(anim_bytes, maxEdge=1080, pixelFormat="bgra") as dec:
 
 ### 3. 同步格式转换与缩放（`convert`）
 
-支持 16-bit PNG ↔ 16-bit JXL / 12-bit AVIF 保精度互转及 ICC 透传，返回与 `load2()` / `process()` 一致的字典结构：
+支持 16-bit PNG ↔ 16-bit JXL / TIFF / JP2 / 12-bit AVIF 保精度互转、静/动态 GIF 编码及 ICC 透传，返回与 `load2()` / `process()` 一致的字典结构；所有编码接口均支持按次传入 `quality`（`1..100`）临时覆盖全局默认质量（WebP `80` / JPEG `85` / AVIF `75` / JXL `90` / GIF `90`）：
 
 ```python
 sr.setWebpQuality(85)
 sr.setAutoTransform(True)
 
-# 仅转换格式（保留原分辨率；支持 webp / jxl / avif / png / jpg / apng / bmp）
+# 仅转换格式（保留原分辨率；支持 webp / jxl / avif / png / jpg / gif / apng / bmp / tiff / jp2 / j2k / ico / tga）
 res = sr.convert(img_data, "webp")
 if res and res["data"]:
     webp_bytes = res["data"]
 
-# 转换格式并缩放（仅当 width > 0 且 height > 0 时触发缩放）
-resized_res = sr.convert(img_data, "jxl", width=320, height=240)
+# 转换格式、缩放并单次指定质量（不修改全局质量配置；WebP/AVIF/JXL 传 100 为无损）
+resized_res = sr.convert(img_data, "jxl", width=320, height=240, quality=90)
 if resized_res and resized_res["data"]:
     resized_bytes = resized_res["data"]
+```
+
+### 4. 无 GIL 图像切片重排（`convertSlices`）
+
+将图片沿纵轴（`axis="y"`，默认）或横轴（`axis="x"`）切分为 $N$ 块（末块吸收余数 $\text{dim} \bmod N$）并按指定 0-based 顺序重排，全程在 C++ 中释放 GIL 执行，适合多线程高并发图片还原：
+
+```python
+# 1. 传整数 N：快捷倒序重排（等价于 list(range(N - 1, -1, -1))）
+res = sr.convertSlices(img_data, 10, quality=80)
+
+# 2. 传 0-based 切片顺序（slices[i] 表示输出第 i 块取自原图第 slices[i] 块），可选横向切片/转格式/缩放
+res2 = sr.convertSlices(img_data, [0, 2, 1], format="jpg", axis="x", quality=85)
+if res and res["errorCode"] == "ok":
+    out_bytes = res["data"]
+```
+
+### 5. 支持格式总览与 HEIF/HEIC 可选插件
+
+| 格式 | 解码 (`probe` / `decodeRaw` / 输入) | 编码 (`convert` / `add` / `process` 导出) | 位深与说明 |
+| :--- | :---: | :---: | :--- |
+| `jpg` / `jpeg` | ✅ | ✅ | 8-bit，支持 EXIF 旋转、ICC 与 DCT 快速降采样 |
+| `png` / `apng` | ✅（含动图） | ✅（含动图） | 8/16-bit，支持 EXIF 与 ICC |
+| `webp` | ✅（含动图） | ✅（含动图） | 8-bit，支持 EXIF、ICC 与原生缩放 |
+| `gif` | ✅（含动图） | ✅（含动图） | 8-bit，内置调色板量化编码 |
+| `jxl` | ✅（含动图） | ✅（含动图） | 8/16-bit，支持 EXIF、ICC 与无损/有损编码 |
+| `avif` | ✅（含动图） | ✅（含动图，`HAS_AVIF_ENCODE`） | 8/10/12-bit 输入，8/12-bit 输出 |
+| `tiff` / `tif` | ✅ | ✅ | 8/16-bit，支持 8 种 EXIF 旋转、ICC 与 Deflate 无损写出 |
+| `jp2` / `j2k` | ✅ | ✅ | 8/16-bit，支持 JP2 容器与裸 J2K 码流、sYCC 与 ICC |
+| `bmp` | ✅ | ✅ | 8-bit |
+| `ico` / `cur` | ✅ | `ico` ✅ / `cur` ❌ | 自动选取最大尺寸条目（PNG & DIB+AND 掩码）；`ico` 支持 ≤256×256 写出，`cur` 默认回退 `png` |
+| `tga` | ✅ | ✅ | 8-bit（支持无压缩与 RLE 解码，支持 24/32-bit 写出） |
+| `pnm` (`pbm`/`pgm`/`ppm`) | ✅ | ❌ | 支持 `P1`–`P6`（8/16-bit）解码，默认回退 `png` |
+| `psd` | ✅ | ❌ | 支持 8/16-bit RGB 合成预览层解码，默认回退 `png` |
+| `heic` / `heif` | 🔌 可选插件 | ❌ | 安装 [sr-vulkan-plugin-heif](https://github.com/MoeCodeLab/sr-vulkan-plugin-heif) 后自动启用（8/10/12-bit + ICC），默认回退 `png` |
+
+主包保持 **100% MIT 许可**且不含 HEVC 编解码二进制；如需解码 `.heic` / `.heif`，安装可选插件包即可在 `import sr_vulkan` 时自动发现并加载（也支持通过环境变量 `SR_VULKAN_HEIF_LIB` 或 `sr.registerHeifLibrary(path)` 指定系统 `libheif` 动态库）：
+
+```python
+import sr_vulkan as sr
+
+print("HEIF plugin:", sr.hasHeifPlugin(), sr.getHeifVersion())
+# 安装 sr-vulkan-plugin-heif 后，probe / decodeRaw / convert / process / AnimDecoder 自动支持 .heic/.heif
 ```
 
 ---
@@ -462,12 +506,13 @@ if resized_res and resized_res["data"]:
 | :--- | :--- |
 | **生命周期与设备** | `init()`, `getGpuInfo()`, `getGpuCoreNum(gpuId=0)`, `getCpuCoreNum()`, `setThreadNum(decodeNum, procNum, encodeNum)`, `initSet(gpuId, cpuNum=0, noDefaultPath=0)`, `stop(wait=False)` |
 | **模型管理** | `setModelPath(path=None)`, `registerModel(...)`, `unregisterModel(modelIndex)`, `getModelName(modelIndex)`, `getModelList()` |
-| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)`, `setAvifQuality(quality)`, `setAvifSpeed(speed)`, `setAutoTransform(flag)`, `setMaxDecodePixels(maxPixels)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
-| **免初始化编解码** | `probe(data, autoTransform=None)`, `decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat="auto")`, `AnimDecoder(...)`, `convert(data, format="", width=0, height=0, autoTransform=None)` |
+| **全局配置** | `setDebug(isDebug)`, `setWebpQuality(quality)` *(默认 80)*, `setAvifQuality(quality)` *(默认 75)*, `setAvifSpeed(speed)` *(默认 6)*, `setJpegQuality(quality)` *(默认 85)*, `setJxlQuality(quality)` *(默认 90)*, `setGifQuality(quality)` *(默认 90)*, `setAutoTransform(flag)`, `setMaxDecodePixels(maxPixels)`, `setRealcuganSyncgap(syncgap)`, `setModelCacheSize(size)`, `getModelCacheSize()` |
+| **免初始化编解码** | `probe(data, autoTransform=None)`, `decodeRaw(data, maxEdge=0, autoTransform=None, maxWidth=0, maxHeight=0, pixelFormat="auto", bitDepth=8)`, `AnimDecoder(...)`, `convert(data, format="", width=0, height=0, autoTransform=None, quality=None)`, `convertSlices(data, slices, format="", width=0, height=0, autoTransform=False, axis="y", quality=None)` |
+| **HEIF 运行时插件** | `registerHeifLibrary(path)`, `hasHeifPlugin()`, `getHeifVersion()` |
 | **同步超分** | `process(...)`, `processRaw(...)` |
 | **异步任务队列** | `add(...)`, `load2(block=0)`, `load(block=0)` *(已过期)*, `remove(backIds)`, `removeWaitProc(backIds)`, `clear()` |
 | **便捷文件与视频封装（包导出）** | `upscale_image(input_path, output_path, ...)`, `upscale_video(ffmpeg_path, input_path, output_path, ...)`, `probe_video(ffmpeg_path, input_path, ffprobe_path=None)` |
-| **诊断与能力标记** | `getLastError()`, `getVersion()`, `HAS_AVIF_ENCODE` |
+| **诊断与能力标记** | `getLastError()`, `getVersion()`, `HAS_AVIF_ENCODE`, `HAS_SYNC_STOP` |
 
 ---
 
@@ -477,7 +522,7 @@ if resized_res and resized_res["data"]:
   - [test/demo_sync_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_sync_sr.py) — 同步单图超分（`init` → `setModelPath` → `initSet` → `process` → `stop`）
   - [test/demo_threading_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_threading_sr.py) — 异步多线程批量超分（`add` / `load2`）
   - [test/demo_custom_model.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_custom_model.py) — 自定义模型注册与调用（`registerModel` + `process`）
-  - [test/demo_convert_fmt.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_convert_fmt.py) — 同步格式转换与缩放（`convert`）
+  - [test/demo_convert_fmt.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_convert_fmt.py) — 同步格式转换、缩放、切片重排与单次质量覆盖（`convert` / `convertSlices`）
   - [test/demo_video_sr.py](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/demo_video_sr.py) — 同步视频超分（`upscale_video`，支持 8-bit & 10-bit）
 - **集成测试说明**：见 [test/integration/README.md](https://github.com/moecodelab/sr-ncnn-vulkan/blob/main/test/integration/README.md)
 
@@ -485,9 +530,10 @@ if resized_res and resized_res["data"]:
 
 ## 从源码编译
 
-编译内置 `libaom`（AVIF 支持）需要安装 `perl`（以及 x86/x64 平台下的 `nasm` 或 `yasm`）；默认 CMake 仅开启 AVIF 解码，如需开启 AVIF 编码可传 `-DSR_ENABLE_AVIF_ENCODE=ON`。
+先初始化所有子模块（含 `ncnn`、`libwebp`、`libjpeg-turbo`、`zlib-ng`、`libjxl`、`libavif`、`aom`、`libtiff`、`openjpeg`）。编译内置 `libaom`（AVIF 支持）需要安装 `perl`（以及 x86/x64 平台下的 `nasm` 或 `yasm`）；默认 CMake 已开启 AVIF 编码（`-DSR_ENABLE_AVIF_ENCODE=ON`，传 `OFF` 可仅保留解码以减小体积）。
 
 ```shell
+git submodule update --init --recursive
 pip install wheel
 python setup.py bdist_wheel
 ```

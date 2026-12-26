@@ -29,7 +29,7 @@ if not pil_features.check("avif"):
     except ImportError:
         pass
 
-FORMATS = ("png", "jpg", "webp", "bmp", "apng", "jxl", "avif")
+FORMATS = ("png", "jpg", "webp", "bmp", "apng", "jxl", "avif", "gif")
 _LIBAVIF_DATA_DIR = Path(__file__).resolve().parents[2] / "src" / "libavif" / "tests" / "data"
 SIZE = (96, 64)
 COLORS = ((178, 76, 78), (72, 165, 91), (74, 100, 181), (183, 163, 69))
@@ -273,6 +273,8 @@ def generate(format_name, orientation=1):
         raise ValueError(f"Unsupported fixture format: {format_name}")
     if format_name == "bmp" and orientation != 1:
         raise ValueError("BMP cannot encode EXIF orientation; only orientation=1 is supported")
+    if format_name == "gif" and orientation != 1:
+        raise ValueError("GIF cannot encode EXIF orientation; only orientation=1 is supported")
     image = pattern()
     exif = Image.Exif()
     exif[274] = orientation
@@ -297,6 +299,8 @@ def generate(format_name, orientation=1):
         image.save(output, format="PNG", exif=exif)
     elif format_name == "avif":
         image.save(output, format="AVIF", quality=100, subsampling="4:4:4", exif=exif)
+    elif format_name == "gif":
+        image.save(output, format="GIF")
     else:
         image.save(output, format="BMP")
     data = output.getvalue()
@@ -368,6 +372,8 @@ def _encode_source(image, fmt, orientation, variant):
         if variant == 'palette8':
             image = image.quantize(colors=256)
         image.save(output, format='BMP')
+    elif fmt == 'gif':
+        image.save(output, format='GIF')
     return output.getvalue()
 
 
@@ -390,6 +396,8 @@ def prepare(case, source, directory):
         raise ValueError(f'Unsupported depth variant: {fmt}/{variant}')
     if fmt == 'bmp' and orientation != 1:
         raise ValueError('BMP cannot encode EXIF orientation; only orientation=1 is supported')
+    if fmt == 'gif' and orientation != 1:
+        raise ValueError('GIF cannot encode EXIF orientation; only orientation=1 is supported')
     if fmt == 'jxl' and variant is not None and orientation != 1:
         raise ValueError('JXL depth variants require orientation=1')
     if fmt == 'avif' and variant in ('rgb10', 'rgb12') and orientation != 1:
@@ -417,6 +425,12 @@ def prepare(case, source, directory):
         image.save(buf, format='AVIF', save_all=True,
                    append_images=[image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)],
                    duration=[80, 120], loop=0, quality=95, subsampling='4:4:4')
+        data = buf.getvalue()
+    elif fmt == 'gif' and animation:
+        buf = BytesIO()
+        image.save(buf, format='GIF', save_all=True,
+                   append_images=[image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)],
+                   duration=[80, 120], loop=0)
         data = buf.getvalue()
     else:
         data = _encode_source(image, fmt, orientation, variant)

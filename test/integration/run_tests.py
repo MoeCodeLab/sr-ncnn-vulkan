@@ -14,7 +14,7 @@ import time
 import traceback
 from uuid import uuid4
 
-FORMATS = ('png', 'jpg', 'webp', 'bmp', 'apng', 'jxl', 'avif')
+FORMATS = ('png', 'jpg', 'webp', 'bmp', 'apng', 'jxl', 'avif', 'gif')
 BASE_MODEL = 'MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X'
 
 
@@ -47,12 +47,12 @@ def make_cases(suite, names, has_avif_encode=False):
         cases += codec_cases.make_codec_cases()
     if suite in ('all', 'convert'):
         src_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng', 'gif', 'avif')
-        dst_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng') + (('avif',) if has_avif_encode else ())
+        dst_formats = ('jpg', 'png', 'bmp', 'jxl', 'webp', 'apng', 'gif') + (('avif',) if has_avif_encode else ())
         cases += [dict(name='convert_{}_to_{}'.format(src, dst), suite='convert', format=src, target=dst)
                   for src in src_formats for dst in dst_formats]
         cases += [dict(name='convert_animation_{}_to_{}'.format(src, dst), suite='convert',
                        format=src, target=dst, animation=True)
-                  for src in ('gif', 'apng', 'avif') for dst in ('jpg', 'png', 'bmp', 'webp', 'apng')]
+                  for src in ('gif', 'apng', 'avif') for dst in ('jpg', 'png', 'bmp', 'webp', 'apng', 'gif')]
         cases.append(dict(name='convert_animation_gif_to_jxl', suite='convert',
                           format='gif', target='jxl', animation=True))
         cases.append(dict(name='convert_animation_avif_to_jxl', suite='convert',

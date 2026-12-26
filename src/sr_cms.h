@@ -192,12 +192,56 @@ public:
                 float vr = dstBuf_[i * 3 + 0];
                 float vg = dstBuf_[i * 3 + 1];
                 float vb = dstBuf_[i * 3 + 2];
-                if (vr < 0.0f) vr = 0.0f; else if (vr > 1.0f) vr = 1.0f;
-                if (vg < 0.0f) vg = 0.0f; else if (vg > 1.0f) vg = 1.0f;
-                if (vb < 0.0f) vb = 0.0f; else if (vb > 1.0f) vb = 1.0f;
+                if (!(vr >= 0.0f)) vr = 0.0f; else if (vr > 1.0f) vr = 1.0f;
+                if (!(vg >= 0.0f)) vg = 0.0f; else if (vg > 1.0f) vg = 1.0f;
+                if (!(vb >= 0.0f)) vb = 0.0f; else if (vb > 1.0f) vb = 1.0f;
                 px[idxR] = static_cast<uint8_t>(vr * 255.0f + 0.5f);
                 px[1]    = static_cast<uint8_t>(vg * 255.0f + 0.5f);
                 px[idxB] = static_cast<uint8_t>(vb * 255.0f + 0.5f);
+            }
+            offset += n;
+        }
+        return true;
+    }
+
+    bool convertInPlaceU16(uint16_t* pixels, int width, int height, int channels, bool isBgr = false) const
+    {
+        if (!ctx_ || !pixels || width <= 0 || height <= 0 || (channels != 3 && channels != 4))
+            return false;
+
+        const size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const float inv65535 = 1.0f / 65535.0f;
+        const int idxR = isBgr ? 2 : 0;
+        const int idxB = isBgr ? 0 : 2;
+        size_t offset = 0;
+
+        while (offset < totalPixels)
+        {
+            const size_t n = std::min<size_t>(chunkCap_, totalPixels - offset);
+            uint16_t* p = pixels + offset * static_cast<size_t>(channels);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const uint16_t* px = p + i * static_cast<size_t>(channels);
+                srcBuf_[i * 3 + 0] = static_cast<float>(px[idxR]) * inv65535;
+                srcBuf_[i * 3 + 1] = static_cast<float>(px[1]) * inv65535;
+                srcBuf_[i * 3 + 2] = static_cast<float>(px[idxB]) * inv65535;
+            }
+
+            if (!cms_->run(ctx_, 0, srcBuf_, dstBuf_, n))
+                return false;
+
+            for (size_t i = 0; i < n; ++i)
+            {
+                uint16_t* px = p + i * static_cast<size_t>(channels);
+                float vr = dstBuf_[i * 3 + 0];
+                float vg = dstBuf_[i * 3 + 1];
+                float vb = dstBuf_[i * 3 + 2];
+                if (!(vr >= 0.0f)) vr = 0.0f; else if (vr > 1.0f) vr = 1.0f;
+                if (!(vg >= 0.0f)) vg = 0.0f; else if (vg > 1.0f) vg = 1.0f;
+                if (!(vb >= 0.0f)) vb = 0.0f; else if (vb > 1.0f) vb = 1.0f;
+                px[idxR] = static_cast<uint16_t>(vr * 65535.0f + 0.5f);
+                px[1]    = static_cast<uint16_t>(vg * 65535.0f + 0.5f);
+                px[idxB] = static_cast<uint16_t>(vb * 65535.0f + 0.5f);
             }
             offset += n;
         }
@@ -225,6 +269,20 @@ static inline bool sr_convert_icc_to_srgb_u8(uint8_t* pixels, int width, int hei
     if (!conv.init(iccData, iccSize, totalPixels))
         return false;
     return conv.convertInPlace(pixels, width, height, channels, isBgr);
+}
+
+// In-place convert 16-bit RGB/RGBA (or BGR/BGRA) pixels from an embedded wide-gamut RGB ICC profile
+// into sRGB using libjxl's built-in skcms backend (JxlGetDefaultCms).
+static inline bool sr_convert_icc_to_srgb_u16(uint16_t* pixels, int width, int height, int channels,
+                                              const uint8_t* iccData, size_t iccSize, bool isBgr = false)
+{
+    if (!pixels || width <= 0 || height <= 0 || (channels != 3 && channels != 4))
+        return false;
+    const size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    SrIccToSrgbConverter conv;
+    if (!conv.init(iccData, iccSize, totalPixels))
+        return false;
+    return conv.convertInPlaceU16(pixels, width, height, channels, isBgr);
 }
 
 #endif // SR_CMS_H

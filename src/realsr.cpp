@@ -34,7 +34,7 @@ RealSR::RealSR(int gpuid, bool _tta_mode, int num_threads, const char* name)
     input_blob_index = -1;
     output_blob_index = -1;
     (void)_tta_mode;
-    mode_name = name;
+    mode_name = name ? name : "";
 }
 
 RealSR::~RealSR()
@@ -296,6 +296,11 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
         return process_cpu(inimage, outimage, tilesize2, tta_mode);
     }
 
+    if (!sr_validate_process_io(inimage, outimage, scale, tilesize2, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (input_blob_index < 0 || output_blob_index < 0)
+        return SR_PROC_ERR_EXTRACT;
+
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
     const int w = inimage.w;
@@ -303,10 +308,6 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
     const int channels = inimage.elempack;
     const bool is16 = sr_is_16bit_mat(inimage);
 
-    if (tilesize2 <= 0)
-    {
-        tilesize2 = tilesize;
-    }
     const int TILE_SIZE_X = tilesize2;
     const int TILE_SIZE_Y = tilesize2;
 
@@ -326,6 +327,8 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
     const ncnn::Pipeline* preproc_tta_pipe = (use_int8_io || !realsr_preproc_tta_f32) ? realsr_preproc_tta : realsr_preproc_tta_f32;
     const ncnn::Pipeline* postproc_pipe = (use_int8_io || !realsr_postproc_f32) ? realsr_postproc : realsr_postproc_f32;
     const ncnn::Pipeline* postproc_tta_pipe = (use_int8_io || !realsr_postproc_tta_f32) ? realsr_postproc_tta : realsr_postproc_tta_f32;
+    if (tta_mode ? (!preproc_tta_pipe || !postproc_tta_pipe) : (!preproc_pipe || !postproc_pipe))
+        return SR_PROC_ERR_GENERIC;
 
     // each tile 100x100
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
@@ -719,17 +722,17 @@ int RealSR::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2
 
 int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2, bool tta_mode) const
 {
+    if (!sr_validate_process_io(inimage, outimage, scale, tilesize2, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (input_blob_index < 0 || output_blob_index < 0)
+        return SR_PROC_ERR_EXTRACT;
+
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
     const int w = inimage.w;
     const int h = inimage.h;
     const int channels = inimage.elempack;
     const bool is16 = sr_is_16bit_mat(inimage);
-
-    if (tilesize2 <= 0)
-    {
-        tilesize2 = tilesize;
-    }
 
     const int TILE_SIZE_X = tilesize2;
     const int TILE_SIZE_Y = tilesize2;
@@ -825,7 +828,10 @@ int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding - w, prepadding), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile[0].w, in_tile[0].h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile[0] = in_tile_padded;
                 }
 
@@ -956,11 +962,13 @@ int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
 
                     if (channels == 4)
                     {
-                        int pad_top = std::max(yi * TILE_SIZE_Y - in_tile_y0, 0);
-                        int pad_left = std::max(xi * TILE_SIZE_X - in_tile_x0, 0);
+                        if (out_alpha_tile.w < out.w || out_alpha_tile.h < out.h)
+                            return SR_PROC_ERR_EXTRACT;
+                        ncnn::Mat dst_alpha = out.channel(3);
+                        const ncnn::Mat src_alpha = out_alpha_tile.channel(0);
                         for (int i = 0; i < out.h; i++)
                         {
-                            memcpy(out.channel_range(3, 1).row(i), out_alpha_tile.row(pad_top * scale + i) + pad_left * scale, out.w * out.elemsize);
+                            memcpy(dst_alpha.row(i), src_alpha.row(i), out.w * sizeof(float));
                         }
                     }
                 }
@@ -997,7 +1005,10 @@ int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding - w, prepadding), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile.w, in_tile.h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile = in_tile_padded;
                 }
 
@@ -1060,12 +1071,13 @@ int RealSR::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
 
                     if (channels == 4)
                     {
-                        int pad_top = std::max(yi * TILE_SIZE_Y - in_tile_y0, 0);
-                        int pad_left = std::max(xi * TILE_SIZE_X - in_tile_x0, 0);
-                        
+                        if (out_alpha_tile.w < out.w || out_alpha_tile.h < out.h)
+                            return SR_PROC_ERR_EXTRACT;
+                        ncnn::Mat dst_alpha = out.channel(3);
+                        const ncnn::Mat src_alpha = out_alpha_tile.channel(0);
                         for (int i = 0; i < out.h; i++)
                         {
-                            memcpy(out.channel_range(3, 1).row(i), out_alpha_tile.row(pad_top * scale + i)+ pad_left * scale, out.w * out.elemsize);
+                            memcpy(dst_alpha.row(i), src_alpha.row(i), out.w * sizeof(float));
                         }
                     }
                 }

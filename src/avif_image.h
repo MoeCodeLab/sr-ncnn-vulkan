@@ -283,7 +283,9 @@ static inline bool load_avif(Task& v)
         uint64_t frame_bytes = static_cast<uint64_t>(dec->image->width) *
                                static_cast<uint64_t>(dec->image->height) *
                                static_cast<uint64_t>(bytes_per_pixel);
-        if (static_cast<uint64_t>(total_frames) > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
+        if (static_cast<uint64_t>(total_frames) > SR_MAX_BATCH_DECODE_FRAMES ||
+            frame_bytes > SR_MAX_BATCH_DECODE_BYTES ||
+            static_cast<uint64_t>(total_frames) > SR_MAX_BATCH_DECODE_BYTES / std::max<uint64_t>(1ULL, frame_bytes))
         {
             v.err = "animated avif decoded frames exceed memory limit";
             v.err_code = "oom";
@@ -435,9 +437,7 @@ static inline bool load_avif(Task& v)
         int duration_ms = 100;
         if (total_frames > 1)
         {
-            duration_ms = static_cast<int>(std::lround(dec->imageTiming.duration * 1000.0));
-            if (duration_ms < 0)
-                duration_ms = 0;
+            duration_ms = sr_safe_duration_ms(dec->imageTiming.duration * 1000.0);
         }
 
         v.inImage.push_back(frame_mat);

@@ -68,7 +68,7 @@ static inline SrPixFmt sr_resolve_target_fmt(const std::string& reqPixelFmt, boo
         return SrPixFmt::RGBA;
     if (reqPixelFmt == "bgra")
         return SrPixFmt::BGRA;
-    if (reqPixelFmt == "auto_bgra")
+    if (reqPixelFmt == "auto_bgra" || reqPixelFmt == "auto_qt")
         return hasAlpha ? SrPixFmt::BGRA : SrPixFmt::RGB;
     // "auto"
     return hasAlpha ? SrPixFmt::RGBA : SrPixFmt::RGB;
@@ -136,7 +136,7 @@ static bool anim_normalize_pixel_format(const char* pixelFormat, std::string& ou
         if (ch >= 'A' && ch <= 'Z')
             out[i] = static_cast<char>(ch + ('a' - 'A'));
     }
-    return out == "auto" || out == "rgb" || out == "rgba" || out == "bgra" || out == "auto_bgra";
+    return out == "auto" || out == "rgb" || out == "rgba" || out == "bgra" || out == "auto_bgra" || out == "auto_qt";
 }
 
 // ---------------------------------------------------------------------------
@@ -437,8 +437,16 @@ public:
         }
 
         const avifImage* img = dec_->image;
-        if (!sr_check_decode_dims(img->width, img->height, err, errCode))
+        if (!img || !sr_check_decode_dims(img->width, img->height, err, errCode))
+        {
+            eof_ = true;
+            if (!img)
+            {
+                err = "missing avif image";
+                errCode = "io_error";
+            }
             return -1;
+        }
 
         avifCropRect cropRect;
         sr_avif_compute_crop_rect(img, cropRect);
@@ -512,6 +520,7 @@ public:
             if (res != AVIF_RESULT_OK)
             {
                 usedDirectDst = false;
+                eof_ = true;
                 err = avifResultToString(res);
                 errCode = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
                 return -1;
@@ -524,6 +533,7 @@ public:
             res = avifImageYUVToRGB(img, &rgb);
             if (res != AVIF_RESULT_OK)
             {
+                eof_ = true;
                 err = avifResultToString(res);
                 errCode = (res == AVIF_RESULT_OUT_OF_MEMORY) ? "oom" : "io_error";
                 return -1;
@@ -554,8 +564,7 @@ public:
 
         if (totalFrames_ > 1)
         {
-            int dur = static_cast<int>(std::lround(dec_->imageTiming.duration * 1000.0));
-            outDurationMs = (dur < 0) ? 0 : dur;
+            outDurationMs = sr_safe_duration_ms(dec_->imageTiming.duration * 1000.0);
         }
         else
         {
@@ -738,9 +747,7 @@ public:
                         double ms = static_cast<double>(fh.duration) * 1000.0 *
                                     static_cast<double>(info_.animation.tps_denominator) /
                                     static_cast<double>(info_.animation.tps_numerator);
-                        durationMs = static_cast<int>(std::lround(ms));
-                        if (durationMs < 0)
-                            durationMs = 0;
+                        durationMs = sr_safe_duration_ms(ms);
                     }
                 }
             }
@@ -762,6 +769,7 @@ public:
                 size_t bufSize = 0;
                 if (JxlDecoderImageOutBufferSize(dec_, &fmt, &bufSize) != JXL_DEC_SUCCESS || bufSize == 0)
                 {
+                    eof_ = true;
                     err = "jxl output buffer size query failed";
                     errCode = "io_error";
                     return -1;
@@ -769,6 +777,7 @@ public:
                 const size_t expected = static_cast<size_t>(info_.xsize) * static_cast<size_t>(info_.ysize) * static_cast<size_t>(channels_);
                 if (bufSize > expected)
                 {
+                    eof_ = true;
                     err = "jxl output buffer size mismatch";
                     errCode = "io_error";
                     return -1;
@@ -791,6 +800,7 @@ public:
                 if (JxlDecoderSetImageOutBuffer(dec_, &fmt, dst, bufSize) != JXL_DEC_SUCCESS)
                 {
                     usedDirectDst = false;
+                    eof_ = true;
                     err = "jxl set output buffer failed";
                     errCode = "io_error";
                     return -1;

@@ -210,12 +210,10 @@ bool load_jxl(Task& v)
                         is_first_frame_last = true;
                     if (info.animation.tps_numerator > 0)
                     {
-                        duration_ms = static_cast<int>(
-                            static_cast<double>(frame_header.duration) * 1000.0 *
+                        double ms = static_cast<double>(frame_header.duration) * 1000.0 *
                             static_cast<double>(info.animation.tps_denominator) /
-                            static_cast<double>(info.animation.tps_numerator));
-                        if (duration_ms < 0)
-                            duration_ms = 0;
+                            static_cast<double>(info.animation.tps_numerator);
+                        duration_ms = sr_safe_duration_ms(ms);
                     }
                     else
                     {
@@ -236,7 +234,9 @@ bool load_jxl(Task& v)
             {
                 uint64_t frame_sz = static_cast<uint64_t>(info.xsize) * static_cast<uint64_t>(info.ysize) *
                                     static_cast<uint64_t>(channels) * static_cast<uint64_t>(bytes_per_sample);
-                if (total_decoded_bytes > SR_MAX_BATCH_DECODE_BYTES - frame_sz)
+                if (v.inImage.size() >= SR_MAX_BATCH_DECODE_FRAMES ||
+                    frame_sz > SR_MAX_BATCH_DECODE_BYTES ||
+                    total_decoded_bytes > SR_MAX_BATCH_DECODE_BYTES - frame_sz)
                 {
                     v.err = "animated jxl decoded frames exceed memory limit";
                     v.err_code = "oom";
@@ -257,6 +257,8 @@ bool load_jxl(Task& v)
             {
                 delete current_frame;
                 current_frame = NULL;
+                v.err = "out of memory allocating jxl frame";
+                v.err_code = "oom";
                 break;
             }
         }
@@ -376,7 +378,12 @@ bool jxl_save(Task& v)
     if (cms)
         JxlEncoderSetCms(enc, *cms);
 
-    const float distance = 1.0f;
+    const bool jxl_lossless = (v.jxl_quality == 100);
+    const float distance = jxl_lossless
+        ? 0.0f
+        : ((v.jxl_quality >= 1 && v.jxl_quality <= 99)
+            ? JxlEncoderDistanceFromQuality(static_cast<float>(v.jxl_quality))
+            : 1.0f);
     const int effort = 7;
 
     JxlBasicInfo basic_info;
@@ -384,7 +391,7 @@ bool jxl_save(Task& v)
     basic_info.xsize = static_cast<uint32_t>(width);
     basic_info.ysize = static_cast<uint32_t>(height);
     basic_info.bits_per_sample = is16 ? 16u : 8u;
-    basic_info.uses_original_profile = JXL_FALSE;
+    basic_info.uses_original_profile = jxl_lossless ? JXL_TRUE : JXL_FALSE;
     basic_info.num_color_channels = 3;
     basic_info.alpha_bits = (channels == 4) ? (is16 ? 16u : 8u) : 0u;
     basic_info.num_extra_channels = (channels == 4) ? 1 : 0;
@@ -434,10 +441,17 @@ bool jxl_save(Task& v)
         return false;
     }
 
-    JxlEncoderSetFrameDistance(frame_settings, distance);
-    JxlEncoderSetFrameLossless(frame_settings, (distance == 0.0f) ? JXL_TRUE : JXL_FALSE);
+    if (jxl_lossless)
+    {
+        JxlEncoderSetFrameLossless(frame_settings, JXL_TRUE);
+    }
+    else
+    {
+        JxlEncoderSetFrameDistance(frame_settings, distance);
+        JxlEncoderSetFrameLossless(frame_settings, JXL_FALSE);
+    }
     JxlEncoderFrameSettingsSetOption(frame_settings, JXL_ENC_FRAME_SETTING_EFFORT, effort);
-    if (distance == 0.0f)
+    if (jxl_lossless)
     {
         JxlEncoderFrameSettingsSetOption(frame_settings, JXL_ENC_FRAME_SETTING_RESAMPLING, 1);
     }

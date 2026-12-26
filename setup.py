@@ -15,7 +15,7 @@ if os.path.exists(readme_path):
         long_description = f.read()
 else:
     long_description = ""
-Version = "3.2.0"
+Version = "3.3.0"
 
 Plat = sys.platform
 
@@ -101,9 +101,9 @@ extModule = CMakeExtension("src")
 setuptools.setup(
     name="sr-vulkan",
     version=Version,
-    author="tonquer",
+    author="mengnitj",
     license="MIT",
-    author_email="tonquer@qq.com",
+    author_email="mengnitj@gmail.com",
     description="Cross-platform Python super-resolution library powered by ncnn & Vulkan (Waifu2x, Real-CUGAN, RealSR, Real-ESRGAN) with 16-bit image, multi-format codec, and video support.",
     long_description=long_description,
     long_description_content_type="text/markdown",

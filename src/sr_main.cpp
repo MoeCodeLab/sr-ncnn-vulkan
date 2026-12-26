@@ -29,7 +29,7 @@ static int TotalJobsDecode = 0;
 static int TotalJobsEncode = 0;
 static std::atomic<int> NumThreads(1);
 
-static std::atomic<int> GlobalWebpQuality(100);
+static std::atomic<int> GlobalWebpQuality(80);
 static std::atomic<bool> GlobalAutoTransform(true);
 static std::atomic<bool> IsDebug(false);
 
@@ -77,8 +77,11 @@ int sr_get_global_webp_quality()
     return GlobalWebpQuality.load();
 }
 
-static std::atomic<int> GlobalAvifQuality(80);
+static std::atomic<int> GlobalAvifQuality(75);
 static std::atomic<int> GlobalAvifSpeed(6);
+static std::atomic<int> GlobalJpegQuality(85);
+static std::atomic<int> GlobalJxlQuality(90);
+static std::atomic<int> GlobalGifQuality(90);
 
 int sr_get_global_avif_quality()
 {
@@ -88,6 +91,21 @@ int sr_get_global_avif_quality()
 int sr_get_global_avif_speed()
 {
     return GlobalAvifSpeed.load();
+}
+
+int sr_get_global_jpeg_quality()
+{
+    return GlobalJpegQuality.load();
+}
+
+int sr_get_global_jxl_quality()
+{
+    return GlobalJxlQuality.load();
+}
+
+int sr_get_global_gif_quality()
+{
+    return GlobalGifQuality.load();
 }
 
 int sr_set_avif_quality(int quality)
@@ -109,6 +127,39 @@ int sr_set_avif_speed(int speed)
         return -1;
     }
     GlobalAvifSpeed.store(speed);
+    return 0;
+}
+
+int sr_set_jpeg_quality(int quality)
+{
+    if (quality < 1 || quality > 100)
+    {
+        sr_set_error("jpeg quality must be in range 1..100");
+        return -1;
+    }
+    GlobalJpegQuality.store(quality);
+    return 0;
+}
+
+int sr_set_jxl_quality(int quality)
+{
+    if (quality < 1 || quality > 100)
+    {
+        sr_set_error("jxl quality must be in range 1..100");
+        return -1;
+    }
+    GlobalJxlQuality.store(quality);
+    return 0;
+}
+
+int sr_set_gif_quality(int quality)
+{
+    if (quality < 1 || quality > 100)
+    {
+        sr_set_error("gif quality must be in range 1..100");
+        return -1;
+    }
+    GlobalGifQuality.store(quality);
     return 0;
 }
 
@@ -479,8 +530,20 @@ int sr_stop(bool wait)
     }
     else
     {
+#if SR_HAS_EXCEPTIONS
+        try
+        {
+            std::lock_guard<std::mutex> lock(g_stop_thread_mutex);
+            g_stop_thread = std::thread(sr_to_stop, nullptr);
+        }
+        catch (...)
+        {
+            sr_finalize_stop();
+        }
+#else
         std::lock_guard<std::mutex> lock(g_stop_thread_mutex);
         g_stop_thread = std::thread(sr_to_stop, nullptr);
+#endif
     }
     return 0;
 }

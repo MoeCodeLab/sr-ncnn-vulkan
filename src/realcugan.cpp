@@ -80,8 +80,9 @@ RealCUGAN::RealCUGAN(int gpuid, bool _tta_mode, int num_threads, const char* nam
     bicubic_2x = 0;
     bicubic_3x = 0;
     bicubic_4x = 0;
+    syncgap = 0;
     (void)_tta_mode;
-    mode_name = name;
+    mode_name = name ? name : "";
 }
 
 RealCUGAN::~RealCUGAN()
@@ -222,6 +223,9 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
     if (ret != 0)
         return ret;
 #endif
+
+    if (net.input_indexes().empty() || net.output_indexes().empty())
+        return -1;
 
     // initialize preprocess and postprocess pipeline
     if (vkdev)
@@ -427,24 +431,8 @@ int RealCUGAN::load(const SrPath& parampath, const SrPath& modelpath)
 
 int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSize, bool tta_mode) const
 {
-    const int effective_tilesize = (tileSize > 0) ? tileSize : tilesize;
-    bool syncgap_needed = effective_tilesize < std::max(inimage.w, inimage.h);
-
-    if (!vkdev)
-    {
-        // cpu only
-        if (syncgap_needed && syncgap)
-        {
-            if (syncgap == 1)
-                return process_cpu_se(inimage, outimage, effective_tilesize, tta_mode);
-            if (syncgap == 2)
-                return process_cpu_se_rough(inimage, outimage, effective_tilesize, tta_mode);
-            if (syncgap == 3)
-                return process_cpu_se_very_rough(inimage, outimage, effective_tilesize, tta_mode);
-        }
-        else
-            return process_cpu(inimage, outimage, effective_tilesize, tta_mode);
-    }
+    if (inimage.empty() || !inimage.data || inimage.w <= 0 || inimage.h <= 0)
+        return SR_PROC_ERR_GENERIC;
 
     if (noise == -1 && scale == 1)
     {
@@ -452,13 +440,42 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
         return 0;
     }
 
-    if (syncgap_needed && syncgap)
+    int effective_tilesize = tileSize;
+    if (!sr_validate_process_io(inimage, outimage, scale, effective_tilesize, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (net.input_indexes().empty() || net.output_indexes().empty())
+        return SR_PROC_ERR_EXTRACT;
+
+    bool syncgap_needed = effective_tilesize < std::max(inimage.w, inimage.h);
+    int effective_syncgap = syncgap;
+    if (effective_syncgap == 3 && (inimage.w <= 64 || inimage.h <= 64))
     {
-        if (syncgap == 1)
+        // very_rough requires at least 3x3 32px grid blocks; degrade gracefully on slender images
+        effective_syncgap = 2;
+    }
+
+    if (!vkdev)
+    {
+        // cpu only
+        if (syncgap_needed && effective_syncgap)
+        {
+            if (effective_syncgap == 1)
+                return process_cpu_se(inimage, outimage, effective_tilesize, tta_mode);
+            if (effective_syncgap == 2)
+                return process_cpu_se_rough(inimage, outimage, effective_tilesize, tta_mode);
+            if (effective_syncgap == 3)
+                return process_cpu_se_very_rough(inimage, outimage, effective_tilesize, tta_mode);
+        }
+        return process_cpu(inimage, outimage, effective_tilesize, tta_mode);
+    }
+
+    if (syncgap_needed && effective_syncgap)
+    {
+        if (effective_syncgap == 1)
             return process_se(inimage, outimage, effective_tilesize, tta_mode);
-        if (syncgap == 2)
+        if (effective_syncgap == 2)
             return process_se_rough(inimage, outimage, effective_tilesize, tta_mode);
-        if (syncgap == 3)
+        if (effective_syncgap == 3)
             return process_se_very_rough(inimage, outimage, effective_tilesize, tta_mode);
     }
 
@@ -600,10 +617,17 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
                     in_tile_gpu[5].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
                     in_tile_gpu[6].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
                     in_tile_gpu[7].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
+                    for (int ti = 0; ti < 8; ti++)
+                    {
+                        if (in_tile_gpu[ti].empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
+                    }
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(10);
@@ -769,10 +793,14 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
                     int tile_y1 = std::min((yi + 1) * TILE_SIZE_Y, h) + prepadding_bottom;
 
                     in_tile_gpu.create(tile_x1 - tile_x0, tile_y1 - tile_y0, 3, in_out_tile_elemsize, 1, blob_vkallocator);
+                    if (in_tile_gpu.empty())
+                        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(3);
@@ -962,18 +990,26 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSi
 
 int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tileSize, bool tta_mode) const
 {
+    if (inimage.empty() || !inimage.data || inimage.w <= 0 || inimage.h <= 0)
+        return SR_PROC_ERR_GENERIC;
+
     if (noise == -1 && scale == 1)
     {
         outimage = inimage;
         return 0;
     }
 
+    int effective_tilesize = tileSize;
+    if (!sr_validate_process_io(inimage, outimage, scale, effective_tilesize, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (net.input_indexes().empty() || net.output_indexes().empty())
+        return SR_PROC_ERR_EXTRACT;
+
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const int w = inimage.w;
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int effective_tilesize = (tileSize > 0) ? tileSize : tilesize;
     const int TILE_SIZE_X = effective_tilesize;
     const int TILE_SIZE_Y = effective_tilesize;
 
@@ -1088,7 +1124,10 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int ti
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile[0].w, in_tile[0].h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile[0] = in_tile_padded;
                 }
 
@@ -1310,7 +1349,10 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int ti
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile.w, in_tile.h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile = in_tile_padded;
                 }
 
@@ -1804,10 +1846,17 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
                     in_tile_gpu[5].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
                     in_tile_gpu[6].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
                     in_tile_gpu[7].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                    for (int ti = 0; ti < 8; ti++)
+                    {
+                        if (in_tile_gpu[ti].empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
+                    }
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(10);
@@ -1890,10 +1939,14 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
                     int tile_y1 = std::min((yi + 1) * TILE_SIZE_Y, h) + prepadding_bottom;
 
                     in_tile_gpu.create(tile_x1 - tile_x0, tile_y1 - tile_y0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                    if (in_tile_gpu.empty())
+                        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(3);
@@ -2096,10 +2149,17 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                     in_tile_gpu[5].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
                     in_tile_gpu[6].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
                     in_tile_gpu[7].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                    for (int ti = 0; ti < 8; ti++)
+                    {
+                        if (in_tile_gpu[ti].empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
+                    }
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(10);
@@ -2273,10 +2333,14 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                     int tile_y1 = std::min((yi + 1) * TILE_SIZE_Y, h) + prepadding_bottom;
 
                     in_tile_gpu.create(tile_x1 - tile_x0, tile_y1 - tile_y0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                    if (in_tile_gpu.empty())
+                        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(3);
@@ -2743,10 +2807,17 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
                     in_tile_gpu[5].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
                     in_tile_gpu[6].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
                     in_tile_gpu[7].create(tile_y1 - tile_y0, tile_x1 - tile_x0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                    for (int ti = 0; ti < 8; ti++)
+                    {
+                        if (in_tile_gpu[ti].empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
+                    }
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(10);
@@ -2829,10 +2900,14 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
                     int tile_y1 = std::min((yi + 1) * TILE_SIZE_Y, h) + prepadding_bottom;
 
                     in_tile_gpu.create(tile_x1 - tile_x0, tile_y1 - tile_y0, 3, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                    if (in_tile_gpu.empty())
+                        return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
 
                     if (channels == 4)
                     {
                         in_alpha_tile_gpu.create(std::max(tile_w_nopad, 4), std::max(tile_h_nopad, 4), 1, in_out_tile_elemsize, 1, opt.blob_vkallocator);
+                        if (in_alpha_tile_gpu.empty())
+                            return sr_classify_vk_error(vkdev, SR_PROC_ERR_OOM);
                     }
 
                     std::vector<ncnn::VkMat> bindings(3);
@@ -2950,6 +3025,8 @@ int RealCUGAN::process_se_very_rough_sync_gap(const ncnn::Mat& inimage, const st
     }
 
     const int tiles = (ytiles / 3) * (xtiles / 3) * (tta_mode ? 8 : 1);
+    if (tiles <= 0)
+        return SR_PROC_ERR_GENERIC;
 
     ncnn::VkCompute cmd(vkdev);
 
@@ -3185,7 +3262,10 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile[0].w, in_tile[0].h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile[0] = in_tile_padded;
                 }
 
@@ -3295,7 +3375,10 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile.w, in_tile.h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile = in_tile_padded;
                 }
 
@@ -3449,7 +3532,10 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile[0].w, in_tile[0].h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile[0] = in_tile_padded;
                 }
 
@@ -3679,7 +3765,10 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile.w, in_tile.h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile = in_tile_padded;
                 }
 
@@ -4050,7 +4139,10 @@ int RealCUGAN::process_cpu_se_very_rough_stage0(const ncnn::Mat& inimage, const 
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile[0].w, in_tile[0].h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile[0], in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile[0] = in_tile_padded;
                 }
 
@@ -4160,7 +4252,10 @@ int RealCUGAN::process_cpu_se_very_rough_stage0(const ncnn::Mat& inimage, const 
                     int pad_right = std::max(std::min((xi + 1) * TILE_SIZE_X + prepadding_right - w, prepadding_right), 0);
 
                     ncnn::Mat in_tile_padded;
-                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, 2, 0.f, net.opt);
+                    const int border_type = sr_safe_border_type(in_tile.w, in_tile.h, pad_top, pad_bottom, pad_left, pad_right);
+                    ncnn::copy_make_border(in_tile, in_tile_padded, pad_top, pad_bottom, pad_left, pad_right, border_type, 0.f, net.opt);
+                    if (in_tile_padded.empty())
+                        return SR_PROC_ERR_OOM;
                     in_tile = in_tile_padded;
                 }
 
@@ -4239,6 +4334,8 @@ int RealCUGAN::process_cpu_se_very_rough_sync_gap(const ncnn::Mat& inimage, cons
     }
 
     const int tiles = (ytiles / 3) * (xtiles / 3) * (tta_mode ? 8 : 1);
+    if (tiles <= 0)
+        return SR_PROC_ERR_GENERIC;
 
     // global average
     std::vector<ncnn::Mat> avgfeats(names.size());

@@ -187,31 +187,57 @@ static bool apng_push_frame_cb(void* user_ctx, unsigned int width, unsigned int 
                                const unsigned char* p_image, unsigned char* const* rows_image,
                                int duration_ms)
 {
-    Task* v = static_cast<Task*>(user_ctx);
-    size_t bytes_per_pixel = static_cast<size_t>(channels) * ((bit_depth == 16) ? 2u : 1u);
-    ncnn::Mat* inimage = new ncnn::Mat();
-    inimage->create(static_cast<int>(width), static_cast<int>(height), bytes_per_pixel, static_cast<int>(channels));
-    if (inimage->empty())
+#if SR_HAS_EXCEPTIONS
+    try
     {
-        delete inimage;
+#endif
+        Task* v = static_cast<Task*>(user_ctx);
+        size_t bytes_per_pixel = static_cast<size_t>(channels) * ((bit_depth == 16) ? 2u : 1u);
+        ncnn::Mat* inimage = new ncnn::Mat();
+        inimage->create(static_cast<int>(width), static_cast<int>(height), bytes_per_pixel, static_cast<int>(channels));
+        if (inimage->empty())
+        {
+            delete inimage;
+            return false;
+        }
+
+        size_t dst_row = static_cast<size_t>(width) * bytes_per_pixel;
+        if (row_size == dst_row)
+        {
+            std::memcpy(inimage->data, p_image, static_cast<size_t>(height) * row_size);
+        }
+        else
+        {
+            unsigned char* dst = static_cast<unsigned char*>(inimage->data);
+            for (unsigned int j = 0; j < height; j++)
+                std::memcpy(dst + static_cast<size_t>(j) * dst_row, rows_image[j], dst_row);
+        }
+
+#if SR_HAS_EXCEPTIONS
+        try
+        {
+            v->inImage.push_back(inimage);
+            v->inFrame.push_back(duration_ms);
+        }
+        catch (...)
+        {
+            if (!v->inImage.empty() && v->inImage.back() == inimage)
+                v->inImage.pop_back();
+            delete inimage;
+            return false;
+        }
+#else
+        v->inImage.push_back(inimage);
+        v->inFrame.push_back(duration_ms);
+#endif
+        return true;
+#if SR_HAS_EXCEPTIONS
+    }
+    catch (...)
+    {
         return false;
     }
-
-    size_t dst_row = static_cast<size_t>(width) * bytes_per_pixel;
-    if (row_size == dst_row)
-    {
-        std::memcpy(inimage->data, p_image, static_cast<size_t>(height) * row_size);
-    }
-    else
-    {
-        unsigned char* dst = static_cast<unsigned char*>(inimage->data);
-        for (unsigned int j = 0; j < height; j++)
-            std::memcpy(dst + static_cast<size_t>(j) * dst_row, rows_image[j], dst_row);
-    }
-
-    v->inImage.push_back(inimage);
-    v->inFrame.push_back(duration_ms);
-    return true;
+#endif
 }
 
 // Pure-C noinline helper so setjmp/longjmp never crosses C++ EH frames or clobbers local pointers.
@@ -272,7 +298,9 @@ SR_NOINLINE static bool apng_decode_core(apng_read_context* read_ctx, apng_decod
         if (!first_frame_only)
         {
             uint64_t frameBytes = static_cast<uint64_t>(rawW) * static_cast<uint64_t>(rawH) * static_cast<uint64_t>(bytes_per_pixel);
-            if (static_cast<uint64_t>(actualAnimFrames) > SR_MAX_BATCH_DECODE_BYTES / (frameBytes > 0 ? frameBytes : 1ULL))
+            if (static_cast<uint64_t>(actualAnimFrames) > SR_MAX_BATCH_DECODE_FRAMES ||
+                frameBytes > SR_MAX_BATCH_DECODE_BYTES ||
+                static_cast<uint64_t>(actualAnimFrames) > SR_MAX_BATCH_DECODE_BYTES / (frameBytes > 0 ? frameBytes : 1ULL))
             {
                 bufs->oom = true;
                 goto End;
@@ -485,7 +513,15 @@ bool load_apng(Task& v)
                 int out_h = frame->h;
                 int bpp = static_cast<int>(frame->elemsize);
                 uint8_t* rotated = apply_orientation(static_cast<const uint8_t*>(frame->data), out_w, out_h, bpp, orientation);
-                if (rotated != nullptr)
+                if (!rotated)
+                {
+                    if (bufs.icc_data) free(bufs.icc_data);
+                    v.clear_in_image();
+                    v.inFrame.clear();
+                    v.err = "out of memory rotating apng frame";
+                    v.err_code = "oom";
+                    return false;
+                }
                 {
                     ncnn::Mat* rotated_mat = new ncnn::Mat();
                     rotated_mat->create(out_w, out_h, frame->elemsize, frame->elempack);

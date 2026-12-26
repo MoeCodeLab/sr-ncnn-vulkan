@@ -36,7 +36,7 @@ Waifu2x::Waifu2x(int gpuid, bool _tta_mode, int num_threads, const char* name)
     input_blob_index = -1;
     output_blob_index = -1;
     (void)_tta_mode;
-    mode_name = name;
+    mode_name = name ? name : "";
 }
 
 Waifu2x::~Waifu2x()
@@ -314,11 +314,19 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
         return process_cpu(inimage, outimage, tilesize2, tta_mode);
     }
 
+    if (inimage.empty() || !inimage.data || inimage.w <= 0 || inimage.h <= 0)
+        return SR_PROC_ERR_GENERIC;
+
     if (noise == -1 && scale == 1)
     {
         outimage = inimage;
         return 0;
     }
+
+    if (!sr_validate_process_io(inimage, outimage, scale, tilesize2, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (input_blob_index < 0 || output_blob_index < 0)
+        return SR_PROC_ERR_EXTRACT;
 
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
@@ -326,10 +334,6 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
     const int h = inimage.h;
     const int channels = inimage.elempack;
     const bool is16 = sr_is_16bit_mat(inimage);
-    if (tilesize2 <= 0)
-    {
-        tilesize2 = tilesize;
-    }
     const int TILE_SIZE_X = tilesize2;
     const int TILE_SIZE_Y = tilesize2;
 
@@ -349,6 +353,8 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
     const ncnn::Pipeline* preproc_tta_pipe = (use_int8_io || !waifu2x_preproc_tta_f32) ? waifu2x_preproc_tta : waifu2x_preproc_tta_f32;
     const ncnn::Pipeline* postproc_pipe = (use_int8_io || !waifu2x_postproc_f32) ? waifu2x_postproc : waifu2x_postproc_f32;
     const ncnn::Pipeline* postproc_tta_pipe = (use_int8_io || !waifu2x_postproc_tta_f32) ? waifu2x_postproc_tta : waifu2x_postproc_tta_f32;
+    if (tta_mode ? (!preproc_tta_pipe || !postproc_tta_pipe) : (!preproc_pipe || !postproc_pipe))
+        return SR_PROC_ERR_GENERIC;
 
     // each tile 400x400
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
@@ -756,11 +762,19 @@ int Waifu2x::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize
 
 int Waifu2x::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2, bool tta_mode) const
 {
+    if (inimage.empty() || !inimage.data || inimage.w <= 0 || inimage.h <= 0)
+        return SR_PROC_ERR_GENERIC;
+
     if (noise == -1 && scale == 1)
     {
         outimage = inimage;
         return 0;
     }
+
+    if (!sr_validate_process_io(inimage, outimage, scale, tilesize2, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (input_blob_index < 0 || output_blob_index < 0)
+        return SR_PROC_ERR_EXTRACT;
 
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
@@ -768,11 +782,6 @@ int Waifu2x::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tile
     const int h = inimage.h;
     const int channels = inimage.elempack;
     const bool is16 = sr_is_16bit_mat(inimage);
-
-    if (tilesize2 <= 0)
-    {
-        tilesize2 = tilesize;
-    }
 
     const int TILE_SIZE_X = tilesize2;
     const int TILE_SIZE_Y = tilesize2;

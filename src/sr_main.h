@@ -1,5 +1,10 @@
 #ifndef SR_MAIN_H
 #define SR_MAIN_H
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+#define SR_HAS_EXCEPTIONS 1
+#else
+#define SR_HAS_EXCEPTIONS 0
+#endif
 #include <stdio.h>
 #include <climits>
 #include <cstdint>
@@ -57,6 +62,8 @@ enum SrError {
 static constexpr uint64_t SR_DEFAULT_MAX_DECODE_PIXELS = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t SR_MAX_DECODE_DIM = 65536ULL;
 static constexpr uint64_t SR_MAX_BATCH_DECODE_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t SR_MAX_BATCH_DECODE_FRAMES = 10000ULL;
+static constexpr uint64_t SR_MAX_RESIZE_WORK_BYTES = 512ULL * 1024ULL * 1024ULL;
 
 int sr_set_max_decode_pixels(uint64_t maxPixels);
 uint64_t sr_get_max_decode_pixels();
@@ -74,6 +81,38 @@ static inline void sr_ascii_tolower(std::string& s)
 static inline int sr_clamp_u32_to_int(uint32_t v)
 {
     return (v > static_cast<uint32_t>(INT_MAX)) ? INT_MAX : static_cast<int>(v);
+}
+
+static inline int sr_safe_duration_ms(double ms)
+{
+    if (!(ms > 0.0))
+        return 0;
+    if (ms >= static_cast<double>(INT_MAX))
+        return INT_MAX;
+    return static_cast<int>(ms + 0.5);
+}
+
+static inline bool sr_check_resize_work_mem(int inW, int inH, int outW, int outH, int channels, std::string& err, std::string& errCode)
+{
+    if (inW <= 0 || inH <= 0 || outW <= 0 || outH <= 0 || channels <= 0)
+    {
+        err = "invalid resize dimensions";
+        errCode = "invalid_arg";
+        return false;
+    }
+    const double scaleY = (inH > outH) ? (static_cast<double>(inH) / static_cast<double>(outH)) : 1.0;
+    const double ringEntries = static_cast<double>(static_cast<uint64_t>(4.0 * scaleY) + 16ULL);
+    const double estRingBytes = static_cast<double>(outW) * static_cast<double>(channels) * ringEntries * 4.0;
+    const double scaleX = (inW > outW) ? (static_cast<double>(inW) / static_cast<double>(outW)) : 1.0;
+    const double estCoeffBytes = (static_cast<double>(outW) * (4.0 * scaleX + 16.0) + static_cast<double>(outH) * (4.0 * scaleY + 16.0)) * 4.0;
+    if (!(estRingBytes >= 0.0) || !(estCoeffBytes >= 0.0) ||
+        estRingBytes + estCoeffBytes > static_cast<double>(SR_MAX_RESIZE_WORK_BYTES))
+    {
+        err = "resize working memory exceeds safety limit";
+        errCode = "oom";
+        return false;
+    }
+    return true;
 }
 
 enum class SrDecodeCodec : uint8_t
@@ -200,9 +239,12 @@ public:
     unsigned long toH = 0;
     float scale = 2;
     int tileSize = 0;
-    int webp_quality = 100;
-    int avif_quality = 80;
+    int webp_quality = 80;
+    int avif_quality = 75;
     int avif_speed = 6;
+    int jpeg_quality = 85;
+    int jxl_quality = 90;
+    int gif_quality = 90;
     bool auto_transfom = true;
     int bitDepth = 8;
     int inBitDepth = 8;
@@ -453,6 +495,8 @@ struct SrDecodeRawResult
     int origWidth = 0;
     int origHeight = 0;
     int bitDepth = 0;
+    int outBitDepth = 0;
+    bool hasAlpha = false;
     std::string format;
     bool isAnimated = false;
     std::string err;
@@ -479,13 +523,14 @@ struct SrProbeResult
     bool isSuc = false;
 };
 
-int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int);
+int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, int qualityOverride = -1);
 int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, char *, unsigned int timeout);
 int sr_getData2(SrTaskResult& result, unsigned int timeout = 10);
-int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
+int sr_process(const unsigned char* data, unsigned int size, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result, int qualityOverride = -1);
 int sr_process_raw(const unsigned char* data, size_t size, int width, int height, int channels, int bitDepth, int modelIndex, unsigned long toW, unsigned long toH, float scale, int tileSize, SrTaskResult& result);
-int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride = -1);
-int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result, int maxWidth = 0, int maxHeight = 0, const char* pixelFormat = "auto");
+int sr_convert(const unsigned char* data, unsigned int size, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride = -1, int qualityOverride = -1);
+int sr_convert_slices(const unsigned char* data, unsigned int size, const std::vector<int>& order, int reverseNum, const char* axis, const char* format, unsigned long toW, unsigned long toH, SrTaskResult& result, int autoTransformOverride = 0, int qualityOverride = -1);
+int sr_decode_raw(const unsigned char* data, unsigned int size, int maxEdge, int autoTransformOverride, SrDecodeRawResult& result, int maxWidth = 0, int maxHeight = 0, const char* pixelFormat = "auto", int bitDepth = 8);
 int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOverride, SrProbeResult& result);
 SrLifecycleState sr_get_lifecycle_state();
 bool sr_is_init();
@@ -505,6 +550,9 @@ int sr_set_debug(bool);
 int sr_set_webp_quality(int);
 int sr_set_avif_quality(int);
 int sr_set_avif_speed(int);
+int sr_set_jpeg_quality(int);
+int sr_set_jxl_quality(int);
+int sr_set_gif_quality(int);
 int sr_set_auto_transform(bool);
 int sr_set_realcugan_syncgap(int);
 int sr_set_model_cache_size(int);

@@ -25,18 +25,21 @@ class RunnerTests(unittest.TestCase):
         import fixtures
         from PIL import Image
         cases = run_tests.make_cases('convert', [], has_avif_encode=False)
-        self.assertEqual(len(cases), 65)
-        self.assertEqual(len({c['name'] for c in cases}), 65)
-        self.assertFalse(any(c['target'] == 'gif' for c in cases))
+        self.assertEqual(len(cases), 76)
+        self.assertEqual(len({c['name'] for c in cases}), 76)
+        self.assertTrue(any(c['target'] == 'gif' for c in cases))
         self.assertFalse(any(c['target'] == 'avif' for c in cases))
+        self.assertIn('convert_png_to_gif', {c['name'] for c in cases})
+        self.assertIn('convert_animation_gif_to_gif', {c['name'] for c in cases})
+        self.assertIn('convert_animation_apng_to_gif', {c['name'] for c in cases})
         self.assertIn('convert_avif_to_webp', {c['name'] for c in cases})
         self.assertIn('convert_animation_gif_to_jxl', {c['name'] for c in cases})
         self.assertIn('convert_animation_avif_to_jxl', {c['name'] for c in cases})
         self.assertNotIn('convert_animation_apng_to_jxl', {c['name'] for c in cases})
 
         cases_enc = run_tests.make_cases('convert', [], has_avif_encode=True)
-        self.assertEqual(len(cases_enc), 75)
-        self.assertEqual(len({c['name'] for c in cases_enc}), 75)
+        self.assertEqual(len(cases_enc), 86)
+        self.assertEqual(len({c['name'] for c in cases_enc}), 86)
         self.assertIn('convert_png_to_avif', {c['name'] for c in cases_enc})
         self.assertIn('convert_animation_gif_to_avif', {c['name'] for c in cases_enc})
         self.assertIn('convert_animation_avif_to_avif', {c['name'] for c in cases_enc})
@@ -125,10 +128,11 @@ class RunnerTests(unittest.TestCase):
                                 run_tests.worker(case, options(), root)
 
     def test_matrix(self):
+        import codec_cases
         cases = run_tests.make_cases('all', ['MODEL_A', 'MODEL_A_TTA'])
         self.assertEqual(len({c['name'] for c in cases}), len(cases))
-        self.assertEqual(len([c for c in cases if c['suite'] == 'codec']), 9)
-        self.assertEqual(len([c for c in cases if c['suite'] == 'formats']), 8)
+        self.assertEqual(len([c for c in cases if c['suite'] == 'codec']), len(codec_cases.CODEC_CASE_NAMES))
+        self.assertEqual(len([c for c in cases if c['suite'] == 'formats']), 9)
         self.assertEqual(len([c for c in cases if c['suite'] == 'orientation']), 80)
         self.assertEqual(len([c for c in cases if c['suite'] == 'bitdepth']), 14)
         self.assertEqual([c['model'] for c in cases if c['suite'] == 'models'], ['MODEL_A', 'MODEL_A_TTA'])

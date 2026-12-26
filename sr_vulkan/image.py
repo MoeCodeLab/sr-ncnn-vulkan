@@ -38,6 +38,13 @@ _EXT_TO_FORMAT = {
     ".apng": "apng",
     ".jxl": "jxl",
     ".avif": "avif",
+    ".gif": "gif",
+    ".tif": "tiff",
+    ".tiff": "tiff",
+    ".jp2": "jp2",
+    ".j2k": "j2k",
+    ".ico": "ico",
+    ".tga": "tga",
 }
 
 
@@ -105,6 +112,7 @@ def upscale_image(
     height: int = 0,
     format: Optional[str] = None,
     tile_size: int = 0,
+    quality: Optional[int] = None,
     model_path: Optional[Union[str, Path]] = None,
     gpu_id: Optional[int] = None,
     cpu_num: int = 0,
@@ -127,8 +135,10 @@ def upscale_image(
         width: Optional exact target output width in pixels (must be paired with ``height``).
         height: Optional exact target output height in pixels (must be paired with ``width``).
         format: Optional explicit export format (``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``,
-            ``"webp"``, ``"apng"``, ``"jxl"``, or ``""``). Defaults to inferring from ``output_path``.
+            ``"webp"``, ``"apng"``, ``"jxl"``, ``"avif"``, ``"gif"``, or ``""``). Defaults to inferring from ``output_path``.
         tile_size: Optional SR tile size (0 = auto).
+        quality: Optional per-call output quality (1..100 for jpg/webp/avif/jxl/gif;
+            None uses global/default quality settings).
         model_path: Optional model root directory passed to ``setModelPath()``.
         gpu_id: Optional GPU index (``>= 0``) or ``-1`` for CPU when auto-initializing.
             ``None`` auto-selects GPU 0 and falls back to CPU if unavailable.
@@ -142,6 +152,8 @@ def upscale_image(
     """
     if width < 0 or height < 0 or (width > 0) != (height > 0):
         raise ValueError("width and height must both be > 0 when specified")
+    if quality is not None and (isinstance(quality, bool) or not isinstance(quality, int) or not (1 <= quality <= 100)):
+        raise ValueError("quality must be an int in range 1..100")
 
     if sr_module is None:
         from . import sr_vulkan as sr_module
@@ -162,6 +174,7 @@ def upscale_image(
     out_fmt = _infer_format(out_file, format)
     data = in_file.read_bytes()
 
+    extra_kwargs = {"quality": int(quality)} if quality is not None else {}
     if width > 0 and height > 0:
         res = sr_module.process(
             data,
@@ -170,6 +183,7 @@ def upscale_image(
             height=int(height),
             format=out_fmt,
             tileSize=int(tile_size),
+            **extra_kwargs,
         )
     else:
         effective_scale = float(scale) if scale and scale > 0 else _resolve_model_native_scale(sr_module, int(model_index))
@@ -179,6 +193,7 @@ def upscale_image(
             scale=effective_scale,
             format=out_fmt,
             tileSize=int(tile_size),
+            **extra_kwargs,
         )
 
     if not res or not res.get("data"):

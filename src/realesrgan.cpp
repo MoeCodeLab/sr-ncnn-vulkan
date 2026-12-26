@@ -5,43 +5,10 @@
 #include <algorithm>
 #include <vector>
 
-static const uint32_t realesrgan_preproc_spv_data[] = {
-    #include "realesrgan_preproc.spv.hex.h"
-};
-static const uint32_t realesrgan_preproc_fp16s_spv_data[] = {
-    #include "realesrgan_preproc_fp16s.spv.hex.h"
-};
-static const uint32_t realesrgan_preproc_int8s_spv_data[] = {
-    #include "realesrgan_preproc_int8s.spv.hex.h"
-};
-static const uint32_t realesrgan_postproc_spv_data[] = {
-    #include "realesrgan_postproc.spv.hex.h"
-};
-static const uint32_t realesrgan_postproc_fp16s_spv_data[] = {
-    #include "realesrgan_postproc_fp16s.spv.hex.h"
-};
-static const uint32_t realesrgan_postproc_int8s_spv_data[] = {
-    #include "realesrgan_postproc_int8s.spv.hex.h"
-};
-
-static const uint32_t realesrgan_preproc_tta_spv_data[] = {
-    #include "realesrgan_preproc_tta.spv.hex.h"
-};
-static const uint32_t realesrgan_preproc_tta_fp16s_spv_data[] = {
-    #include "realesrgan_preproc_tta_fp16s.spv.hex.h"
-};
-static const uint32_t realesrgan_preproc_tta_int8s_spv_data[] = {
-    #include "realesrgan_preproc_tta_int8s.spv.hex.h"
-};
-static const uint32_t realesrgan_postproc_tta_spv_data[] = {
-    #include "realesrgan_postproc_tta.spv.hex.h"
-};
-static const uint32_t realesrgan_postproc_tta_fp16s_spv_data[] = {
-    #include "realesrgan_postproc_tta_fp16s.spv.hex.h"
-};
-static const uint32_t realesrgan_postproc_tta_int8s_spv_data[] = {
-    #include "realesrgan_postproc_tta_int8s.spv.hex.h"
-};
+#include "realsr_preproc.comp.hex.h"
+#include "realsr_postproc.comp.hex.h"
+#include "realsr_preproc_tta.comp.hex.h"
+#include "realsr_postproc_tta.comp.hex.h"
 
 RealESRGAN::RealESRGAN(int gpuid, bool _tta_mode, int num_threads, const char* name)
 {
@@ -65,7 +32,7 @@ RealESRGAN::RealESRGAN(int gpuid, bool _tta_mode, int num_threads, const char* n
     bicubic_3x = 0;
     bicubic_4x = 0;
     (void)_tta_mode;
-    mode_name = name;
+    mode_name = name ? name : "";
 }
 
 RealESRGAN::~RealESRGAN()
@@ -193,54 +160,40 @@ int RealESRGAN::load(const SrPath& parampath, const SrPath& modelpath)
         specializations[0].i = 0;
 #endif
 
-        realesrgan_preproc = new ncnn::Pipeline(vkdev);
-        realesrgan_preproc->set_optimal_local_size_xyz(32, 32, 3);
+        auto build_pipe = [&](const char* glsl, size_t glsl_len, const ncnn::Option& compile_opt, ncnn::Pipeline*& out_pipe) -> bool {
+            std::vector<uint32_t> spirv;
+            {
+                ncnn::MutexLockGuard guard(sr_spirv_compile_mutex());
+                ncnn::compile_spirv_module(glsl, static_cast<int>(glsl_len), compile_opt, spirv);
+            }
+            if (spirv.empty())
+                return false;
+            out_pipe = new ncnn::Pipeline(vkdev);
+            out_pipe->set_optimal_local_size_xyz(8, 8, 3);
+            if (out_pipe->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+            {
+                delete out_pipe;
+                out_pipe = 0;
+                return false;
+            }
+            return true;
+        };
 
-        realesrgan_postproc = new ncnn::Pipeline(vkdev);
-        realesrgan_postproc->set_optimal_local_size_xyz(32, 32, 3);
-
-        realesrgan_preproc_tta = new ncnn::Pipeline(vkdev);
-        realesrgan_preproc_tta->set_optimal_local_size_xyz(32, 32, 3);
-
-        realesrgan_postproc_tta = new ncnn::Pipeline(vkdev);
-        realesrgan_postproc_tta->set_optimal_local_size_xyz(32, 32, 3);
+        if (!build_pipe(realsr_preproc_comp_data, sizeof(realsr_preproc_comp_data), net.opt, realesrgan_preproc) ||
+            !build_pipe(realsr_postproc_comp_data, sizeof(realsr_postproc_comp_data), net.opt, realesrgan_postproc) ||
+            !build_pipe(realsr_preproc_tta_comp_data, sizeof(realsr_preproc_tta_comp_data), net.opt, realesrgan_preproc_tta) ||
+            !build_pipe(realsr_postproc_tta_comp_data, sizeof(realsr_postproc_tta_comp_data), net.opt, realesrgan_postproc_tta))
+            return -1;
 
         if ((net.opt.use_fp16_storage || net.opt.use_fp16_packed) && net.opt.use_int8_storage)
         {
-            realesrgan_preproc->create(realesrgan_preproc_int8s_spv_data, sizeof(realesrgan_preproc_int8s_spv_data), specializations);
-            realesrgan_postproc->create(realesrgan_postproc_int8s_spv_data, sizeof(realesrgan_postproc_int8s_spv_data), specializations);
-            realesrgan_preproc_tta->create(realesrgan_preproc_tta_int8s_spv_data, sizeof(realesrgan_preproc_tta_int8s_spv_data), specializations);
-            realesrgan_postproc_tta->create(realesrgan_postproc_tta_int8s_spv_data, sizeof(realesrgan_postproc_tta_int8s_spv_data), specializations);
-
-            realesrgan_preproc_f32 = new ncnn::Pipeline(vkdev);
-            realesrgan_preproc_f32->set_optimal_local_size_xyz(32, 32, 3);
-            realesrgan_preproc_f32->create(realesrgan_preproc_fp16s_spv_data, sizeof(realesrgan_preproc_fp16s_spv_data), specializations);
-
-            realesrgan_postproc_f32 = new ncnn::Pipeline(vkdev);
-            realesrgan_postproc_f32->set_optimal_local_size_xyz(32, 32, 3);
-            realesrgan_postproc_f32->create(realesrgan_postproc_fp16s_spv_data, sizeof(realesrgan_postproc_fp16s_spv_data), specializations);
-
-            realesrgan_preproc_tta_f32 = new ncnn::Pipeline(vkdev);
-            realesrgan_preproc_tta_f32->set_optimal_local_size_xyz(32, 32, 3);
-            realesrgan_preproc_tta_f32->create(realesrgan_preproc_tta_fp16s_spv_data, sizeof(realesrgan_preproc_tta_fp16s_spv_data), specializations);
-
-            realesrgan_postproc_tta_f32 = new ncnn::Pipeline(vkdev);
-            realesrgan_postproc_tta_f32->set_optimal_local_size_xyz(32, 32, 3);
-            realesrgan_postproc_tta_f32->create(realesrgan_postproc_tta_fp16s_spv_data, sizeof(realesrgan_postproc_tta_fp16s_spv_data), specializations);
-        }
-        else if ((net.opt.use_fp16_storage || net.opt.use_fp16_packed))
-        {
-            realesrgan_preproc->create(realesrgan_preproc_fp16s_spv_data, sizeof(realesrgan_preproc_fp16s_spv_data), specializations);
-            realesrgan_postproc->create(realesrgan_postproc_fp16s_spv_data, sizeof(realesrgan_postproc_fp16s_spv_data), specializations);
-            realesrgan_preproc_tta->create(realesrgan_preproc_tta_fp16s_spv_data, sizeof(realesrgan_preproc_tta_fp16s_spv_data), specializations);
-            realesrgan_postproc_tta->create(realesrgan_postproc_tta_fp16s_spv_data, sizeof(realesrgan_postproc_tta_fp16s_spv_data), specializations);
-        }
-        else
-        {
-            realesrgan_preproc->create(realesrgan_preproc_spv_data, sizeof(realesrgan_preproc_spv_data), specializations);
-            realesrgan_postproc->create(realesrgan_postproc_spv_data, sizeof(realesrgan_postproc_spv_data), specializations);
-            realesrgan_preproc_tta->create(realesrgan_preproc_tta_spv_data, sizeof(realesrgan_preproc_tta_spv_data), specializations);
-            realesrgan_postproc_tta->create(realesrgan_postproc_tta_spv_data, sizeof(realesrgan_postproc_tta_spv_data), specializations);
+            ncnn::Option opt_f32io = net.opt;
+            opt_f32io.use_int8_storage = false;
+            if (!build_pipe(realsr_preproc_comp_data, sizeof(realsr_preproc_comp_data), opt_f32io, realesrgan_preproc_f32) ||
+                !build_pipe(realsr_postproc_comp_data, sizeof(realsr_postproc_comp_data), opt_f32io, realesrgan_postproc_f32) ||
+                !build_pipe(realsr_preproc_tta_comp_data, sizeof(realsr_preproc_tta_comp_data), opt_f32io, realesrgan_preproc_tta_f32) ||
+                !build_pipe(realsr_postproc_tta_comp_data, sizeof(realsr_postproc_tta_comp_data), opt_f32io, realesrgan_postproc_tta_f32))
+                return -1;
         }
     }
 
@@ -293,6 +246,11 @@ int RealESRGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
         return process_cpu(inimage, outimage, tilesize2, tta_mode);
     }
 
+    if (!sr_validate_process_io(inimage, outimage, scale, tilesize2, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (!net.vulkan_device() || net.input_indexes().empty() || net.output_indexes().empty())
+        return SR_PROC_ERR_EXTRACT;
+
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
     const int w = inimage.w;
@@ -300,10 +258,6 @@ int RealESRGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
     const int channels = inimage.elempack;
     const bool is16 = sr_is_16bit_mat(inimage);
 
-    if (tilesize2 <= 0)
-    {
-        tilesize2 = tilesize;
-    }
     const int TILE_SIZE_X = tilesize2;
     const int TILE_SIZE_Y = tilesize2;
 
@@ -323,6 +277,8 @@ int RealESRGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
     const ncnn::Pipeline* preproc_tta_pipe = (use_int8_io || !realesrgan_preproc_tta_f32) ? realesrgan_preproc_tta : realesrgan_preproc_tta_f32;
     const ncnn::Pipeline* postproc_pipe = (use_int8_io || !realesrgan_postproc_f32) ? realesrgan_postproc : realesrgan_postproc_f32;
     const ncnn::Pipeline* postproc_tta_pipe = (use_int8_io || !realesrgan_postproc_tta_f32) ? realesrgan_postproc_tta : realesrgan_postproc_tta_f32;
+    if (tta_mode ? (!preproc_tta_pipe || !postproc_tta_pipe) : (!preproc_pipe || !postproc_pipe))
+        return SR_PROC_ERR_GENERIC;
 
     // each tile 100x100
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
@@ -728,17 +684,17 @@ int RealESRGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tiles
 
 int RealESRGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage, int tilesize2, bool tta_mode) const
 {
+    if (!sr_validate_process_io(inimage, outimage, scale, tilesize2, tilesize))
+        return SR_PROC_ERR_GENERIC;
+    if (net.input_indexes().empty() || net.output_indexes().empty())
+        return SR_PROC_ERR_EXTRACT;
+
     const unsigned char* pixeldata = (const unsigned char*)inimage.data;
     const uint16_t* pixeldata16 = (const uint16_t*)inimage.data;
     const int w = inimage.w;
     const int h = inimage.h;
     const int channels = inimage.elempack;
     const bool is16 = sr_is_16bit_mat(inimage);
-
-    if (tilesize2 <= 0)
-    {
-        tilesize2 = tilesize;
-    }
 
     const int TILE_SIZE_X = tilesize2;
     const int TILE_SIZE_Y = tilesize2;

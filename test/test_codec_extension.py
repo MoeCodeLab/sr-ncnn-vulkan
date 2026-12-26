@@ -1,5 +1,6 @@
-"""Regression and stress tests for sr-vulkan 3.2.0 codec extensions:
-probe(), enhanced decodeRaw(), AVIF decoding, AnimDecoder, bomb guard, and no-Vulkan PE imports.
+"""Regression and stress tests for sr-vulkan 3.3.0 codec extensions:
+probe(), enhanced decodeRaw(), AVIF/GIF encoding, convertSlices(), quality defaults/overrides,
+AnimDecoder, bomb guard, and no-Vulkan PE imports.
 """
 
 import gc
@@ -56,7 +57,7 @@ class TestCodecExtension(unittest.TestCase):
             cls.avif_ani12 = f.read()
 
     def test_version_and_no_vulkan_pe_import(self):
-        self.assertEqual(sr.getVersion(), "3.2.0")
+        self.assertEqual(sr.getVersion(), "3.3.0")
         if sys.platform == "win32":
             pyd = os.path.join(REPO_ROOT, "sr_vulkan", "sr_vulkan.pyd")
             with open(pyd, "rb") as f:
@@ -143,7 +144,9 @@ class TestCodecExtension(unittest.TestCase):
         self.assertEqual(sr.decodeRaw(self.bufs["png"])["errorCode"], "ok")
 
     def test_convert_error_codes_and_avif_encode(self):
-        self.assertEqual(sr.convert(self.bufs["png"], "gif")["errorCode"], "unsupported")
+        r_gif = sr.convert(self.bufs["png"], "gif")
+        self.assertEqual(r_gif["errorCode"], "ok")
+        self.assertEqual(r_gif["format"], "gif")
         self.assertEqual(sr.convert(self.bufs["png"], "xyz")["errorCode"], "invalid_arg")
 
         self.assertEqual(sr.setAvifQuality(0), -1)
@@ -179,7 +182,7 @@ class TestCodecExtension(unittest.TestCase):
         self.assertEqual(sr.probe(c_a12["data"])["bitDepth"], 12)
 
         # Animated GIF -> AVIS encode
-        self.assertEqual(sr.setAvifQuality(80), 0)
+        self.assertEqual(sr.setAvifQuality(75), 0)
         c_avis = sr.convert(self.gif_ani, "avif")
         self.assertEqual(c_avis["errorCode"], "ok")
         self.assertTrue(c_avis["isAnimated"])
@@ -608,6 +611,180 @@ class TestCodecExtension(unittest.TestCase):
         threads[0].join()
         dec.close()
         self.assertEqual(errors, [])
+
+    def test_convert_slices_and_quality_defaults(self):
+        # Verify sweet-spot global defaults and setters
+        noisy = Image.effect_noise((96, 103), 64).convert("RGB")
+        nbuf = io.BytesIO()
+        noisy.save(nbuf, format="PNG")
+        noisy_png = nbuf.getvalue()
+
+        # Restore defaults explicitly in case previous tests changed globals
+        self.assertEqual(sr.setWebpQuality(80), 0)
+        self.assertEqual(sr.setJpegQuality(85), 0)
+        self.assertEqual(sr.setJxlQuality(90), 0)
+        self.assertEqual(sr.setGifQuality(90), 0)
+        self.assertEqual(sr.setAvifQuality(75), 0)
+
+        self.assertEqual(sr.convert(noisy_png, "webp")["data"], sr.convert(noisy_png, "webp", quality=80)["data"])
+        self.assertEqual(sr.convert(noisy_png, "jpg")["data"], sr.convert(noisy_png, "jpg", quality=85)["data"])
+        self.assertEqual(sr.convert(noisy_png, "jxl")["data"], sr.convert(noisy_png, "jxl", quality=90)["data"])
+        self.assertEqual(sr.convert(noisy_png, "gif")["data"], sr.convert(noisy_png, "gif", quality=90)["data"])
+        if sr.HAS_AVIF_ENCODE:
+            self.assertEqual(sr.convert(noisy_png, "avif")["data"], sr.convert(noisy_png, "avif", quality=75)["data"])
+
+        # convertSlices int shorthand, 0-based order, x-axis, fast-path, and validation
+        r_rev = sr.convertSlices(noisy_png, 10, format="png")
+        r_ord = sr.convertSlices(noisy_png, list(range(9, -1, -1)), format="png")
+        self.assertEqual(r_rev["errorCode"], "ok")
+        self.assertEqual(r_rev["data"], r_ord["data"])
+
+        r_x = sr.convertSlices(noisy_png, [2, 0, 1], format="png", axis="x")
+        self.assertEqual(r_x["errorCode"], "ok")
+        self.assertEqual((r_x["outWidth"], r_x["outHeight"]), (96, 103))
+
+        # Identity fast path
+        self.assertEqual(sr.convertSlices(noisy_png, [0, 1, 2])["data"], noisy_png)
+        self.assertEqual(sr.convertSlices(noisy_png, 1)["data"], noisy_png)
+
+        # Per-call quality override does not mutate global defaults
+        low_jpg = sr.convertSlices(noisy_png, 4, format="jpg", quality=25)
+        hi_jpg = sr.convertSlices(noisy_png, 4, format="jpg", quality=95)
+        self.assertEqual(low_jpg["errorCode"], "ok")
+        self.assertEqual(hi_jpg["errorCode"], "ok")
+        self.assertLess(len(low_jpg["data"]), len(hi_jpg["data"]))
+
+        # Invalid arguments
+        self.assertEqual(sr.convertSlices(noisy_png, [1, 3, 2])["errorCode"], "invalid_arg")
+        self.assertEqual(sr.convertSlices(noisy_png, [1, 0], axis="z")["errorCode"], "invalid_arg")
+        self.assertEqual(sr.convertSlices(noisy_png, 2, quality=0)["errorCode"], "invalid_arg")
+        self.assertIsNone(sr.convertSlices(noisy_png, True))
+        self.assertIsNone(sr.convertSlices(noisy_png, 2, quality=True))
+
+    def test_decode_raw_16bit_and_adaptive(self):
+        import zlib
+
+        def _make_png16(w, h, rgba_tuple):
+            has_a = len(rgba_tuple) == 4
+            ctype = 6 if has_a else 2
+            px = struct.pack(">HHHH" if has_a else ">HHH", *rgba_tuple)
+            raw = b"".join(b"\x00" + px * w for _ in range(h))
+
+            def _chunk(tag, payload):
+                return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 16, ctype, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+
+        # 16-bit RGBA PNG with non-trivial low bytes (verifies true 16-bit preservation)
+        src_rgba16 = (0x1234, 0x5678, 0x9ABC, 0x8000)
+        png16_rgba = _make_png16(12, 8, src_rgba16)
+        png16_rgb = _make_png16(12, 8, (0x1234, 0x5678, 0x9ABC))
+
+        # 1. Default bitDepth=8 preserves backwards compatibility (bitDepth=16, outBitDepth=8)
+        r_def = sr.decodeRaw(png16_rgba)
+        self.assertEqual(r_def["errorCode"], "ok")
+        self.assertEqual(r_def["bitDepth"], 16)
+        self.assertEqual(r_def["outBitDepth"], 8)
+        self.assertEqual(len(r_def["data"]), 12 * 8 * 4)
+
+        # 2. Adaptive bitDepth=0: 8-bit source -> 8-bit, 16-bit / 12-bit source -> 16-bit
+        r_adapt_8 = sr.decodeRaw(self.bufs["png"], bitDepth=0)
+        self.assertEqual(r_adapt_8["errorCode"], "ok")
+        self.assertEqual(r_adapt_8["bitDepth"], 8)
+        self.assertEqual(r_adapt_8["outBitDepth"], 8)
+        self.assertEqual(len(r_adapt_8["data"]), 48 * 24 * 4)
+
+        r_adapt_16 = sr.decodeRaw(png16_rgba, bitDepth=0)
+        self.assertEqual(r_adapt_16["errorCode"], "ok")
+        self.assertEqual(r_adapt_16["bitDepth"], 16)
+        self.assertEqual(r_adapt_16["outBitDepth"], 16)
+        self.assertEqual(r_adapt_16["pixelFormat"], "rgba")
+        self.assertEqual(len(r_adapt_16["data"]), 12 * 8 * 4 * 2)
+        self.assertEqual(struct.unpack_from("=HHHH", r_adapt_16["data"], 0), src_rgba16)
+
+        r_adapt_avif12 = sr.decodeRaw(self.avif_ani12, bitDepth=0)
+        self.assertEqual(r_adapt_avif12["errorCode"], "ok")
+        self.assertGreater(r_adapt_avif12["bitDepth"], 8)
+        self.assertEqual(r_adapt_avif12["outBitDepth"], 16)
+        self.assertEqual(len(r_adapt_avif12["data"]), r_adapt_avif12["width"] * r_adapt_avif12["height"] * r_adapt_avif12["channels"] * 2)
+
+        # 3. Forced bitDepth=16 on 8-bit source linearly expands v * 257
+        r_up16 = sr.decodeRaw(self.bufs["png"], bitDepth=16)
+        self.assertEqual(r_up16["errorCode"], "ok")
+        self.assertEqual(r_up16["bitDepth"], 8)
+        self.assertEqual(r_up16["outBitDepth"], 16)
+        self.assertEqual(len(r_up16["data"]), 48 * 24 * 4 * 2)
+        self.assertEqual(struct.unpack_from("=HHHH", r_up16["data"], 0), (200 * 257, 100 * 257, 50 * 257, 128 * 257))
+
+        # 4. 16-bit pixelFormat layouts: bgra, auto_bgra, rgba (from RGB -> alpha 65535), rgb (from RGBA -> premul)
+        r_bgra16 = sr.decodeRaw(png16_rgba, pixelFormat="bgra", bitDepth=16)
+        self.assertEqual(r_bgra16["errorCode"], "ok")
+        self.assertEqual(r_bgra16["pixelFormat"], "bgra")
+        self.assertEqual(struct.unpack_from("=HHHH", r_bgra16["data"], 0), (0x9ABC, 0x5678, 0x1234, 0x8000))
+
+        r_rgb_to_rgba16 = sr.decodeRaw(png16_rgb, pixelFormat="rgba", bitDepth=16)
+        self.assertEqual(r_rgb_to_rgba16["errorCode"], "ok")
+        self.assertEqual(struct.unpack_from("=HHHH", r_rgb_to_rgba16["data"], 0), (0x1234, 0x5678, 0x9ABC, 65535))
+
+        r_rgb_to_bgra16 = sr.decodeRaw(png16_rgb, pixelFormat="bgra", bitDepth=16)
+        self.assertEqual(r_rgb_to_bgra16["errorCode"], "ok")
+        self.assertEqual(struct.unpack_from("=HHHH", r_rgb_to_bgra16["data"], 0), (0x9ABC, 0x5678, 0x1234, 65535))
+
+        r_rgba_to_rgb16 = sr.decodeRaw(png16_rgba, pixelFormat="rgb", bitDepth=16)
+        self.assertEqual(r_rgba_to_rgb16["errorCode"], "ok")
+        self.assertEqual(r_rgba_to_rgb16["channels"], 3)
+        exp_premul = tuple((c * 0x8000 + 32767) // 65535 for c in src_rgba16[:3])
+        self.assertEqual(struct.unpack_from("=HHH", r_rgba_to_rgb16["data"], 0), exp_premul)
+
+        # 5. 16-bit downscaling via maxEdge preserves 16-bit output
+        r_scale16 = sr.decodeRaw(png16_rgba, maxEdge=6, bitDepth=0)
+        self.assertEqual(r_scale16["errorCode"], "ok")
+        self.assertEqual((r_scale16["width"], r_scale16["height"], r_scale16["outBitDepth"]), (6, 4, 16))
+        self.assertEqual(len(r_scale16["data"]), 6 * 4 * 4 * 2)
+
+        # 6. Invalid bitDepth values rejected cleanly
+        for bad_depth in (-1, 1, 10, 12, 24, 32):
+            r_bad = sr.decodeRaw(png16_rgba, bitDepth=bad_depth)
+            self.assertIsNone(r_bad["data"])
+            self.assertEqual(r_bad["errorCode"], "invalid_arg")
+
+        # 7. pixelFormat="auto_qt": 8-bit -> rgb/bgra, 16-bit -> 4ch rgba (aligned with Qt RGBX64/RGBA64)
+        r_qt_8rgb = sr.decodeRaw(self.bufs["jpg"], pixelFormat="auto_qt", bitDepth=0)
+        self.assertEqual(r_qt_8rgb["errorCode"], "ok")
+        self.assertEqual((r_qt_8rgb["outBitDepth"], r_qt_8rgb["pixelFormat"], r_qt_8rgb["channels"], r_qt_8rgb["hasAlpha"]), (8, "rgb", 3, False))
+
+        r_qt_8rgba = sr.decodeRaw(self.bufs["png"], pixelFormat="auto_qt", bitDepth=0)
+        self.assertEqual(r_qt_8rgba["errorCode"], "ok")
+        self.assertEqual((r_qt_8rgba["outBitDepth"], r_qt_8rgba["pixelFormat"], r_qt_8rgba["channels"], r_qt_8rgba["hasAlpha"]), (8, "bgra", 4, True))
+        self.assertEqual(list(r_qt_8rgba["data"][:4]), [50, 100, 200, 128])
+
+        r_qt_16rgb = sr.decodeRaw(png16_rgb, pixelFormat="auto_qt", bitDepth=0)
+        self.assertEqual(r_qt_16rgb["errorCode"], "ok")
+        self.assertEqual((r_qt_16rgb["outBitDepth"], r_qt_16rgb["pixelFormat"], r_qt_16rgb["channels"], r_qt_16rgb["hasAlpha"]), (16, "rgba", 4, False))
+        self.assertEqual(struct.unpack_from("=HHHH", r_qt_16rgb["data"], 0), (0x1234, 0x5678, 0x9ABC, 65535))
+
+        r_qt_16rgba = sr.decodeRaw(png16_rgba, pixelFormat="auto_qt", bitDepth=0)
+        self.assertEqual(r_qt_16rgba["errorCode"], "ok")
+        self.assertEqual((r_qt_16rgba["outBitDepth"], r_qt_16rgba["pixelFormat"], r_qt_16rgba["channels"], r_qt_16rgba["hasAlpha"]), (16, "rgba", 4, True))
+        self.assertEqual(struct.unpack_from("=HHHH", r_qt_16rgba["data"], 0), src_rgba16)
+
+        # AnimDecoder also accepts pixelFormat="auto_qt" (maps to 8-bit rgb when opaque, bgra when alpha)
+        dec_qt_opaque = sr.AnimDecoder(self.webp_ani, pixelFormat="auto_qt")
+        try:
+            fr_qt = dec_qt_opaque.nextFrame()
+            self.assertEqual(fr_qt["errorCode"], "ok")
+            self.assertEqual(fr_qt["pixelFormat"], "rgb")
+        finally:
+            dec_qt_opaque.close()
+
+        dec_qt_alpha = sr.AnimDecoder(self.avif_ani, pixelFormat="auto_qt")
+        try:
+            fr_qt_a = dec_qt_alpha.nextFrame()
+            self.assertEqual(fr_qt_a["errorCode"], "ok")
+            self.assertEqual(fr_qt_a["pixelFormat"], "bgra")
+        finally:
+            dec_qt_alpha.close()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import gc
 import glob
 import io
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -34,6 +35,9 @@ CODEC_CASE_NAMES = (
     'codec_anim_decoder_backends',
     'codec_anim_decoder_robustness',
     'codec_concurrency_and_gil',
+    'codec_convert_slices',
+    'codec_gif_encode',
+    'codec_extended_formats',
 )
 
 
@@ -80,7 +84,7 @@ def _make_base_samples(sr):
 
 def _test_no_vulkan_and_version(sr, directory):
     ver = sr.getVersion()
-    assert isinstance(ver, str) and ver.startswith('3.2'), f'Unexpected version: {ver!r}'
+    assert isinstance(ver, str) and ver == '3.3.0', f'Unexpected version: {ver!r}'
     assert isinstance(sr.HAS_AVIF_ENCODE, bool), 'HAS_AVIF_ENCODE must be bool'
     imports = []
     if sys.platform == 'win32':
@@ -184,7 +188,7 @@ def _test_decode_raw_formats_and_scaling(sr, directory):
 def _test_convert_error_codes_and_avif(sr, directory):
     bufs = _make_base_samples(sr)
     r_gif = sr.convert(bufs['png'], 'gif')
-    assert isinstance(r_gif, dict) and r_gif['data'] is None and r_gif['errorCode'] == 'unsupported'
+    assert isinstance(r_gif, dict) and r_gif['data'] and r_gif['errorCode'] == 'ok' and r_gif['format'] == 'gif'
     r_xyz = sr.convert(bufs['png'], 'xyz')
     assert isinstance(r_xyz, dict) and r_xyz['data'] is None and r_xyz['errorCode'] == 'invalid_arg'
     r_empty = sr.convert(b'', 'png')
@@ -455,6 +459,509 @@ def _test_concurrency_and_gil(sr, directory):
     return {'concurrent_ops': 240, 'gil_heartbeat_ticks': ticks}
 
 
+def _pil_convert_slices(img_data, slices, axis='y'):
+    if isinstance(slices, int):
+        if slices <= 1:
+            return img_data
+        order = list(range(slices - 1, -1, -1))
+    else:
+        order = list(slices)
+        if len(order) <= 1 or order == list(range(len(order))):
+            return img_data
+    num = len(order)
+    src = io.BytesIO(img_data)
+    src_img = Image.open(src)
+    width, height = src_img.size
+    des_img = Image.new(src_img.mode, (width, height))
+    fmt = src_img.format
+    total_dim = width if axis == 'x' else height
+    rem = total_dim % num
+    copy_dim = math.floor(total_dim / num)
+    block = []
+    pos = 0
+    for i in range(num):
+        end = copy_dim * (i + 1)
+        if i == num - 1:
+            end += rem
+        block.append((pos, end))
+        pos = end
+    dst_pos = 0
+    for idx in order:
+        start, end = block[idx]
+        span = end - start
+        if axis == 'x':
+            temp_img = src_img.crop((start, 0, end, height))
+            des_img.paste(temp_img, (dst_pos, 0, dst_pos + span, height))
+        else:
+            temp_img = src_img.crop((0, start, width, end))
+            des_img.paste(temp_img, (0, dst_pos, width, dst_pos + span))
+        dst_pos += span
+    src_img.close()
+    src.close()
+    des = io.BytesIO()
+    des_img.save(des, fmt)
+    value = des.getvalue()
+    des_img.close()
+    des.close()
+    return value
+
+
+def _make_row_tagged_png(width, height, mode='RGB'):
+    im = Image.new(mode, (width, height))
+    px = im.load()
+    for y in range(height):
+        for x in range(width):
+            if mode == 'RGBA':
+                px[x, y] = ((y * 3 + x) % 256, (y * 7 + x * 5) % 256, (255 - y - x) % 256, (100 + y) % 256)
+            else:
+                px[x, y] = ((y * 3 + x) % 256, (y * 7 + x * 5) % 256, (255 - y - x) % 256)
+    buf = io.BytesIO()
+    im.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def _test_convert_slices(sr, directory):
+    # 1. Pixel-exact parity with PIL: int shorthand, custom 0-based permutations, axis='y' and axis='x'
+    cases = [
+        (32, 100, 'RGB', 10, 'y'),
+        (32, 103, 'RGB', 10, 'y'),
+        (17, 11, 'RGB', 4, 'y'),
+        (29, 73, 'RGBA', 7, 'y'),
+        (16, 5, 'RGB', 10, 'y'),
+        (32, 103, 'RGB', [0, 2, 1], 'y'),
+        (29, 73, 'RGBA', [6, 2, 5, 0, 4, 1, 3], 'y'),
+        (24, 37, 'RGB', (2, 0, 1), 'y'),
+        (103, 32, 'RGB', 10, 'x'),
+        (37, 25, 'RGBA', [2, 0, 1], 'x'),
+        (5, 16, 'RGB', [2, 0, 1, 3, 4, 5], 'x'),
+    ]
+    for w, h, mode, slices, axis in cases:
+        raw = _make_row_tagged_png(w, h, mode)
+        expected = _pil_convert_slices(raw, slices, axis=axis)
+        res = sr.convertSlices(raw, slices, axis=axis)
+        assert res is not None and res['errorCode'] == 'ok', f'Failed {(w, h, mode, slices, axis)}: {res}'
+        assert res['format'] == 'png' and res['inFormat'] == 'png'
+        assert (res['inWidth'], res['inHeight']) == (w, h)
+        assert (res['outWidth'], res['outHeight']) == (w, h)
+        got_im = Image.open(io.BytesIO(res['data']))
+        exp_im = Image.open(io.BytesIO(expected))
+        assert got_im.size == exp_im.size and got_im.mode == exp_im.mode
+        assert got_im.tobytes() == exp_im.tobytes(), f'Pixel mismatch for {(w, h, mode, slices, axis)}'
+
+    # Generator iterable support
+    raw_png = _make_row_tagged_png(24, 31, 'RGB')
+    r_gen = sr.convertSlices(raw_png, (i for i in reversed(range(5))))
+    r_int = sr.convertSlices(raw_png, 5)
+    assert r_gen['errorCode'] == 'ok' and r_gen['data'] == r_int['data']
+
+    # 2. Identity / no-op fast paths return exact original bytes without re-encoding
+    for noop_slices in (1, 0, -5, [], [0], [0, 1, 2, 3]):
+        r_noop = sr.convertSlices(raw_png, noop_slices)
+        assert r_noop['errorCode'] == 'ok'
+        assert r_noop['data'] == raw_png
+        assert (r_noop['outWidth'], r_noop['outHeight']) == (24, 31)
+
+    # 3. Format conversion + post-slice resize
+    r_conv = sr.convertSlices(raw_png, [2, 0, 1], format='webp', width=12, height=15)
+    assert r_conv['errorCode'] == 'ok' and r_conv['format'] == 'webp'
+    assert (r_conv['outWidth'], r_conv['outHeight']) == (12, 15)
+
+    # 4. JPEG roundtrip keeps jpg format and rearranges slices accurately
+    jpg_im = Image.new('RGB', (40, 103))
+    jpx = jpg_im.load()
+    for y in range(103):
+        val = (240, 10, 10) if y >= 90 else (10, 10, 240)
+        for x in range(40):
+            jpx[x, y] = val
+    jbuf = io.BytesIO()
+    jpg_im.save(jbuf, format='JPEG', quality=98)
+    raw_jpg = jbuf.getvalue()
+    r_jpg = sr.convertSlices(raw_jpg, 10)
+    assert r_jpg['errorCode'] == 'ok' and r_jpg['format'] == 'jpg'
+    dec_jpg = Image.open(io.BytesIO(r_jpg['data']))
+    top_r, _, top_b = dec_jpg.getpixel((20, 4))
+    bot_r, _, bot_b = dec_jpg.getpixel((20, 98))
+    assert top_r > 200 and top_b < 50, f'Expected red at top, got {(top_r, top_b)}'
+    assert bot_b > 200 and bot_r < 50, f'Expected blue at bottom, got {(bot_r, bot_b)}'
+
+    # 5. Error contracts
+    assert sr.convertSlices(b'', 10) is None
+    assert sr.convertSlices(raw_png, True) is None
+    assert sr.convertSlices(raw_png, '') is None
+    assert sr.convertSlices(raw_png, '012') is None
+    assert sr.convertSlices(raw_png, b'') is None
+    assert sr.convertSlices(raw_png, [1, 3, 2])['errorCode'] == 'invalid_arg'
+    assert sr.convertSlices(raw_png, [0, 0, 1])['errorCode'] == 'invalid_arg'
+    assert sr.convertSlices(raw_png, [-1, 0])['errorCode'] == 'invalid_arg'
+    assert sr.convertSlices(raw_png, [1, 0], axis='z')['errorCode'] == 'invalid_arg'
+    r_cs_gif = sr.convertSlices(raw_png, 10, format='gif')
+    assert r_cs_gif['errorCode'] == 'ok' and r_cs_gif['format'] == 'gif' and r_cs_gif['data']
+    assert sr.convertSlices(raw_png, 10, format='xyz')['errorCode'] == 'invalid_arg'
+    assert sr.convertSlices(b'not an image', 1)['errorCode'] == 'unsupported'
+
+    # 6. Multi-threaded concurrency safety
+    def worker(idx):
+        order = [2, 0, 1] if (idx % 2 == 0) else 7
+        axis = 'x' if (idx % 3 == 0) else 'y'
+        out = sr.convertSlices(raw_png, order, axis=axis)
+        return out is not None and out['errorCode'] == 'ok'
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        assert all(ex.map(worker, range(64)))
+
+    # 7. Global sweet-spot defaults & per-call quality override (must not rely on or mutate global quality)
+    noisy = Image.effect_noise((128, 128), 64).convert('RGB')
+    nbuf = io.BytesIO()
+    noisy.save(nbuf, format='PNG')
+    noisy_png = nbuf.getvalue()
+
+    # Verify default global quality values match sweet-spot presets:
+    # webp=80, jpeg=85, jxl=90, gif=90, avif=75
+    assert sr.convert(noisy_png, 'webp')['data'] == sr.convert(noisy_png, 'webp', quality=80)['data']
+    assert sr.convert(noisy_png, 'jpg')['data'] == sr.convert(noisy_png, 'jpg', quality=85)['data']
+    assert sr.convert(noisy_png, 'jxl')['data'] == sr.convert(noisy_png, 'jxl', quality=90)['data']
+    assert sr.convert(noisy_png, 'gif')['data'] == sr.convert(noisy_png, 'gif', quality=90)['data']
+    if getattr(sr, 'HAS_AVIF_ENCODE', False):
+        assert sr.convert(noisy_png, 'avif')['data'] == sr.convert(noisy_png, 'avif', quality=75)['data']
+
+    # Verify new global quality setters (range validation + effect)
+    for setter in (sr.setJpegQuality, sr.setJxlQuality, sr.setGifQuality):
+        assert setter(0) == -1
+        assert setter(101) == -1
+    assert sr.setJpegQuality(30) == 0
+    assert sr.convert(noisy_png, 'jpg')['data'] == sr.convert(noisy_png, 'jpg', quality=30)['data']
+    assert sr.setJpegQuality(85) == 0
+    assert sr.setJxlQuality(50) == 0
+    assert sr.convert(noisy_png, 'jxl')['data'] == sr.convert(noisy_png, 'jxl', quality=50)['data']
+    assert sr.setJxlQuality(90) == 0
+    assert sr.setGifQuality(30) == 0
+    assert sr.convert(noisy_png, 'gif')['data'] == sr.convert(noisy_png, 'gif', quality=30)['data']
+    assert sr.setGifQuality(90) == 0
+
+    # Global webp=100 (lossless), per-call quality=25 must produce much smaller lossy webp
+    sr.setWebpQuality(100)
+    w_global = sr.convert(noisy_png, 'webp')
+    w_low = sr.convert(noisy_png, 'webp', quality=25)
+    w_after = sr.convert(noisy_png, 'webp')
+    assert w_global['errorCode'] == 'ok' and w_low['errorCode'] == 'ok' and w_after['errorCode'] == 'ok'
+    assert len(w_low['data']) < len(w_global['data'])
+    assert len(w_after['data']) == len(w_global['data'])
+    sr.setWebpQuality(80)
+
+    # JPEG per-call quality
+    j_low = sr.convert(noisy_png, 'jpg', quality=20)
+    j_hi = sr.convert(noisy_png, 'jpg', quality=95)
+    assert j_low['errorCode'] == 'ok' and j_hi['errorCode'] == 'ok'
+    assert len(j_low['data']) < len(j_hi['data'])
+
+    # JXL per-call quality (lossy vs lossless 100)
+    x_low = sr.convert(noisy_png, 'jxl', quality=40)
+    x_ll = sr.convert(noisy_png, 'jxl', quality=100)
+    assert x_low['errorCode'] == 'ok' and x_ll['errorCode'] == 'ok'
+    assert len(x_low['data']) < len(x_ll['data'])
+    assert sr.decodeRaw(x_ll['data'], pixelFormat='rgb')['data'] == noisy.tobytes()
+
+    # AVIF per-call quality (if enabled)
+    if getattr(sr, 'HAS_AVIF_ENCODE', False):
+        sr.setAvifQuality(80)
+        a_low = sr.convert(noisy_png, 'avif', quality=20)
+        a_ll = sr.convert(noisy_png, 'avif', quality=100)
+        assert a_low['errorCode'] == 'ok' and a_ll['errorCode'] == 'ok'
+        assert len(a_low['data']) < len(a_ll['data'])
+        assert sr.decodeRaw(a_ll['data'], pixelFormat='rgb')['data'] == noisy.tobytes()
+
+    # convertSlices per-call quality (including identity slices re-encode when quality is set)
+    cs_low = sr.convertSlices(noisy_png, [1, 0], format='jpg', quality=25)
+    cs_hi = sr.convertSlices(noisy_png, [1, 0], format='jpg', quality=95)
+    assert cs_low['errorCode'] == 'ok' and cs_hi['errorCode'] == 'ok'
+    assert len(cs_low['data']) < len(cs_hi['data'])
+    cs_id_q = sr.convertSlices(j_hi['data'], 1, quality=20)
+    assert cs_id_q['errorCode'] == 'ok' and len(cs_id_q['data']) < len(j_hi['data'])
+
+    # Invalid quality handling
+    assert sr.convert(noisy_png, 'jpg', quality=0)['errorCode'] == 'invalid_arg'
+    assert sr.convert(noisy_png, 'jpg', quality=101)['errorCode'] == 'invalid_arg'
+    assert sr.convert(noisy_png, 'jpg', quality=-5)['errorCode'] == 'invalid_arg'
+    assert sr.convert(noisy_png, 'jpg', quality=True) is None
+    assert sr.convert(noisy_png, 'jpg', quality='80') is None
+    assert sr.convertSlices(noisy_png, 2, format='jpg', quality=0)['errorCode'] == 'invalid_arg'
+    assert sr.convertSlices(noisy_png, 2, format='jpg', quality=False) is None
+
+    return {'parity_cases': len(cases), 'concurrent_ops': 64, 'quality_checked': True}
+
+
+def _test_gif_encode(sr, directory):
+    bufs = _make_base_samples(sr)
+
+    # 1. Static RGBA PNG -> GIF preserves format, dimensions, and transparency
+    r_static = sr.convert(bufs['png'], 'gif')
+    assert r_static['errorCode'] == 'ok' and r_static['format'] == 'gif' and r_static['data']
+    pr_static = sr.probe(r_static['data'])
+    assert pr_static['format'] == 'gif' and pr_static['width'] == 48 and pr_static['height'] == 24
+    assert pr_static['isAnimated'] is False and pr_static['frameCount'] == 1 and pr_static['loopCount'] == 1
+
+    # 2. Input GIF with format='' keeps original format 'gif'
+    r_keep = sr.convert(bufs['gif_ani'], '')
+    assert r_keep['errorCode'] == 'ok' and r_keep['format'] == 'gif' and r_keep['inFormat'] == 'gif'
+    assert r_keep['isAnimated'] is True and r_keep['data']
+    pr_keep = sr.probe(r_keep['data'])
+    assert pr_keep['format'] == 'gif' and pr_keep['frameCount'] == 3 and pr_keep['loopCount'] == 3
+
+    # Verify delays and pixels via both AnimDecoder and Pillow
+    dec = sr.AnimDecoder(r_keep['data'], pixelFormat='rgba')
+    assert dec.errorCode == 'ok' and dec.frameCount == 3 and dec.loopCount == 3
+    got_delays = []
+    got_centers = []
+    for _ in range(3):
+        fr = dec.nextFrame()
+        assert fr is not None
+        got_delays.append(fr['durationMs'])
+        off = (12 * 48 + 24) * 4
+        got_centers.append(tuple(fr['data'][off:off + 3]))
+    dec.close()
+    assert got_delays == [50, 80, 110], f'Unexpected GIF delays: {got_delays}'
+    assert got_centers[0][0] > 200 and got_centers[0][1] < 50
+    assert got_centers[1][1] > 200 and got_centers[1][0] < 50
+    assert got_centers[2][2] > 200 and got_centers[2][0] < 50
+
+    with Image.open(io.BytesIO(r_keep['data'])) as pil_im:
+        assert pil_im.format == 'GIF' and getattr(pil_im, 'n_frames', 1) == 3
+
+    # 3. Animated transparent APNG with opaque->transparent pixel transition (Disposal=2 path)
+    tf0 = Image.new('RGBA', (32, 32), (0, 0, 0, 0))
+    for y in range(4, 20):
+        for x in range(4, 20):
+            tf0.putpixel((x, y), (240, 30, 30, 255))
+    tf1 = Image.new('RGBA', (32, 32), (0, 0, 0, 0))
+    for y in range(14, 28):
+        for x in range(14, 28):
+            tf1.putpixel((x, y), (30, 60, 240, 255))
+    apng_buf = io.BytesIO()
+    tf0.save(apng_buf, format='PNG', save_all=True, append_images=[tf1], duration=[60, 90], loop=0, disposal=2)
+    r_trans = sr.convert(apng_buf.getvalue(), 'gif')
+    assert r_trans['errorCode'] == 'ok' and r_trans['format'] == 'gif' and r_trans['isAnimated'] is True
+    pr_trans = sr.probe(r_trans['data'])
+    assert pr_trans['frameCount'] == 2 and pr_trans['loopCount'] == 0
+
+    # Check both AnimDecoder and Pillow see pixel (6,6) turn transparent in frame 1 (no ghosting)
+    dec_t = sr.AnimDecoder(r_trans['data'], pixelFormat='rgba')
+    f0_t = dec_t.nextFrame()
+    f1_t = dec_t.nextFrame()
+    dec_t.close()
+    p6_off = (6 * 32 + 6) * 4
+    p22_off = (22 * 32 + 22) * 4
+    assert f0_t['data'][p6_off + 3] == 255 and f0_t['data'][p6_off] > 200
+    assert f1_t['data'][p6_off + 3] == 0, f'Expected transparent at (6,6) in frame 1, got alpha={f1_t["data"][p6_off + 3]}'
+    assert f1_t['data'][p22_off + 3] == 255 and f1_t['data'][p22_off + 2] > 200
+
+    with Image.open(io.BytesIO(r_trans['data'])) as pil_t:
+        assert getattr(pil_t, 'n_frames', 1) == 2
+        pil_t.seek(0)
+        p0 = pil_t.convert('RGBA')
+        assert p0.getpixel((6, 6))[3] == 255 and p0.getpixel((6, 6))[0] > 200
+        pil_t.seek(1)
+        p1 = pil_t.convert('RGBA')
+        assert p1.getpixel((6, 6))[3] == 0, f'Pillow expected transparent at (6,6) in frame 1, got {p1.getpixel((6, 6))}'
+        assert p1.getpixel((22, 22))[3] == 255 and p1.getpixel((22, 22))[2] > 200
+
+    # 4. Loop count = 1 (play once) omits NETSCAPE2.0 and probes back as 1
+    once_buf = io.BytesIO()
+    tf0.save(once_buf, format='PNG', save_all=True, append_images=[tf1], duration=[70, 70], loop=1, disposal=2)
+    r_once = sr.convert(once_buf.getvalue(), 'gif')
+    assert r_once['errorCode'] == 'ok' and sr.probe(r_once['data'])['loopCount'] == 1
+
+    # 5. Per-call quality override affects palette/size on noisy image
+    noisy = Image.effect_noise((128, 128), 64).convert('RGB')
+    nbuf = io.BytesIO()
+    noisy.save(nbuf, format='PNG')
+    noisy_png = nbuf.getvalue()
+    g_low = sr.convert(noisy_png, 'gif', quality=20)
+    g_hi = sr.convert(noisy_png, 'gif', quality=95)
+    assert g_low['errorCode'] == 'ok' and g_hi['errorCode'] == 'ok'
+    assert len(g_low['data']) < len(g_hi['data'])
+
+    # 6. Multi-threaded concurrency safety for ExoQuant + GIF LZW encoder
+    def gif_worker(idx):
+        src = bufs['gif_ani'] if (idx % 2 == 0) else noisy_png
+        q = 90 if (idx % 3 == 0) else 45
+        res = sr.convert(src, 'gif', quality=q)
+        return res is not None and res['errorCode'] == 'ok' and res['format'] == 'gif' and len(res['data']) > 14
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        assert all(ex.map(gif_worker, range(32)))
+
+    return {
+        'static_bytes': len(r_static['data']),
+        'anim_bytes': len(r_keep['data']),
+        'trans_anim_bytes': len(r_trans['data']),
+        'quality_low_bytes': len(g_low['data']),
+        'quality_high_bytes': len(g_hi['data']),
+        'concurrent_ops': 32,
+    }
+
+
+def _make_minimal_psd_rgb(width, height, rgb):
+    """Build a minimal valid 8-bit RGB uncompressed composite PSD in memory."""
+    r, g, b = rgb
+    plane_sz = width * height
+    header = struct.pack('>4sH6sHIIHH', b'8BPS', 1, b'\x00' * 6, 3, height, width, 8, 3)
+    color_mode_data = struct.pack('>I', 0)
+    image_resources = struct.pack('>I', 0)
+    layer_mask_info = struct.pack('>I', 0)
+    comp = struct.pack('>H', 0)  # Raw uncompressed
+    image_data = bytes([r]) * plane_sz + bytes([g]) * plane_sz + bytes([b]) * plane_sz
+    return header + color_mode_data + image_resources + layer_mask_info + comp + image_data
+
+
+def _make_minimal_dib_ico(width, height, rgba, is_cur=False):
+    """Build a minimal 32-bit DIB ICO or CUR file with XOR + AND mask."""
+    r, g, b, a = rgba
+    xor_row = bytes([b, g, r, a]) * width
+    xor_data = xor_row * height
+    and_stride = ((width + 31) // 32) * 4
+    and_data = bytes(and_stride * height)
+    bih = struct.pack('<IiiHHIIiiII', 40, width, height * 2, 1, 32, 0, len(xor_data), 0, 0, 0, 0)
+    payload = bih + xor_data + and_data
+    ico_type = 2 if is_cur else 1
+    hdr = struct.pack('<HHH', 0, ico_type, 1)
+    entry = struct.pack(
+        '<BBBBHHII',
+        0 if width == 256 else width,
+        0 if height == 256 else height,
+        0,
+        0,
+        1 if not is_cur else 0,
+        32 if not is_cur else 0,
+        len(payload),
+        22,
+    )
+    return hdr + entry + payload
+
+
+def _test_extended_formats(sr, directory):
+    bufs = _make_base_samples(sr)
+
+    # 1. TIFF: 8-bit RGBA & 16-bit RGB round-trip + EXIF orientation
+    c_tiff = sr.convert(bufs['png'], 'tiff')
+    assert c_tiff['errorCode'] == 'ok' and c_tiff['format'] == 'tiff' and c_tiff['bitDepth'] == 8
+    p_tiff = sr.probe(c_tiff['data'])
+    assert (p_tiff['errorCode'], p_tiff['format'], p_tiff['width'], p_tiff['height'], p_tiff['hasAlpha'], p_tiff['bitDepth']) == ('ok', 'tiff', 48, 24, True, 8)
+    r_tiff = sr.decodeRaw(c_tiff['data'], pixelFormat='rgba')
+    assert r_tiff['errorCode'] == 'ok' and list(r_tiff['data'][:4]) == [200, 100, 50, 128]
+
+    # 16-bit TIFF round-trip from 16-bit PNG
+    png16 = sr.convert(bufs['avif_ani12'], 'png')
+    assert png16['errorCode'] == 'ok' and png16['bitDepth'] == 16
+    c_tiff16 = sr.convert(png16['data'], 'tif')
+    assert c_tiff16['errorCode'] == 'ok' and c_tiff16['bitDepth'] == 16
+    p_tiff16 = sr.probe(c_tiff16['data'])
+    assert p_tiff16['errorCode'] == 'ok' and p_tiff16['format'] == 'tiff' and p_tiff16['bitDepth'] == 16
+    r_tiff16 = sr.decodeRaw(c_tiff16['data'], pixelFormat='rgb', bitDepth=0)
+    assert r_tiff16['errorCode'] == 'ok' and r_tiff16['bitDepth'] == 16 and r_tiff16['outBitDepth'] == 16
+
+    # TIFF EXIF orientation 6 (90 deg CW -> width/height swapped)
+    im_orient = Image.new('RGB', (40, 20), (10, 200, 30))
+    bio_orient = io.BytesIO()
+    im_orient.save(bio_orient, format='TIFF', tiffinfo={274: 6})
+    p_ori_auto = sr.probe(bio_orient.getvalue(), autoTransform=True)
+    p_ori_raw = sr.probe(bio_orient.getvalue(), autoTransform=False)
+    assert (p_ori_auto['width'], p_ori_auto['height'], p_ori_auto['orientation']) == (20, 40, 6)
+    assert (p_ori_raw['width'], p_ori_raw['height']) == (40, 20)
+    r_ori_auto = sr.decodeRaw(bio_orient.getvalue(), autoTransform=True, pixelFormat='rgb')
+    assert (r_ori_auto['width'], r_ori_auto['height']) == (20, 40)
+
+    # 2. JPEG 2000 (JP2 & J2K): 8-bit RGBA & 16-bit round-trip
+    c_jp2 = sr.convert(bufs['png'], 'jp2')
+    assert c_jp2['errorCode'] == 'ok' and c_jp2['format'] == 'jp2'
+    p_jp2 = sr.probe(c_jp2['data'])
+    assert (p_jp2['errorCode'], p_jp2['format'], p_jp2['width'], p_jp2['height'], p_jp2['hasAlpha']) == ('ok', 'jp2', 48, 24, True)
+    r_jp2 = sr.decodeRaw(c_jp2['data'], pixelFormat='rgba')
+    assert r_jp2['errorCode'] == 'ok' and list(r_jp2['data'][:4]) == [200, 100, 50, 128]
+
+    c_j2k = sr.convert(bufs['jpg'], 'j2k')
+    assert c_j2k['errorCode'] == 'ok' and c_j2k['format'] == 'j2k'
+    p_j2k = sr.probe(c_j2k['data'])
+    assert (p_j2k['errorCode'], p_j2k['format'], p_j2k['width'], p_j2k['height']) == ('ok', 'j2k', 48, 24)
+
+    c_jp2_16 = sr.convert(png16['data'], 'jp2')
+    assert c_jp2_16['errorCode'] == 'ok' and c_jp2_16['bitDepth'] == 16
+    assert sr.probe(c_jp2_16['data'])['bitDepth'] == 16
+
+    # 3. ICO & CUR: PNG-in-ICO round-trip + DIB ICO/CUR decode + size cap
+    c_ico = sr.convert(bufs['png'], 'ico')
+    assert c_ico['errorCode'] == 'ok' and c_ico['format'] == 'ico'
+    p_ico = sr.probe(c_ico['data'])
+    assert (p_ico['errorCode'], p_ico['format'], p_ico['width'], p_ico['height']) == ('ok', 'ico', 48, 24)
+    r_ico = sr.decodeRaw(c_ico['data'], pixelFormat='rgba')
+    assert r_ico['errorCode'] == 'ok' and list(r_ico['data'][:4]) == [200, 100, 50, 128]
+
+    dib_ico = _make_minimal_dib_ico(16, 16, (10, 20, 30, 200), is_cur=False)
+    assert sr.probe(dib_ico)['format'] == 'ico'
+    r_dib_ico = sr.decodeRaw(dib_ico, pixelFormat='rgba')
+    assert r_dib_ico['errorCode'] == 'ok' and list(r_dib_ico['data'][:4]) == [10, 20, 30, 200]
+
+    dib_cur = _make_minimal_dib_ico(16, 16, (40, 50, 60, 255), is_cur=True)
+    assert sr.probe(dib_cur)['format'] == 'cur'
+    c_cur_fb = sr.convert(dib_cur, '')
+    assert c_cur_fb['errorCode'] == 'ok' and c_cur_fb['format'] == 'png'
+
+    big_ico = sr.convert(bufs['png'], 'ico', width=300, height=300)
+    assert big_ico['data'] is None and big_ico['errorCode'] == 'invalid_arg'
+
+    # 4. TGA: encode/decode round-trip + Pillow RLE TGA + anti-false-positive check
+    c_tga = sr.convert(bufs['png'], 'tga')
+    assert c_tga['errorCode'] == 'ok' and c_tga['format'] == 'tga'
+    p_tga = sr.probe(c_tga['data'])
+    assert (p_tga['errorCode'], p_tga['format'], p_tga['width'], p_tga['height'], p_tga['hasAlpha']) == ('ok', 'tga', 48, 24, True)
+    r_tga = sr.decodeRaw(c_tga['data'], pixelFormat='rgba')
+    assert r_tga['errorCode'] == 'ok' and list(r_tga['data'][:4]) == [200, 100, 50, 128]
+
+    bio_rle = io.BytesIO()
+    Image.new('RGB', (32, 16), (90, 180, 45)).save(bio_rle, format='TGA', compression='tga_rle')
+    r_tga_rle = sr.decodeRaw(bio_rle.getvalue(), pixelFormat='rgb')
+    assert r_tga_rle['errorCode'] == 'ok' and list(r_tga_rle['data'][:3]) == [90, 180, 45]
+    assert sr.probe(b'\x00\x00\x02' + b'\x00' * 20)['errorCode'] == 'unsupported'
+
+    # 5. PNM (P3 ASCII, P5/P6 binary 8-bit & 16-bit)
+    p3_bytes = b'P3\n# comment\n2 2\n255\n10 20 30  40 50 60\n70 80 90  100 110 120\n'
+    p_p3 = sr.probe(p3_bytes)
+    assert (p_p3['errorCode'], p_p3['format'], p_p3['width'], p_p3['height']) == ('ok', 'pnm', 2, 2)
+    r_p3 = sr.decodeRaw(p3_bytes, pixelFormat='rgb')
+    assert r_p3['errorCode'] == 'ok' and list(r_p3['data'][:6]) == [10, 20, 30, 40, 50, 60]
+
+    p6_16 = b'P6\n2 1\n65535\n' + struct.pack('>HHHHHH', 65535, 32768, 0, 1000, 2000, 3000)
+    p_p6 = sr.probe(p6_16)
+    assert (p_p6['errorCode'], p_p6['format'], p_p6['bitDepth']) == ('ok', 'pnm', 16)
+    c_pnm_fb = sr.convert(p6_16, '')
+    assert c_pnm_fb['errorCode'] == 'ok' and c_pnm_fb['format'] == 'png' and c_pnm_fb['bitDepth'] == 16
+    assert sr.convert(bufs['png'], 'pnm')['errorCode'] == 'unsupported'
+
+    # 6. PSD (composite 8-bit RGB + unsupported save)
+    psd_bytes = _make_minimal_psd_rgb(16, 12, (77, 133, 211))
+    p_psd = sr.probe(psd_bytes)
+    assert (p_psd['errorCode'], p_psd['format'], p_psd['width'], p_psd['height']) == ('ok', 'psd', 16, 12)
+    r_psd = sr.decodeRaw(psd_bytes, pixelFormat='rgb')
+    assert r_psd['errorCode'] == 'ok' and list(r_psd['data'][:3]) == [77, 133, 211]
+    c_psd_fb = sr.convert(psd_bytes, '')
+    assert c_psd_fb['errorCode'] == 'ok' and c_psd_fb['format'] == 'png'
+    assert sr.convert(bufs['png'], 'psd')['errorCode'] == 'unsupported'
+
+    # 7. HEIF plugin API & read-only save guard
+    assert isinstance(sr.hasHeifPlugin(), bool)
+    assert isinstance(sr.getHeifVersion(), str)
+    assert sr.convert(bufs['png'], 'heic')['errorCode'] == 'unsupported'
+    assert sr.convert(bufs['png'], 'heif')['errorCode'] == 'unsupported'
+
+    return {
+        'tiff_bytes': len(c_tiff['data']),
+        'tiff16_bytes': len(c_tiff16['data']),
+        'jp2_bytes': len(c_jp2['data']),
+        'ico_bytes': len(c_ico['data']),
+        'tga_bytes': len(c_tga['data']),
+        'has_heif_plugin': sr.hasHeifPlugin(),
+    }
+
+
 _DISPATCH = {
     'codec_no_vulkan_and_version': _test_no_vulkan_and_version,
     'codec_probe_all_formats': _test_probe_all_formats,
@@ -465,6 +972,9 @@ _DISPATCH = {
     'codec_anim_decoder_backends': _test_anim_decoder_backends,
     'codec_anim_decoder_robustness': _test_anim_decoder_robustness,
     'codec_concurrency_and_gil': _test_concurrency_and_gil,
+    'codec_convert_slices': _test_convert_slices,
+    'codec_gif_encode': _test_gif_encode,
+    'codec_extended_formats': _test_extended_formats,
 }
 
 

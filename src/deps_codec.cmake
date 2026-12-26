@@ -4,6 +4,8 @@ option(USE_SYSTEM_ZLIB "build with system zlib" OFF)
 option(USE_SYSTEM_PNG "build with system libpng" OFF)
 option(USE_SYSTEM_WEBP "build with system libwebp" OFF)
 option(USE_SYSTEM_AVIF "build with system libavif" OFF)
+option(USE_SYSTEM_TIFF "build with system libtiff" OFF)
+option(USE_SYSTEM_OPENJPEG "build with system openjpeg" OFF)
 option(SR_ENABLE_AVIF_ENCODE "enable AVIF encoding via libaom encoder" ON)
 
 if(USE_SYSTEM_JPEG)
@@ -533,4 +535,160 @@ if(SR_ENABLE_AVIF_ENCODE)
     target_compile_definitions(sr-vulkan PRIVATE SR_ENABLE_AVIF_ENCODE=1)
 endif()
 
-set(DEPS_CODEC_LIBRARIES ${AVIF_LIBRARIES} ${WebP_LIBRARIES} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} ${ZLIB_LIBRARIES} ${JXL_LIBRARIES})
+if(USE_SYSTEM_TIFF)
+    find_package(TIFF QUIET)
+    if(TIFF_FOUND)
+        if(TARGET TIFF::TIFF)
+            set(TIFF_LIBRARIES TIFF::TIFF)
+        endif()
+    else()
+        message(WARNING "libtiff not found! USE_SYSTEM_TIFF will be turned off.")
+        set(USE_SYSTEM_TIFF OFF)
+    endif()
+endif()
+
+if(NOT USE_SYSTEM_TIFF)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libtiff/CMakeLists.txt")
+        message(FATAL_ERROR "The submodules were not downloaded! Please update submodules with \"git submodule update --init --recursive\" and try again.")
+    endif()
+
+    include(ExternalProject)
+
+    set(_SR_TIFF_EXTRA_ARGS)
+    if(NOT USE_SYSTEM_ZLIB)
+        if(WIN32)
+            set(_SR_TIFF_ZLIB_LIB "<INSTALL_DIR>/lib/zlibstatic.lib")
+        else()
+            set(_SR_TIFF_ZLIB_LIB "<INSTALL_DIR>/lib/libz.a")
+        endif()
+        list(APPEND _SR_TIFF_EXTRA_ARGS
+            -DZLIB_ROOT=<INSTALL_DIR>
+            -DZLIB_INCLUDE_DIR=<INSTALL_DIR>/include
+            -DZLIB_LIBRARY=${_SR_TIFF_ZLIB_LIB}
+            -DZLIB_USE_STATIC_LIBS=TRUE
+        )
+    endif()
+    if(NOT USE_SYSTEM_JPEG)
+        if(WIN32)
+            set(_SR_TIFF_JPEG_LIB "<INSTALL_DIR>/lib/jpeg-static.lib")
+        else()
+            set(_SR_TIFF_JPEG_LIB "<INSTALL_DIR>/lib/libjpeg.a")
+        endif()
+        list(APPEND _SR_TIFF_EXTRA_ARGS
+            -DJPEG_INCLUDE_DIR=<INSTALL_DIR>/include
+            -DJPEG_LIBRARY=${_SR_TIFF_JPEG_LIB}
+        )
+    endif()
+
+    ExternalProject_Add(deps-libtiff
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libtiff"
+        BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libtiff"
+        INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
+        CMAKE_ARGS
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_PREFIX_PATH=<INSTALL_DIR>
+            -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
+            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
+            -DBUILD_SHARED_LIBS=OFF
+            -Dtiff-static=ON
+            -Dtiff-tools=OFF
+            -Dtiff-tests=OFF
+            -Dtiff-contrib=OFF
+            -Dtiff-docs=OFF
+            -Dtiff-cxx=OFF
+            -Dtiff-opengl=OFF
+            -Dzlib=ON
+            -Dlibdeflate=OFF
+            -Djpeg=ON
+            -Dold-jpeg=OFF
+            -Djpeg12=OFF
+            -Djbig=OFF
+            -Dlerc=OFF
+            -Dlzma=OFF
+            -Dzstd=OFF
+            -Dwebp=OFF
+            -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
+            -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
+            ${_SR_TIFF_EXTRA_ARGS}
+            ${DEPS_PIC_CMAKE_ARGS}
+        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+        INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+    )
+
+    if(NOT USE_SYSTEM_ZLIB)
+        add_dependencies(deps-libtiff deps-zlib-ng)
+    endif()
+    if(NOT USE_SYSTEM_JPEG)
+        add_dependencies(deps-libtiff deps-libjpeg-turbo)
+    endif()
+    add_dependencies(sr-vulkan deps-libtiff)
+
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
+    set(TIFF_LIBRARIES tiff)
+endif()
+
+if(USE_SYSTEM_OPENJPEG)
+    find_package(OpenJPEG QUIET)
+    if(OpenJPEG_FOUND)
+        target_include_directories(sr-vulkan PRIVATE ${OPENJPEG_INCLUDE_DIRS})
+        set(OPENJPEG_LIBRARIES openjp2)
+    else()
+        message(WARNING "openjpeg not found! USE_SYSTEM_OPENJPEG will be turned off.")
+        set(USE_SYSTEM_OPENJPEG OFF)
+    endif()
+endif()
+
+if(NOT USE_SYSTEM_OPENJPEG)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/openjpeg/CMakeLists.txt")
+        message(FATAL_ERROR "The submodules were not downloaded! Please update submodules with \"git submodule update --init --recursive\" and try again.")
+    endif()
+
+    include(ExternalProject)
+
+    ExternalProject_Add(deps-openjpeg
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/openjpeg"
+        BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/openjpeg"
+        INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
+        CMAKE_ARGS
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+            -DCMAKE_INSTALL_INCLUDEDIR=include
+            -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
+            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
+            -DBUILD_SHARED_LIBS=OFF
+            -DBUILD_STATIC_LIBS=ON
+            -DBUILD_CODEC=OFF
+            -DBUILD_JPIP=OFF
+            -DBUILD_VIEWER=OFF
+            -DBUILD_JAVA=OFF
+            -DBUILD_TESTING=OFF
+            -DBUILD_DOC=OFF
+            -DBUILD_THIRDPARTY=OFF
+            -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
+            -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
+            ${DEPS_PIC_CMAKE_ARGS}
+        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+        INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
+    )
+
+    add_dependencies(sr-vulkan deps-openjpeg)
+
+    target_include_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/include/openjpeg-2.5")
+    target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
+    target_compile_definitions(sr-vulkan PRIVATE OPJ_STATIC)
+    set(OPENJPEG_LIBRARIES openjp2)
+endif()
+
+# Order matters on GNU ld: tiff depends on jpeg & zlib, avif depends on aom.
+set(DEPS_CODEC_LIBRARIES ${AVIF_LIBRARIES} ${TIFF_LIBRARIES} ${OPENJPEG_LIBRARIES} ${WebP_LIBRARIES} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} ${ZLIB_LIBRARIES} ${JXL_LIBRARIES})

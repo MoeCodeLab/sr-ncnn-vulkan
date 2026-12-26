@@ -552,6 +552,7 @@ bool load_spng(Task& v)
         v.err = "create spng error";
         return false;
     }
+    spng_set_chunk_limits(ctx, 16u * 1024u * 1024u, 64u * 1024u * 1024u);
 
     ncnn::Mat* inimage = nullptr;
     size_t out_size = 0;
@@ -624,7 +625,11 @@ bool load_spng(Task& v)
     inimage = new ncnn::Mat();
     inimage->create(width, height, static_cast<size_t>(channels), channels);
     if (inimage->empty())
+    {
+        v.err = "out of memory allocating png frame";
+        v.err_code = "oom";
         goto cleanup;
+    }
 
     ret = spng_decode_image(ctx, inimage->data, out_size, output_format, has_alpha ? SPNG_DECODE_TRNS : 0);
     if (ret != 0)

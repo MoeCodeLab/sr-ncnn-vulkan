@@ -2,6 +2,11 @@
 #include "sr_internal.h"
 #include "common_image.h"
 #include "avif_image.h"
+#include "heif_image.h"
+#include "tiff_image.h"
+#include "jp2_image.h"
+#include "ico_image.h"
+#include "pnm_psd_tga_image.h"
 
 #ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
@@ -520,9 +525,23 @@ int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOver
     if (!ok && !matched_sig)
         ok = probe_avif(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)
+        ok = probe_heif(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
+        ok = probe_tiff(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
+        ok = probe_jp2(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
         ok = probe_gif(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)
         ok = probe_bmp(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
+        ok = probe_ico(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
+        ok = probe_psd(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
+        ok = probe_pnm(bytes, len, result, matched_sig);
+    if (!ok && !matched_sig)
+        ok = probe_tga(bytes, len, result, matched_sig);
 
     if (!ok)
     {

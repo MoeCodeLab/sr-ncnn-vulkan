@@ -56,7 +56,7 @@ protected:
 
 public:
     // realcugan parameters
-    int syncgap;
+    int syncgap = 0;
 
 private:
     ncnn::VulkanDevice* vkdev;
