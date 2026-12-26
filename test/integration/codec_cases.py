@@ -555,11 +555,18 @@ def _test_convert_slices(sr, directory):
     assert r_gen['errorCode'] == 'ok' and r_gen['data'] == r_int['data']
 
     # 2. Identity / no-op fast paths return exact original bytes without re-encoding
-    for noop_slices in (1, 0, -5, [], [0], [0, 1, 2, 3]):
+    for noop_slices in (1, 0, -5, [], (), (i for i in ()), [0], [0, 1, 2, 3]):
         r_noop = sr.convertSlices(raw_png, noop_slices)
-        assert r_noop['errorCode'] == 'ok'
+        assert r_noop is not None and r_noop['errorCode'] == 'ok'
         assert r_noop['data'] == raw_png
         assert (r_noop['outWidth'], r_noop['outHeight']) == (24, 31)
+        assert r_noop['requestedModelIndex'] == -1
+
+    # Empty slice sequence must still honor format conversion, resize, and quality params
+    r_empty_conv = sr.convertSlices(raw_png, [], format='webp', width=12, height=15, quality=85)
+    assert r_empty_conv is not None and r_empty_conv['errorCode'] == 'ok'
+    assert r_empty_conv['format'] == 'webp'
+    assert (r_empty_conv['outWidth'], r_empty_conv['outHeight']) == (12, 15)
 
     # 3. Format conversion + post-slice resize
     r_conv = sr.convertSlices(raw_png, [2, 0, 1], format='webp', width=12, height=15)
@@ -849,6 +856,22 @@ def _test_extended_formats(sr, directory):
     r_tiff = sr.decodeRaw(c_tiff['data'], pixelFormat='rgba')
     assert r_tiff['errorCode'] == 'ok' and list(r_tiff['data'][:4]) == [200, 100, 50, 128]
 
+    # 16-bit low-bit fidelity check (non-8bit-replicated samples) across PNM -> PNG -> TIFF -> JP2
+    p6_hi16 = b'P6\n2 1\n65535\n' + struct.pack('>HHHHHH', 0x1234, 0x5678, 0x9ABC, 0xFEDC, 0x0102, 0x7789)
+    png16_hi = sr.convert(p6_hi16, 'png')
+    assert png16_hi['errorCode'] == 'ok' and png16_hi['bitDepth'] == 16
+    tiff16_hi = sr.convert(png16_hi['data'], 'tiff')
+    assert tiff16_hi['errorCode'] == 'ok' and tiff16_hi['bitDepth'] == 16
+    r_tiff16_hi = sr.decodeRaw(tiff16_hi['data'], pixelFormat='rgb', bitDepth=16)
+    assert r_tiff16_hi['errorCode'] == 'ok' and r_tiff16_hi['outBitDepth'] == 16
+    assert struct.unpack('<HHHHHH', r_tiff16_hi['data'][:12]) == (0x1234, 0x5678, 0x9ABC, 0xFEDC, 0x0102, 0x7789)
+
+    jp2_16_hi = sr.convert(png16_hi['data'], 'jp2')
+    assert jp2_16_hi['errorCode'] == 'ok' and jp2_16_hi['bitDepth'] == 16
+    r_jp2_16_hi = sr.decodeRaw(jp2_16_hi['data'], pixelFormat='rgb', bitDepth=16)
+    assert r_jp2_16_hi['errorCode'] == 'ok' and r_jp2_16_hi['outBitDepth'] == 16
+    assert struct.unpack('<HHHHHH', r_jp2_16_hi['data'][:12]) == (0x1234, 0x5678, 0x9ABC, 0xFEDC, 0x0102, 0x7789)
+
     # 16-bit TIFF round-trip from 16-bit PNG
     png16 = sr.convert(bufs['avif_ani12'], 'png')
     assert png16['errorCode'] == 'ok' and png16['bitDepth'] == 16
@@ -921,6 +944,56 @@ def _test_extended_formats(sr, directory):
     r_tga_rle = sr.decodeRaw(bio_rle.getvalue(), pixelFormat='rgb')
     assert r_tga_rle['errorCode'] == 'ok' and list(r_tga_rle['data'][:3]) == [90, 180, 45]
     assert sr.probe(b'\x00\x00\x02' + b'\x00' * 20)['errorCode'] == 'unsupported'
+
+    # N6: TGA all 4 origin flags (0x00, 0x10 right-to-left, 0x20 top-to-bottom, 0x30 top-right)
+    for flag in (0x00, 0x10, 0x20, 0x30):
+        tga_hdr = bytes([0, 0, 2]) + bytes(9) + bytes([2, 0, 2, 0, 24, flag])
+        # 4 distinct corners in BGR order
+        tga_pix = bytes([0, 0, 255,  0, 255, 0,  255, 0, 0,  0, 255, 255])
+        tga_raw = tga_hdr + tga_pix
+        ref_rgb = Image.open(io.BytesIO(tga_raw)).convert('RGB').tobytes()
+        r_tga_ori = sr.decodeRaw(tga_raw, pixelFormat='rgb')
+        assert r_tga_ori['errorCode'] == 'ok' and r_tga_ori['data'] == ref_rgb, f'TGA origin flag {flag:#x} mismatch'
+        c_tga_png = sr.convert(tga_raw, 'png')
+        assert c_tga_png['errorCode'] == 'ok'
+        assert Image.open(io.BytesIO(c_tga_png['data'])).convert('RGB').tobytes() == ref_rgb
+
+    # N3: ICC profile preservation on TIFF and JP2 encode
+    try:
+        from PIL import ImageCms
+        srgb_icc = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        bio_icc = io.BytesIO()
+        Image.new('RGB', (32, 24), (120, 34, 63)).save(bio_icc, 'PNG', icc_profile=srgb_icc)
+        c_tiff_icc = sr.convert(bio_icc.getvalue(), 'tiff')
+        assert c_tiff_icc['errorCode'] == 'ok' and c_tiff_icc['data']
+        with Image.open(io.BytesIO(c_tiff_icc['data'])) as icc_im:
+            assert icc_im.info.get('icc_profile') == srgb_icc, 'ICC lost for tiff'
+
+        c_jp2_icc = sr.convert(bio_icc.getvalue(), 'jp2')
+        assert c_jp2_icc['errorCode'] == 'ok' and c_jp2_icc['data']
+        jp2_bytes = c_jp2_icc['data']
+        # Verify ISO 15444-1 colr box (METH=2 + exact ICC bytes) and round-trip via PNG
+        colr_pos = jp2_bytes.find(b'colr')
+        assert colr_pos >= 4, 'JP2 missing colr box'
+        colr_len = struct.unpack('>I', jp2_bytes[colr_pos - 4:colr_pos])[0]
+        assert jp2_bytes[colr_pos + 4] == 2, 'JP2 colr METH != 2 (ICC)'
+        assert jp2_bytes[colr_pos + 7:colr_pos - 4 + colr_len] == srgb_icc, 'JP2 colr ICC bytes mismatch'
+        c_jp2_rt = sr.convert(jp2_bytes, 'png')
+        assert c_jp2_rt['errorCode'] == 'ok'
+        with Image.open(io.BytesIO(c_jp2_rt['data'])) as rt_im:
+            assert rt_im.info.get('icc_profile') == srgb_icc, 'JP2 -> PNG ICC roundtrip mismatch'
+    except ImportError:
+        pass
+
+    # N7: WebP animation loopCount clamps large finite counts to 65535 instead of 0 (infinite)
+    for req_loop, exp_webp in ((0, 0), (1, 1), (65535, 65535), (65536, 65535), (70000, 65535)):
+        bio_apng = io.BytesIO()
+        fa = Image.new('RGB', (16, 16), (200, 40, 40))
+        fb = Image.new('RGB', (16, 16), (40, 180, 40))
+        fa.save(bio_apng, 'PNG', save_all=True, append_images=[fb], loop=req_loop, duration=100)
+        c_webp_loop = sr.convert(bio_apng.getvalue(), 'webp')
+        assert c_webp_loop['errorCode'] == 'ok'
+        assert sr.probe(c_webp_loop['data'])['loopCount'] == exp_webp, f'WebP loopCount mismatch for {req_loop}'
 
     # 5. PNM (P3 ASCII, P5/P6 binary 8-bit & 16-bit)
     p3_bytes = b'P3\n# comment\n2 2\n255\n10 20 30  40 50 60\n70 80 90  100 110 120\n'

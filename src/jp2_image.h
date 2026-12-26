@@ -575,80 +575,135 @@ static inline bool jp2_save(Task& v, bool rawCodestream = false)
     if (ch == 4)
         image->comps[3].alpha = 1;
 
-    const size_t numPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-    if (is16)
+    struct OpjImageOwner
     {
-        const uint16_t* src16 = static_cast<const uint16_t*>(outimage.data);
-        for (size_t i = 0; i < numPixels; ++i)
+        opj_image_t* img;
+        explicit OpjImageOwner(opj_image_t* p) : img(p) {}
+        ~OpjImageOwner()
         {
-            for (int c = 0; c < ch; ++c)
-                image->comps[c].data[i] = static_cast<OPJ_INT32>(src16[i * static_cast<size_t>(ch) + static_cast<size_t>(c)]);
+            if (img)
+            {
+                img->icc_profile_buf = NULL;
+                img->icc_profile_len = 0;
+                opj_image_destroy(img);
+                img = NULL;
+            }
         }
-    }
-    else
+        OpjImageOwner(const OpjImageOwner&) = delete;
+        OpjImageOwner& operator=(const OpjImageOwner&) = delete;
+    };
+
+    struct OpjCodecOwner
     {
-        const uint8_t* src8 = static_cast<const uint8_t*>(outimage.data);
-        for (size_t i = 0; i < numPixels; ++i)
+        opj_codec_t* ptr;
+        explicit OpjCodecOwner(opj_codec_t* p) : ptr(p) {}
+        ~OpjCodecOwner()
         {
-            for (int c = 0; c < ch; ++c)
-                image->comps[c].data[i] = static_cast<OPJ_INT32>(src8[i * static_cast<size_t>(ch) + static_cast<size_t>(c)]);
+            if (ptr)
+            {
+                opj_destroy_codec(ptr);
+                ptr = NULL;
+            }
         }
-    }
+        OpjCodecOwner(const OpjCodecOwner&) = delete;
+        OpjCodecOwner& operator=(const OpjCodecOwner&) = delete;
+    };
 
-    opj_cparameters_t params;
-    opj_set_default_encoder_parameters(&params);
-    params.tcp_numlayers = 1;
-    params.tcp_rates[0] = 0; // Lossless reversible 5-3 wavelet
-    params.cp_disto_alloc = 1;
-    params.irreversible = 0;
-    // Ensure numresolution is valid for very small images (e.g. 1x1, 4x4)
-    int minDim = std::min(w, h);
-    int maxRes = 1;
-    while (maxRes < 6 && (minDim >> maxRes) >= 1)
-        ++maxRes;
-    params.numresolution = maxRes;
-
-    opj_codec_t* codec = opj_create_compress(rawCodestream ? OPJ_CODEC_J2K : OPJ_CODEC_JP2);
-    if (!codec)
+    struct OpjStreamOwner
     {
-        opj_image_destroy(image);
-        v.err = "failed to create openjpeg encoder";
-        v.err_code = "oom";
-        return false;
-    }
-
-    std::string jp2Err;
-    opj_set_info_handler(codec, sr_jp2_silent_cb, nullptr);
-    opj_set_warning_handler(codec, sr_jp2_silent_cb, nullptr);
-    opj_set_error_handler(codec, sr_jp2_error_cb, &jp2Err);
-
-    if (!opj_setup_encoder(codec, &params, image))
-    {
-        opj_destroy_codec(codec);
-        opj_image_destroy(image);
-        v.err = jp2Err.empty() ? "failed to setup openjpeg encoder" : jp2Err;
-        v.err_code = "io_error";
-        return false;
-    }
+        opj_stream_t* ptr;
+        explicit OpjStreamOwner(opj_stream_t* p) : ptr(p) {}
+        ~OpjStreamOwner()
+        {
+            if (ptr)
+            {
+                opj_stream_destroy(ptr);
+                ptr = NULL;
+            }
+        }
+        OpjStreamOwner(const OpjStreamOwner&) = delete;
+        OpjStreamOwner& operator=(const OpjStreamOwner&) = delete;
+    };
 
     SrJp2WriteCtx ctx;
-    opj_stream_t* stream = sr_jp2_create_write_stream(ctx);
-    if (!stream)
+    std::string jp2Err;
+    bool ok = false;
     {
-        opj_destroy_codec(codec);
-        opj_image_destroy(image);
-        v.err = "failed to create openjpeg write stream";
-        v.err_code = "oom";
-        return false;
+        OpjImageOwner imageOwner(image);
+
+        // Embed RGB ICC profile into JP2 colr box (raw J2K codestream has no container box).
+        if (!rawCodestream && !v.iccProfile.empty() && v.iccProfile.size() <= static_cast<size_t>(UINT32_MAX))
+        {
+            image->icc_profile_buf = const_cast<OPJ_BYTE*>(v.iccProfile.data());
+            image->icc_profile_len = static_cast<OPJ_UINT32>(v.iccProfile.size());
+        }
+
+        const size_t numPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (is16)
+        {
+            const uint16_t* src16 = static_cast<const uint16_t*>(outimage.data);
+            for (size_t i = 0; i < numPixels; ++i)
+            {
+                for (int c = 0; c < ch; ++c)
+                    image->comps[c].data[i] = static_cast<OPJ_INT32>(src16[i * static_cast<size_t>(ch) + static_cast<size_t>(c)]);
+            }
+        }
+        else
+        {
+            const uint8_t* src8 = static_cast<const uint8_t*>(outimage.data);
+            for (size_t i = 0; i < numPixels; ++i)
+            {
+                for (int c = 0; c < ch; ++c)
+                    image->comps[c].data[i] = static_cast<OPJ_INT32>(src8[i * static_cast<size_t>(ch) + static_cast<size_t>(c)]);
+            }
+        }
+
+        opj_cparameters_t params;
+        opj_set_default_encoder_parameters(&params);
+        params.tcp_numlayers = 1;
+        params.tcp_rates[0] = 0; // Lossless reversible 5-3 wavelet
+        params.cp_disto_alloc = 1;
+        params.irreversible = 0;
+        // Ensure numresolution is valid for very small images (e.g. 1x1, 4x4)
+        int minDim = std::min(w, h);
+        int maxRes = 1;
+        while (maxRes < 6 && (minDim >> maxRes) >= 1)
+            ++maxRes;
+        params.numresolution = maxRes;
+
+        opj_codec_t* codec = opj_create_compress(rawCodestream ? OPJ_CODEC_J2K : OPJ_CODEC_JP2);
+        if (!codec)
+        {
+            v.err = "failed to create openjpeg encoder";
+            v.err_code = "oom";
+            return false;
+        }
+        OpjCodecOwner codecOwner(codec);
+
+        opj_set_info_handler(codec, sr_jp2_silent_cb, nullptr);
+        opj_set_warning_handler(codec, sr_jp2_silent_cb, nullptr);
+        opj_set_error_handler(codec, sr_jp2_error_cb, &jp2Err);
+
+        if (!opj_setup_encoder(codec, &params, image))
+        {
+            v.err = jp2Err.empty() ? "failed to setup openjpeg encoder" : jp2Err;
+            v.err_code = "io_error";
+            return false;
+        }
+
+        opj_stream_t* stream = sr_jp2_create_write_stream(ctx);
+        if (!stream)
+        {
+            v.err = "failed to create openjpeg write stream";
+            v.err_code = "oom";
+            return false;
+        }
+        OpjStreamOwner streamOwner(stream);
+
+        ok = opj_start_compress(codec, image, stream) &&
+             opj_encode(codec, stream) &&
+             opj_end_compress(codec, stream);
     }
-
-    bool ok = opj_start_compress(codec, image, stream) &&
-              opj_encode(codec, stream) &&
-              opj_end_compress(codec, stream);
-
-    opj_stream_destroy(stream);
-    opj_destroy_codec(codec);
-    opj_image_destroy(image);
 
     if (!ok || ctx.failed || ctx.buf.empty() || ctx.buf.size() > static_cast<size_t>(INT_MAX))
     {

@@ -519,7 +519,9 @@ bool webp_save_ani(Task& v)
     if (!WebPAnimEncoderOptionsInit(&anim_options))
         return false;
     anim_options.anim_params.bgcolor = 0;
-    anim_options.anim_params.loop_count = (v.loop_count >= 0 && v.loop_count <= 65535) ? v.loop_count : 0;
+    // Clamp finite loop counts > 65535 to the maximum WebP finite loop count (65535)
+    // instead of turning finite playback into infinite (0).
+    anim_options.anim_params.loop_count = (v.loop_count <= 0) ? 0 : std::min(65535, v.loop_count);
 
     WebPAnimEncoder* enc = WebPAnimEncoderNew(canvas_w, canvas_h, &anim_options);
     if (!enc)

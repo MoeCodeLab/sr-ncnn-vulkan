@@ -177,6 +177,7 @@ void sr_fill_task_result(Task& v, SrTaskResult& result, bool preserve_file_data)
     result.outWidth = v.outWidth;
     result.outHeight = v.outHeight;
     result.modelIndex = v.modelIndex;
+    result.requestedModelIndex = v.hasRequestedModelIndex ? v.requestedModelIndex : v.modelIndex;
     result.isAnimated = v.isAnimated;
     if (preserve_file_data)
     {
@@ -361,9 +362,6 @@ int sr_init()
 
     sr_join_pending_stop_thread();
 
-#if _WIN32
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-#endif
     IsExitFlag = false;
     int sts = ncnn::create_gpu_instance();
     g_gpu_instance_created = (sts == 0);

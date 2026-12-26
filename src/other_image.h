@@ -497,6 +497,7 @@ bool stbi_xload(Task &v)
             }
         }
 
+        bool tga_flip_x = false;
         if (stbi__jpeg_test(&s)) { pixeldata = stbi__jpeg_load(&s, &x, &y, &c, req_comp, &ri); format = "jpg"; }
         else if (stbi__png_test(&s)) { pixeldata = stbi__png_load(&s, &x, &y, &c, req_comp, &ri); format = "png"; }
         else if (stbi__bmp_test(&s))
@@ -564,6 +565,7 @@ bool stbi_xload(Task &v)
                     }
                     pixeldata = stbi__tga_load(&s, &x, &y, &c, req_comp, &ri);
                     format = "tga";
+                    tga_flip_x = tga_info.flipHorizontal;
                 }
             }
         }
@@ -595,6 +597,24 @@ bool stbi_xload(Task &v)
         }
 
         if (!pixeldata || x <= 0 || y <= 0 || (c != 3 && c != 4)) { ok = false; goto End; }
+        if (tga_flip_x && x > 1)
+        {
+            unsigned char* pixBytes = static_cast<unsigned char*>(pixeldata);
+            const size_t rowStride = static_cast<size_t>(x) * static_cast<size_t>(c);
+            for (int row = 0; row < y; ++row)
+            {
+                unsigned char* rowPtr = pixBytes + static_cast<size_t>(row) * rowStride;
+                for (int lx = 0, rx = x - 1; lx < rx; ++lx, --rx)
+                {
+                    unsigned char* lp = rowPtr + static_cast<size_t>(lx) * static_cast<size_t>(c);
+                    unsigned char* rp = rowPtr + static_cast<size_t>(rx) * static_cast<size_t>(c);
+                    for (int ch = 0; ch < c; ++ch)
+                    {
+                        std::swap(lp[ch], rp[ch]);
+                    }
+                }
+            }
+        }
         ncnn::Mat *inimage = new ncnn::Mat();
         inimage->create(x, y, (size_t)c, c);
         if (inimage->empty())

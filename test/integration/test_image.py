@@ -293,6 +293,147 @@ class ImageHelperTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     upscale_image(src, dst, quality=bad, auto_init=False, sr_module=fake_sr)
 
+    def test_upscale_image_extension_validation_and_precedence(self):
+        calls = []
+
+        def fake_process(data, model, **kw):
+            calls.append(kw)
+            return {
+                "data": b"OUT_BYTES",
+                "format": kw["format"] or "jpg",
+                "inFormat": "jpg",
+                "inWidth": 32,
+                "inHeight": 32,
+                "outWidth": 64,
+                "outHeight": 64,
+                "bitDepth": 8,
+                "modelIndex": model,
+                "requestedModelIndex": model,
+                "isAnimated": False,
+                "tick": 0.01,
+                "decodeTick": 0.001,
+                "procTick": 0.008,
+                "encodeTick": 0.001,
+                "error": "",
+                "errorCode": "ok",
+            }
+
+        fake_sr = SimpleNamespace(
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            getModelList=lambda: [{"index": 17, "ttaIndex": 18, "scale": 2}],
+            process=fake_process,
+            getLastError=lambda: "",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "in.jpg"
+            src.write_bytes(b"RAW_JPG")
+
+            # Read-only and unknown extensions must fail before processing and keep existing file
+            for bad_name in ("out.heic", "out.HEIF", "out.psd", "out.pnm", "out.cur", "out.xyz"):
+                dst = root / bad_name
+                dst.write_bytes(b"KEEP_ME")
+                with self.assertRaises(ValueError):
+                    upscale_image(src, dst, model_index=-1, auto_init=False, sr_module=fake_sr)
+                self.assertEqual(dst.read_bytes(), b"KEEP_ME")
+            self.assertEqual(len(calls), 0)
+
+            # No extension keeps input format ("")
+            no_ext = root / "out_no_ext"
+            upscale_image(src, no_ext, model_index=-1, auto_init=False, sr_module=fake_sr)
+            self.assertEqual(calls[-1]["format"], "")
+            self.assertEqual(no_ext.read_bytes(), b"OUT_BYTES")
+
+            # Case-insensitive and alias extensions
+            for name, expected_fmt in (("out.PNG", "png"), ("out.JPEG", "jpeg"), ("out.TIF", "tiff")):
+                dst = root / name
+                upscale_image(src, dst, model_index=-1, auto_init=False, sr_module=fake_sr)
+                self.assertEqual(calls[-1]["format"], expected_fmt)
+
+            # Explicit format overrides extension
+            override_dst = root / "out.xyz"
+            upscale_image(src, override_dst, model_index=-1, format="png", auto_init=False, sr_module=fake_sr)
+            self.assertEqual(calls[-1]["format"], "png")
+            self.assertEqual(override_dst.read_bytes(), b"OUT_BYTES")
+
+    def test_upscale_image_checks_set_model_path_and_preserves_target_on_failure(self):
+        fake_sr_bad_path = SimpleNamespace(
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            init=lambda: 0,
+            setModelPath=lambda p: -1,
+            getGpuInfo=lambda: ["Fake GPU"],
+            getCpuCoreNum=lambda: 4,
+            initSet=lambda gpu, cpu=0: 0,
+            getModelList=lambda: [],
+            process=lambda *a, **kw: {},
+            getLastError=lambda: "bad model path",
+        )
+        fake_sr_fail_proc = SimpleNamespace(
+            MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X=17,
+            getModelList=lambda: [],
+            process=lambda *a, **kw: {"data": None, "error": "encode failed", "errorCode": "io_error"},
+            getLastError=lambda: "encode failed",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "in.jpg"
+            dst = root / "out.png"
+            src.write_bytes(b"RAW_JPG")
+            dst.write_bytes(b"OLD_CONTENT")
+
+            with self.assertRaisesRegex(RuntimeError, "setModelPath failed"):
+                upscale_image(src, dst, model_path=root / "m", auto_init=True, sr_module=fake_sr_bad_path)
+            with self.assertRaisesRegex(RuntimeError, "setModelPath failed"):
+                upscale_image(src, dst, model_path=root / "m", auto_init=False, sr_module=fake_sr_bad_path)
+            with self.assertRaisesRegex(RuntimeError, "encode failed"):
+                upscale_image(src, dst, model_index=-1, auto_init=False, sr_module=fake_sr_fail_proc)
+            self.assertEqual(dst.read_bytes(), b"OLD_CONTENT")
+            self.assertEqual([p.name for p in root.iterdir() if ".tmp" in p.name], [])
+
+    def test_package_import_error_and_heif_plugin_discovery(self):
+        import warnings
+        from unittest.mock import patch
+        import sr_vulkan as pkg
+
+        orig_err = ImportError("DLL load failed while importing sr_vulkan")
+        with patch.object(pkg, "sr_vulkan", None), patch.object(pkg, "_IMPORT_ERROR", orig_err):
+            with self.assertRaises(ImportError) as ctx:
+                pkg._require_native_module()
+            self.assertIs(ctx.exception.__cause__, orig_err)
+            self.assertIn("DLL load failed", str(ctx.exception))
+
+        fake_sr_ok = SimpleNamespace(registerHeifLibrary=lambda p: True, getLastError=lambda: "")
+        fake_sr_fail = SimpleNamespace(registerHeifLibrary=lambda p: False, getLastError=lambda: "bad heif abi")
+
+        # 1. Plugin not installed -> silent
+        with patch.dict(sys.modules, {"sr_vulkan_plugin_heif": None}):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                st = pkg._discover_heif_plugin(fake_sr_ok)
+            self.assertEqual(st["status"], "not_installed")
+            self.assertEqual(caught, [])
+
+        # 2. Plugin fails inside get_library_path -> warns, non-fatal
+        bad_plugin = SimpleNamespace(get_library_path=lambda: (_ for _ in ()).throw(RuntimeError("corrupt")))
+        with patch.dict(sys.modules, {"sr_vulkan_plugin_heif": bad_plugin}):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                st = pkg._discover_heif_plugin(fake_sr_ok)
+            self.assertEqual(st["status"], "load_error")
+            self.assertIn("corrupt", st["error"])
+            self.assertTrue(len(caught) >= 1)
+
+        # 3. registerHeifLibrary returns False -> warns, records getLastError
+        good_plugin = SimpleNamespace(get_library_path=lambda: "/tmp/heif.dll")
+        with patch.dict(sys.modules, {"sr_vulkan_plugin_heif": good_plugin}):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                st = pkg._discover_heif_plugin(fake_sr_fail)
+            self.assertEqual(st["status"], "register_failed")
+            self.assertIn("bad heif abi", st["error"])
+            self.assertTrue(len(caught) >= 1)
+
 
 if __name__ == "__main__":
     unittest.main()

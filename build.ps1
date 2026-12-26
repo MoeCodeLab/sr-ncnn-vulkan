@@ -1,3 +1,5 @@
+$ErrorActionPreference = "Stop"
+
 $LIB_NAME='sr-vulkan'
 $TAG_NAME='v3.3.0'
 $PACKAGE_PREFIX=($LIB_NAME + '-' + $TAG_NAME)
@@ -49,7 +51,10 @@ echo $Env:PYTHON_BIN
 echo $V
 echo $PYTHON_INCLUDE_DIRS
 echo $PYTHON_LIBRARIES
-mkdir -Force build_win; Set-Location .\build_win\
+New-Item -ItemType Directory -Force -Path build_win | Out-Null
+Set-Location .\build_win\
+Remove-Item -Force -ErrorAction SilentlyContinue .\Release\sr_vulkan.pyd
+
 cmake `
       -DVulkan_LIBRARY="..\VulkanSDK\windows\vulkan-1.lib" `
       -DVulkan_INCLUDE_DIR="..\VulkanSDK\Include" `
@@ -62,20 +67,53 @@ cmake `
       -DPYTHON_LIBRARY="$PYTHON_LIBRARIES" `
       -DCMAKE_VERBOSE_MAKEFILE=ON `
       ..\src
+if ($LASTEXITCODE -ne 0) {
+    Set-Location $oldPath
+    throw "CMake configure failed with exit code $LASTEXITCODE"
+}
+
 cmake --build . --config Release -j
+if ($LASTEXITCODE -ne 0) {
+    Set-Location $oldPath
+    throw "CMake build failed with exit code $LASTEXITCODE"
+}
+
 Set-Location .\Release\
 
 $filePath = "sr_vulkan.pyd"
-if (Test-Path -Path $filePath) {
-    # Package
+if (-not (Test-Path -Path $filePath)) {
     Set-Location $oldPath
-    mkdir -Force "$($PACKAGENAME)\sr_vulkan"
-    Copy-Item -Force -Verbose -Path "README.md" -Destination "$($PACKAGENAME)"
-    Copy-Item -Force -Verbose -Path "LICENSE" -Destination "$($PACKAGENAME)"
-    Copy-Item -Force -Verbose -Path "sr_vulkan\*.py", "sr_vulkan\*.pyi", "sr_vulkan\py.typed" -Destination "$($PACKAGENAME)\sr_vulkan"
-    Copy-Item -Force -Verbose -Path "build_win\Release\sr_vulkan.pyd" -Destination "$($PACKAGENAME)\sr_vulkan"
-    Copy-Item -Force -Verbose -Recurse -Path "test" -Destination "$($PACKAGENAME)"
-} else {
-    Write-Host "sr_vulkan.pyd not found"
+    throw "Build succeeded but sr_vulkan.pyd was not found"
+}
+
+# Package into a fresh staging directory (excluding local test results and caches)
+Set-Location $oldPath
+if (Test-Path -Path $PACKAGENAME) {
+    Remove-Item -Recurse -Force -Path $PACKAGENAME
+}
+New-Item -ItemType Directory -Force -Path "$($PACKAGENAME)\sr_vulkan" | Out-Null
+Copy-Item -Force -Verbose -Path "README.md" -Destination "$($PACKAGENAME)"
+Copy-Item -Force -Verbose -Path "LICENSE" -Destination "$($PACKAGENAME)"
+Copy-Item -Force -Verbose -Path "sr_vulkan\*.py", "sr_vulkan\*.pyi", "sr_vulkan\py.typed" -Destination "$($PACKAGENAME)\sr_vulkan"
+Copy-Item -Force -Verbose -Path "build_win\Release\sr_vulkan.pyd" -Destination "$($PACKAGENAME)\sr_vulkan"
+
+$testRoot = (Resolve-Path "test").Path
+$testDest = Join-Path $PACKAGENAME "test"
+$excludedDirs = @('results', 'sr-tmp', '__pycache__')
+Get-ChildItem -Path $testRoot -Recurse -File | ForEach-Object {
+    $rel = $_.FullName.Substring($testRoot.Length).TrimStart('\', '/')
+    $parts = $rel -split '[\\/]'
+    if ($_.Extension -eq '.pyc') { return }
+    if ($parts.Length -gt 1) {
+        foreach ($seg in $parts[0..($parts.Length - 2)]) {
+            if ($excludedDirs -contains $seg) { return }
+        }
+    }
+    $targetFile = Join-Path $testDest $rel
+    $targetDir = Split-Path -Parent $targetFile
+    if (-not (Test-Path -Path $targetDir)) {
+        New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    }
+    Copy-Item -Force -Path $_.FullName -Destination $targetFile
 }
 

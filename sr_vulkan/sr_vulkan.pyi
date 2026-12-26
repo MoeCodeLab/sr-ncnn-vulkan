@@ -307,7 +307,7 @@ _FORMAT = Literal[
     "tga",
 ]
 _ENGINE = Literal["realesrgan", "waifu2x", "realcugan", "realsr"]
-_ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg", "unsupported"]
+_ERROR_CODE = Literal["ok", "oom", "device_lost", "model_error", "io_error", "invalid_arg", "unsupported", "internal_error"]
 _PIXEL_FORMAT = Literal["auto", "rgb", "rgba", "bgra", "auto_bgra", "auto_qt"]
 # Deprecated: used only by the deprecated ``load()`` tuple interface.
 _LOAD_RESULT = Tuple[Optional[bytes], str, int, float]
@@ -330,6 +330,13 @@ class ModelInfo(TypedDict):
     isAutoRoute: bool
     routeTargets: List[str]
 
+class QueueLimits(TypedDict):
+    """Async queue backpressure configuration and live backlog returned by ``getQueueLimits()``."""
+    maxTasks: int
+    maxBytes: int
+    inflightTasks: int
+    inflightBytes: int
+
 class LoadResult(TypedDict):
     """Result dictionary returned by ``load2()``, ``process()``, and ``convert()``."""
     data: Optional[bytes]
@@ -341,6 +348,7 @@ class LoadResult(TypedDict):
     outHeight: int
     bitDepth: int
     modelIndex: int
+    requestedModelIndex: int
     isAnimated: bool
     backId: int
     tick: float
@@ -491,11 +499,14 @@ def setThreadNum(decodeNum: int, procNum: int, encodeNum: int) -> int:
     """Set worker thread counts for decode, proc, and encode stages.
 
     Must be called after ``init()`` and before ``initSet()``.
+    Pass ``(0, 0, 0)`` to enable sync-only mode without background queue threads
+    (``process()`` and ``processRaw()`` work normally, while async ``add()``,
+    ``load()``, and ``load2()`` fail immediately with ``"async queue threads disabled"``).
 
     Args:
-        decodeNum: Number of image decode threads (0..128; 0 uses default 1).
-        procNum: Number of super-resolution inference threads (0..128; 0 uses default 1).
-        encodeNum: Number of image encode threads (0..128; 0 uses default 1).
+        decodeNum: Number of image decode threads (0..128; 0 uses default 1 unless all three are 0).
+        procNum: Number of super-resolution inference threads (0..128; 0 uses default 1 unless all three are 0).
+        encodeNum: Number of image encode threads (0..128; 0 uses default 1 unless all three are 0).
 
     Returns:
         0 on success; -1 if not initialized, ``initSet()`` already called, or values
@@ -648,6 +659,32 @@ def getModelCacheSize() -> int:
         Current LRU cache capacity (default 6; 0 means caching is disabled).
     """
 
+def setQueueLimits(maxTasks: int = 0, maxBytes: int = 0) -> int:
+    """Configure backpressure limits for in-flight tasks in the async ``add()``/``load2()`` pipeline.
+
+    When a configured limit is reached, ``add()`` rejects immediately (non-blocking) with ``-4``
+    and ``getLastError() == "async queue limit exceeded"`` so single-threaded producer/consumer
+    loops cannot deadlock.
+
+    Args:
+        maxTasks: Maximum number of in-flight tasks across all async queues (0 = unlimited, default 0).
+        maxBytes: Admission/payload soft budget in bytes (0 = unlimited, default 0). Checked against
+            compressed input size on ``add()`` and updated to encoded output size after encoding
+            (decoded/intermediate buffers and VRAM are not counted; an already-admitted task whose
+            encoded output exceeds ``maxBytes`` still completes while blocking new submissions until
+            drained). Pair with ``maxTasks`` for tighter overall memory bounds.
+
+    Returns:
+        0 on success, or -1 if either argument is negative or invalid.
+    """
+
+def getQueueLimits() -> QueueLimits:
+    """Get current async queue backpressure limits and live in-flight backlog counters.
+
+    Returns:
+        ``QueueLimits`` dict with keys ``maxTasks``, ``maxBytes``, ``inflightTasks``, and ``inflightBytes``.
+    """
+
 def setModelPath(path: Optional[str] = None, /) -> int:
     """Set the custom root directory for model files (positional argument only).
 
@@ -758,8 +795,9 @@ def add(
             ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
-        Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format/quality;
-        -2 on invalid parameters; -3 on invalid data.
+        Positive task ID (> 0) on success; -1 if not initialized, sync-only mode, or invalid
+        scale/format/quality; -2 on invalid parameters; -3 on invalid data/OOM;
+        -4 if async queue limits configured via ``setQueueLimits()`` are exceeded.
     """
 
 @overload
@@ -792,8 +830,9 @@ def add(
             ``100`` enables lossless mode for ``webp``/``avif``/``jxl``). ``None`` uses global/default settings.
 
     Returns:
-        Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format/quality;
-        -2 on invalid parameters; -3 on invalid data.
+        Positive task ID (> 0) on success; -1 if not initialized, sync-only mode, or invalid
+        scale/format/quality; -2 on invalid parameters; -3 on invalid data/OOM;
+        -4 if async queue limits configured via ``setQueueLimits()`` are exceeded.
     """
 
 @overload
@@ -929,8 +968,13 @@ def load2(block: int = 0) -> Optional[LoadResult]:
             - ``"inHeight"`` (``int``): Input image height in pixels (0 if decode failed).
             - ``"outWidth"`` (``int``): Output image width in pixels (0 on task error).
             - ``"outHeight"`` (``int``): Output image height in pixels (0 on task error).
-            - ``"bitDepth"`` (``int``): Output bit depth per channel (8 or 16; 0 on task error).
-            - ``"modelIndex"`` (``int``): Model index passed to ``add()``.
+            - ``"bitDepth"`` (``int``): Encoded output bit depth per channel (``8``, ``12``
+              for 12-bit AVIF, or ``16`` for PNG/APNG/JXL/TIFF/JP2/J2K; ``0`` on task error).
+              For ``processRaw()``, reflects raw buffer bit depth (``8`` or ``16``).
+            - ``"modelIndex"`` (``int``): Actual model index executed (for auto-route presets,
+              the resolved concrete target model index; otherwise the submitted index).
+            - ``"requestedModelIndex"`` (``int``): Original model index submitted to ``add()`` /
+              ``process()`` (unchanged even when auto-routed).
             - ``"isAnimated"`` (``bool``): True if input image has multiple frames (animated), else False.
             - ``"backId"`` (``int``): Callback ID passed to ``add()``.
             - ``"tick"`` (``float``): Total processing time in seconds.
@@ -940,9 +984,9 @@ def load2(block: int = 0) -> Optional[LoadResult]:
             - ``"error"`` (``str``): Per-task error message (empty string on success).
             - ``"errorCode"`` (``str``): Machine-readable error code (``"ok"``, ``"oom"``,
               ``"device_lost"``, ``"model_error"``, ``"io_error"``, ``"invalid_arg"``,
-              ``"unsupported"``).
+              ``"unsupported"``, ``"internal_error"``).
 
-        Returns None if not initialized, stopped, or no result is ready in non-blocking mode.
+        Returns None if not initialized, in sync-only mode, stopped, or no result is ready in non-blocking mode.
     """
 
 def convert(
@@ -960,12 +1004,16 @@ def convert(
     ``modelIndex == -1`` and ``procTick == 0.0``).
 
     Args:
-        data: Input image bytes (supports jpg/jpeg, png, bmp, gif, webp, animated webp,
-            apng, jxl, avif; preserves 16-bit for png/apng/jxl and 12-bit for avif).
-        format: Optional export format (``""`` keeps input format;
-            ``avif`` defaults to ``avif`` when ``HAS_AVIF_ENCODE`` is True else ``webp``).
-            Supported: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
-            ``"apng"``, ``"jxl"``, ``"gif"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
+        data: Input image bytes. Supports decode for jpg/jpeg, png, bmp, gif, webp, animated webp,
+            apng, jxl, avif, tiff/tif, jp2/j2k, ico, tga, plus read-only cur, pnm (P1-P6), psd,
+            and heif/heic (when the optional HEIF plugin is loaded). Preserves 16-bit for
+            png/apng/jxl/tiff/jp2/j2k and outputs 8-bit or 12-bit for avif.
+        format: Optional export format (``""`` keeps input format; read-only inputs such as
+            ``pnm``/``psd``/``cur``/``heic`` default to ``png``; ``avif`` defaults to ``avif``
+            when ``HAS_AVIF_ENCODE`` is True else ``webp``).
+            Writable formats: ``""``, ``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``, ``"webp"``,
+            ``"apng"``, ``"jxl"``, ``"gif"``, ``"tiff"``, ``"tif"``, ``"jp2"``, ``"j2k"``,
+            ``"ico"``, ``"tga"``, and ``"avif"`` (when ``HAS_AVIF_ENCODE`` is True).
         width: Target output width in pixels (resizing occurs only when both
             ``width > 0`` and ``height > 0``).
         height: Target output height in pixels (resizing occurs only when both
@@ -1135,7 +1183,12 @@ def clear() -> int:
 # ---------------------------------------------------------------------------
 
 def getLastError() -> str:
-    """Get the last error message recorded by ``sr_vulkan``.
+    """Get the last error message recorded by ``sr_vulkan`` (preferring the current thread).
+
+    Note:
+        ``getLastError()`` is only updated on failure and may retain a previous error
+        after a subsequent successful call. Only consult it when an API call fails,
+        and prefer per-task ``errorCode`` / ``error`` fields on result dictionaries.
 
     Returns:
         Error message string (empty string if no error has occurred).
@@ -1147,7 +1200,7 @@ def getVersion() -> str:
     Project: https://github.com/moecodelab/sr-ncnn-vulkan
 
     Returns:
-        Version string (e.g. ``"3.1.0"``).
+        Version string (e.g. ``"3.3.0"``).
     """
 
 # eof

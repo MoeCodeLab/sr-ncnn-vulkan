@@ -464,6 +464,7 @@ struct SrTgaHeaderInfo
     int height = 0;
     int bpp = 0;
     bool hasAlpha = false;
+    bool flipHorizontal = false;
 };
 
 static inline bool sr_parse_tga_header(const uint8_t* data, size_t size, SrTgaHeaderInfo& out)
@@ -560,6 +561,7 @@ static inline bool sr_parse_tga_header(const uint8_t* data, size_t size, SrTgaHe
     out.height = static_cast<int>(height);
     out.bpp = static_cast<int>(pixelDepth);
     out.hasAlpha = hasAlpha;
+    out.flipHorizontal = ((imageDesc & 0x10u) != 0);
     return true;
 }
 

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
+import uuid
 
 if sys.version_info >= (3, 8):
     from typing import TypedDict
@@ -435,14 +436,16 @@ def upscale_video(
     invoking this function.
     """
     if sr_module is None:
-        from . import sr_vulkan as sr_module
+        from . import _require_native_module
+        sr_module = _require_native_module()
 
     if model_index is None:
         model_index = getattr(sr_module, "MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X")
 
     ffmpeg_str = str(ffmpeg_path)
     input_str = str(input_path)
-    output_str = str(output_path)
+    out_path = Path(output_path)
+    output_str = str(out_path)
 
     info = probe_video(ffmpeg_str, input_str, ffprobe_path=ffprobe_path)
     in_w, in_h = info["width"], info["height"]
@@ -529,13 +532,15 @@ def upscale_video(
         if val.lower() not in _UNKNOWN_COLOR_VALUES:
             enc_cmd.extend([flag, val])
 
-    if extra_output_args:
-        enc_cmd.extend(str(a) for a in extra_output_args)
-    enc_cmd.append(output_str)
-
-    out_parent = Path(output_str).parent
+    out_parent = out_path.parent
     if out_parent and str(out_parent) not in ("", "."):
         out_parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = out_parent if (out_parent and str(out_parent) not in ("", ".")) else Path(".")
+    tmp_out_path = tmp_dir / f".{out_path.stem}.{uuid.uuid4().hex[:8]}.tmp{out_path.suffix}"
+
+    if extra_output_args:
+        enc_cmd.extend(str(a) for a in extra_output_args)
+    enc_cmd.append(str(tmp_out_path))
 
     popen_kw = _subprocess_kwargs()
     dec_stderr: Deque[str] = deque(maxlen=100)
@@ -622,15 +627,27 @@ def upscale_video(
                 raise RuntimeError(f"FFmpeg decoder failed (exit {dec_rc}): {' | '.join(dec_stderr)}")
             if enc_rc != 0:
                 raise RuntimeError(f"FFmpeg encoder failed (exit {enc_rc}): {' | '.join(enc_stderr)}")
+            if tmp_out_path.exists():
+                os.replace(str(tmp_out_path), str(out_path))
     except Exception:
         _stop_processes((dec_proc, enc_proc), timeout=5.0)
         dec_err_thread.join(timeout=1.0)
         if enc_err_thread is not None:
             enc_err_thread.join(timeout=1.0)
+        try:
+            if tmp_out_path.exists():
+                tmp_out_path.unlink()
+        except OSError:
+            pass
         raise
     finally:
         if cancelled:
             _stop_processes((dec_proc, enc_proc), timeout=5.0)
+            try:
+                if tmp_out_path.exists():
+                    tmp_out_path.unlink()
+            except OSError:
+                pass
         for stream in (
             dec_proc.stdout,
             dec_proc.stderr,

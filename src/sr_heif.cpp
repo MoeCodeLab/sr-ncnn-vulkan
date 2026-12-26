@@ -203,7 +203,18 @@ static bool sr_heif_try_load_locked(SrHeifApi& api, const std::string& libPath, 
     if (tmp.init)
     {
         SrHeifError ierr = tmp.init(nullptr);
-        (void)ierr;
+        if (ierr.code != 0)
+        {
+            // Copy error message BEFORE unloading the module so we never read a
+            // string owned by an already-unloaded DLL/shared object.
+            err = (ierr.message && ierr.message[0] != '\0') ? std::string(ierr.message) : "heif_init failed";
+#if defined(_WIN32)
+            FreeLibrary(h);
+#else
+            dlclose(h);
+#endif
+            return false;
+        }
     }
     if (tmp.get_version)
     {
@@ -214,6 +225,14 @@ static bool sr_heif_try_load_locked(SrHeifApi& api, const std::string& libPath, 
     tmp.loadedPath = libPath;
     tmp.loaded = true;
     tmp.autoTried = true;
+
+    // Keep any previously loaded library handle alive for process lifetime so concurrent
+    // callers holding a snapshotted SrHeifApi never call through an unloaded module.
+    if (api.loaded && api.handle && api.handle != h)
+    {
+        static std::vector<void*> s_retired_handles;
+        s_retired_handles.push_back(reinterpret_cast<void*>(api.handle));
+    }
 
     api = tmp;
     return true;
@@ -354,7 +373,84 @@ std::string sr_get_heif_version()
     return api.version;
 }
 
-bool probe_heif(const uint8_t* data, size_t size, SrProbeResult& out, bool& matched_sig)
+struct SrHeifContextGuard
+{
+    const SrHeifApi& api;
+    void* ptr;
+    SrHeifContextGuard(const SrHeifApi& a, void* p) : api(a), ptr(p) {}
+    ~SrHeifContextGuard()
+    {
+        if (ptr && api.context_free)
+            api.context_free(ptr);
+    }
+    SrHeifContextGuard(const SrHeifContextGuard&) = delete;
+    SrHeifContextGuard& operator=(const SrHeifContextGuard&) = delete;
+};
+
+struct SrHeifHandleGuard
+{
+    const SrHeifApi& api;
+    void* ptr;
+    SrHeifHandleGuard(const SrHeifApi& a, void* p) : api(a), ptr(p) {}
+    ~SrHeifHandleGuard()
+    {
+        if (ptr && api.handle_release)
+            api.handle_release(ptr);
+    }
+    SrHeifHandleGuard(const SrHeifHandleGuard&) = delete;
+    SrHeifHandleGuard& operator=(const SrHeifHandleGuard&) = delete;
+};
+
+struct SrHeifDecOptGuard
+{
+    const SrHeifApi& api;
+    void* ptr;
+    SrHeifDecOptGuard(const SrHeifApi& a, void* p) : api(a), ptr(p) {}
+    ~SrHeifDecOptGuard()
+    {
+        if (ptr && api.dec_opt_free)
+            api.dec_opt_free(ptr);
+    }
+    SrHeifDecOptGuard(const SrHeifDecOptGuard&) = delete;
+    SrHeifDecOptGuard& operator=(const SrHeifDecOptGuard&) = delete;
+};
+
+struct SrHeifImageGuard
+{
+    const SrHeifApi& api;
+    void* ptr;
+    SrHeifImageGuard(const SrHeifApi& a, void* p) : api(a), ptr(p) {}
+    ~SrHeifImageGuard()
+    {
+        if (ptr && api.image_release)
+            api.image_release(ptr);
+    }
+    SrHeifImageGuard(const SrHeifImageGuard&) = delete;
+    SrHeifImageGuard& operator=(const SrHeifImageGuard&) = delete;
+};
+
+static inline std::string sr_heif_copy_err(const SrHeifError& herr, const char* fallback)
+{
+    return (herr.message && herr.message[0] != '\0') ? std::string(herr.message) : std::string(fallback);
+}
+
+static inline void sr_heif_query_dims(const SrHeifApi& api, void* handle, bool autoTransform, int& outW, int& outH)
+{
+    outW = api.handle_get_width(handle);
+    outH = api.handle_get_height(handle);
+    if (!autoTransform && api.handle_get_ispe_width && api.handle_get_ispe_height)
+    {
+        int iw = api.handle_get_ispe_width(handle);
+        int ih = api.handle_get_ispe_height(handle);
+        if (iw > 0 && ih > 0)
+        {
+            outW = iw;
+            outH = ih;
+        }
+    }
+}
+
+bool probe_heif(const uint8_t* data, size_t size, SrProbeResult& out, bool& matched_sig, bool autoTransform)
 {
     bool strictBrand = false;
     if (!sr_is_heif_candidate(data, size, strictBrand))
@@ -380,15 +476,17 @@ bool probe_heif(const uint8_t* data, size_t size, SrProbeResult& out, bool& matc
         out.errorCode = "oom";
         return false;
     }
+    SrHeifContextGuard ctxGuard(api, ctx);
 
     SrHeifError herr = api.read_from_memory(ctx, data, size, nullptr);
     if (herr.code != 0)
     {
-        api.context_free(ctx);
+        // Copy error message BEFORE ctxGuard releases ctx.
+        std::string msg = sr_heif_copy_err(herr, "failed to parse heif container");
         if (strictBrand)
         {
             matched_sig = true;
-            out.err = (herr.message && herr.message[0]) ? herr.message : "failed to parse heif container";
+            out.err = std::move(msg);
             out.errorCode = "io_error";
         }
         return false;
@@ -398,25 +496,26 @@ bool probe_heif(const uint8_t* data, size_t size, SrProbeResult& out, bool& matc
     herr = api.get_primary_handle(ctx, &handle);
     if (herr.code != 0 || !handle)
     {
-        api.context_free(ctx);
+        SrHeifHandleGuard staleHandleGuard(api, handle);
+        // Copy error message BEFORE handle/ctx guards release them.
+        std::string msg = sr_heif_copy_err(herr, "failed to get primary heif image");
         if (strictBrand)
         {
             matched_sig = true;
-            out.err = (herr.message && herr.message[0]) ? herr.message : "failed to get primary heif image";
+            out.err = std::move(msg);
             out.errorCode = "io_error";
         }
         return false;
     }
+    SrHeifHandleGuard handleGuard(api, handle);
 
-    int w = api.handle_get_width(handle);
-    int h = api.handle_get_height(handle);
+    int w = 0;
+    int h = 0;
+    sr_heif_query_dims(api, handle, autoTransform, w, h);
     int hasAlpha = api.handle_has_alpha(handle);
     int bpp = api.handle_get_luma_bpp ? api.handle_get_luma_bpp(handle) : 8;
     if (bpp <= 0)
         bpp = 8;
-
-    api.handle_release(handle);
-    api.context_free(ctx);
 
     if (w <= 0 || h <= 0)
     {
@@ -468,6 +567,7 @@ bool load_heif(Task& v)
         v.err_code = "oom";
         return false;
     }
+    SrHeifContextGuard ctxGuard(api, ctx);
 
     if (api.set_max_threads)
         api.set_max_threads(ctx, 1);
@@ -477,10 +577,11 @@ bool load_heif(Task& v)
     SrHeifError herr = api.read_from_memory(ctx, data, size, nullptr);
     if (herr.code != 0)
     {
-        api.context_free(ctx);
+        // Copy error message BEFORE ctxGuard releases ctx.
+        std::string msg = sr_heif_copy_err(herr, "failed to parse heif container");
         if (strictBrand)
         {
-            v.err = (herr.message && herr.message[0]) ? herr.message : "failed to parse heif container";
+            v.err = std::move(msg);
             v.err_code = "io_error";
         }
         return false;
@@ -490,33 +591,25 @@ bool load_heif(Task& v)
     herr = api.get_primary_handle(ctx, &handle);
     if (herr.code != 0 || !handle)
     {
-        api.context_free(ctx);
+        SrHeifHandleGuard staleHandleGuard(api, handle);
+        // Copy error message BEFORE handle/ctx guards release them.
+        std::string msg = sr_heif_copy_err(herr, "failed to get primary heif image");
         if (strictBrand)
         {
-            v.err = (herr.message && herr.message[0]) ? herr.message : "failed to get primary heif image";
+            v.err = std::move(msg);
             v.err_code = "io_error";
         }
         return false;
     }
+    SrHeifHandleGuard handleGuard(api, handle);
 
-    int expectedW = api.handle_get_width(handle);
-    int expectedH = api.handle_get_height(handle);
-    if (!v.auto_transfom && api.handle_get_ispe_width && api.handle_get_ispe_height)
-    {
-        int iw = api.handle_get_ispe_width(handle);
-        int ih = api.handle_get_ispe_height(handle);
-        if (iw > 0 && ih > 0)
-        {
-            expectedW = iw;
-            expectedH = ih;
-        }
-    }
+    int expectedW = 0;
+    int expectedH = 0;
+    sr_heif_query_dims(api, handle, v.auto_transfom, expectedW, expectedH);
 
     if (expectedW <= 0 || expectedH <= 0 ||
         !sr_check_decode_dims(static_cast<uint64_t>(expectedW), static_cast<uint64_t>(expectedH), v.err, v.err_code))
     {
-        api.handle_release(handle);
-        api.context_free(ctx);
         if (v.err.empty())
         {
             v.err = "invalid heif dimensions";
@@ -559,6 +652,7 @@ bool load_heif(Task& v)
                 hdr->ignore_transformations = 1;
         }
     }
+    SrHeifDecOptGuard decOptGuard(api, decOpt);
 
     int chroma = 0;
     if (highBitDepth)
@@ -575,14 +669,12 @@ bool load_heif(Task& v)
 
     void* img = nullptr;
     herr = api.decode_image(handle, &img, SR_HEIF_COLORSPACE_RGB, chroma, decOpt);
-    if (decOpt && api.dec_opt_free)
-        api.dec_opt_free(decOpt);
+    SrHeifImageGuard imgGuard(api, img);
 
     if (herr.code != 0 || !img)
     {
-        api.handle_release(handle);
-        api.context_free(ctx);
-        v.err = (herr.message && herr.message[0]) ? herr.message : "failed to decode heif image";
+        // Copy error message BEFORE img/decOpt/handle/ctx guards release them.
+        v.err = sr_heif_copy_err(herr, "failed to decode heif image");
         if (herr.code == 3)
             v.err_code = "oom";
         else if (herr.code == 4 || herr.code == 6)
@@ -599,9 +691,6 @@ bool load_heif(Task& v)
     if (!plane || outW <= 0 || outH <= 0 || stride <= 0 ||
         !sr_check_decode_dims(static_cast<uint64_t>(outW), static_cast<uint64_t>(outH), v.err, v.err_code))
     {
-        api.image_release(img);
-        api.handle_release(handle);
-        api.context_free(ctx);
         if (v.err.empty())
         {
             v.err = "invalid decoded heif plane";
@@ -614,22 +703,15 @@ bool load_heif(Task& v)
     const size_t rowBytes = static_cast<size_t>(outW) * static_cast<size_t>(channels) * bytesPerSample;
     if (static_cast<size_t>(stride) < rowBytes)
     {
-        api.image_release(img);
-        api.handle_release(handle);
-        api.context_free(ctx);
         v.err = "unexpected heif plane stride";
         v.err_code = "io_error";
         return false;
     }
 
-    ncnn::Mat* mat = new ncnn::Mat();
+    std::unique_ptr<ncnn::Mat> mat(new ncnn::Mat());
     mat->create(outW, outH, static_cast<size_t>(channels) * bytesPerSample, channels);
     if (mat->empty())
     {
-        delete mat;
-        api.image_release(img);
-        api.handle_release(handle);
-        api.context_free(ctx);
         v.err = "failed to allocate heif output buffer";
         v.err_code = "oom";
         return false;
@@ -675,11 +757,8 @@ bool load_heif(Task& v)
         v.inBitDepth = shiftBits;
     }
 
-    api.image_release(img);
-    api.handle_release(handle);
-    api.context_free(ctx);
-
-    v.inImage.push_back(mat);
+    v.inImage.push_back(mat.get());
+    mat.release();
     v.inFrame.push_back(100);
     v.isAnimated = false;
     v.loop_count = 1;

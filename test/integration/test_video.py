@@ -356,6 +356,87 @@ class VideoModuleTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     video.upscale_video("ffmpeg", "in.mp4", out_path, sr_module=fake_sr)
 
+    def test_upscale_video_atomic_temp_file_preserves_existing_on_cancel_or_error(self):
+        in_w, in_h = 4, 2
+        frames_in = b"\x11" * (in_w * in_h * 3 * 2)
+        fake_sr = SimpleNamespace(
+            MODEL_REALESRGAN_ANIMAVIDEOV3_UP2X=41,
+            getModelList=lambda: [{"index": 41, "ttaIndex": 42, "scale": 2}],
+            processRaw=lambda data, w, h, c, m, **kw: {
+                "data": b"\x22" * (kw["outWidth"] * kw["outHeight"] * 3),
+                "procTick": 0.005,
+                "error": "",
+            },
+            getLastError=lambda: "",
+        )
+        fake_info = video.VideoInfo(
+            width=in_w, height=in_h, fps=30.0, fpsStr="30/1", totalFrames=2, duration=2 / 30.0,
+            pixFmt="yuv420p", bitDepth=8, colorPrimaries="", colorTrc="", colorSpace="",
+            colorRange="", isHdr=False, hasAudio=False, hasSubtitles=False, rotation=0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_path = root / "out.mp4"
+            out_path.write_bytes(b"ORIGINAL_VIDEO")
+
+            # 1. Cancel leaves original intact and cleans up temp file
+            cmds = []
+
+            def fake_popen_cancel(cmd, **kwargs):
+                cmds.append(list(cmd))
+                if len(cmds) == 1:
+                    return _FakePipeProcess(stdout_data=frames_in)
+                Path(cmd[-1]).write_bytes(b"PARTIAL_TEMP")
+                return _FakePipeProcess()
+
+            with patch("sr_vulkan.video.probe_video", return_value=fake_info), \
+                    patch("sr_vulkan.video.subprocess.Popen", side_effect=fake_popen_cancel):
+                res = video.upscale_video(
+                    "ffmpeg", "in.mp4", out_path,
+                    progress_callback=lambda done, total, fps: False,
+                    sr_module=fake_sr,
+                )
+            self.assertTrue(res["cancelled"])
+            self.assertNotEqual(cmds[1][-1], str(out_path))
+            self.assertTrue(cmds[1][-1].endswith(".mp4"))
+            self.assertEqual(out_path.read_bytes(), b"ORIGINAL_VIDEO")
+            self.assertFalse(Path(cmds[1][-1]).exists())
+
+            # 2. Encoder error leaves original intact and cleans up temp file
+            cmds.clear()
+
+            def fake_popen_fail(cmd, **kwargs):
+                cmds.append(list(cmd))
+                if len(cmds) == 1:
+                    return _FakePipeProcess(stdout_data=frames_in)
+                Path(cmd[-1]).write_bytes(b"CORRUPT_TEMP")
+                return _FakePipeProcess(returncode=1, stderr_data=b"mux error")
+
+            with patch("sr_vulkan.video.probe_video", return_value=fake_info), \
+                    patch("sr_vulkan.video.subprocess.Popen", side_effect=fake_popen_fail):
+                with self.assertRaises(RuntimeError):
+                    video.upscale_video("ffmpeg", "in.mp4", out_path, sr_module=fake_sr)
+            self.assertEqual(out_path.read_bytes(), b"ORIGINAL_VIDEO")
+            self.assertFalse(Path(cmds[1][-1]).exists())
+
+            # 3. Success atomically replaces target and removes temp file
+            cmds.clear()
+
+            def fake_popen_ok(cmd, **kwargs):
+                cmds.append(list(cmd))
+                if len(cmds) == 1:
+                    return _FakePipeProcess(stdout_data=frames_in)
+                Path(cmd[-1]).write_bytes(b"NEW_VIDEO")
+                return _FakePipeProcess()
+
+            with patch("sr_vulkan.video.probe_video", return_value=fake_info), \
+                    patch("sr_vulkan.video.subprocess.Popen", side_effect=fake_popen_ok):
+                res = video.upscale_video("ffmpeg", "in.mp4", out_path, sr_module=fake_sr)
+            self.assertFalse(res["cancelled"])
+            self.assertEqual(out_path.read_bytes(), b"NEW_VIDEO")
+            self.assertFalse(Path(cmds[1][-1]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

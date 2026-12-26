@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
+#include <utility>
 
 static std::mutex g_load_model;
 
@@ -19,13 +21,26 @@ struct SharedModelEntry
 
 static std::map<int, SharedModelEntry> SharedModels;
 static std::list<int> SharedModelsLru;
+static uint64_t g_model_epoch = 0;
+
+struct InflightModelLoad
+{
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+    int status = SrError::NotModel;
+    std::string err;
+    std::shared_ptr<const SuperResolution> model;
+};
+
+static std::map<std::pair<int, uint64_t>, std::shared_ptr<InflightModelLoad>> InflightLoads;
 
 static std::vector<SrModelInfo> RegisteredModels;
 static bool BuiltinModelsInitialized = false;
 
 static int RealcuganSyncgap = 1;
-static SrChar GlobalModelPath[1024] = {0};
-static SrChar DefaultModelPath[1024] = {0};
+static SrPath GlobalModelPath;
+static SrPath DefaultModelPath;
 
 static inline int sr_model_key_to_index(int modelKey)
 {
@@ -62,11 +77,7 @@ static std::wstring utf8_to_wstring(const std::string& str)
 
 static size_t sr_get_path_size_locked()
 {
-#if _WIN32
-    return wcslen(GlobalModelPath);
-#else
-    return strlen(GlobalModelPath);
-#endif
+    return GlobalModelPath.size();
 }
 
 static void evict_shared_models_to_limit(size_t limit)
@@ -108,11 +119,24 @@ static void insert_shared_model(int modelKey, const std::shared_ptr<const SuperR
     SharedModelEntry entry;
     entry.model = model;
     entry.lruIt = SharedModelsLru.begin();
+#if SR_HAS_EXCEPTIONS
+    try
+    {
+        SharedModels[modelKey] = entry;
+    }
+    catch (...)
+    {
+        SharedModelsLru.pop_front();
+        throw;
+    }
+#else
     SharedModels[modelKey] = entry;
+#endif
 }
 
 static void clear_shared_models_locked()
 {
+    ++g_model_epoch;
     SharedModels.clear();
     SharedModelsLru.clear();
 }
@@ -211,7 +235,7 @@ ncnn::Mutex& sr_spirv_compile_mutex()
 }
 
 static std::unique_ptr<SuperResolution> sr_create_engine(
-    SrEngine engine, int gpuId, bool tta_mode, int num_threads, const char* name)
+    SrEngine engine, int gpuId, bool tta_mode, int num_threads, const char* name, int realcuganSyncgap)
 {
     switch (engine)
     {
@@ -220,7 +244,7 @@ static std::unique_ptr<SuperResolution> sr_create_engine(
     case SrEngine::RealCUGAN:
     {
         RealCUGAN* model = new RealCUGAN(gpuId, tta_mode, num_threads, name);
-        model->syncgap = RealcuganSyncgap;
+        model->syncgap = realcuganSyncgap;
         return std::unique_ptr<SuperResolution>(model);
     }
     case SrEngine::RealSR:
@@ -307,6 +331,7 @@ static int sr_register_model_locked(
                 existing.scale = scale;
                 existing.noise = noise;
                 existing.prepadding = prepadding;
+                ++g_model_epoch;
                 auto cached = SharedModels.find(static_cast<int>(i));
                 if (cached != SharedModels.end())
                 {
@@ -713,6 +738,7 @@ int sr_unregister_model(int modelIndex)
         return -1;
     }
     RegisteredModels[modelKey].isRemoved = true;
+    ++g_model_epoch;
     auto cached = SharedModels.find(modelKey);
     if (cached != SharedModels.end())
     {
@@ -774,52 +800,25 @@ int sr_get_path_size()
 int sr_init_default_path(const SrChar* modelPath2)
 {
     std::lock_guard<std::mutex> lock(g_load_model);
-#if _WIN32
     if (modelPath2)
     {
-        memset(DefaultModelPath, 0, sizeof(DefaultModelPath));
-        wcsncpy(DefaultModelPath, modelPath2, 1023);
-        DefaultModelPath[1023] = L'\0';
+        DefaultModelPath = modelPath2;
     }
-#else
-    if (modelPath2)
-    {
-        memset(DefaultModelPath, 0, sizeof(DefaultModelPath));
-        strncpy(DefaultModelPath, modelPath2, 1023);
-        DefaultModelPath[1023] = '\0';
-    }
-#endif
     return 0;
 }
 
 int sr_init_path(const SrChar* modelPath2)
 {
     std::lock_guard<std::mutex> lock(g_load_model);
-#if _WIN32
     if (modelPath2)
     {
-        SrChar nextPath[1024] = {0};
-        wcsncpy(nextPath, modelPath2, 1023);
-        nextPath[1023] = L'\0';
-        if (wcscmp(GlobalModelPath, nextPath) != 0)
+        SrPath nextPath(modelPath2);
+        if (GlobalModelPath != nextPath)
         {
-            memcpy(GlobalModelPath, nextPath, sizeof(GlobalModelPath));
+            GlobalModelPath = std::move(nextPath);
             clear_shared_models_locked();
         }
     }
-#else
-    if (modelPath2)
-    {
-        SrChar nextPath[1024] = {0};
-        strncpy(nextPath, modelPath2, 1023);
-        nextPath[1023] = '\0';
-        if (strcmp(GlobalModelPath, nextPath) != 0)
-        {
-            memcpy(GlobalModelPath, nextPath, sizeof(GlobalModelPath));
-            clear_shared_models_locked();
-        }
-    }
-#endif
     return 0;
 }
 
@@ -852,34 +851,200 @@ int sr_get_model_cache_size()
 
 int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<const SuperResolution>& outModel)
 {
-    std::lock_guard<std::mutex> lock(g_load_model);
-    ensure_builtin_models_registered_locked();
-
     if (initModel < 1)
     {
         sr_set_error("invalid model index");
         return SrError::NotModel;
     }
 
-    initModel = sr_resolve_model_index_locked(initModel, 0, false);
-    int modelKey = sr_model_index_to_key(initModel);
-    bool tta = sr_is_tta_model_index(initModel);
+    int modelKey = -1;
+    bool tta = false;
+    SrModelInfo info;
+    SrPath paramPath;
+    SrPath binPath;
+    int syncgap = 1;
+    uint64_t loadEpoch = 0;
+    std::shared_ptr<InflightModelLoad> flight;
+    bool isLoader = false;
 
-    if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
     {
-        sr_set_error("invalid model index");
-        return SrError::NotModel;
+        std::lock_guard<std::mutex> lock(g_load_model);
+        ensure_builtin_models_registered_locked();
+
+        initModel = sr_resolve_model_index_locked(initModel, 0, false);
+        modelKey = sr_model_index_to_key(initModel);
+        tta = sr_is_tta_model_index(initModel);
+
+        if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
+        {
+            sr_set_error("invalid model index");
+            return SrError::NotModel;
+        }
+
+        // Fast path: cache hit never waits on another model's disk/GPU load.
+        auto it = SharedModels.find(modelKey);
+        if (it != SharedModels.end() && it->second.model)
+        {
+            SharedModelsLru.splice(SharedModelsLru.begin(), SharedModelsLru, it->second.lruIt);
+            outModel = it->second.model;
+            return 1;
+        }
+
+        loadEpoch = g_model_epoch;
+        const std::pair<int, uint64_t> flightKey(modelKey, loadEpoch);
+        auto flightIt = InflightLoads.find(flightKey);
+        if (flightIt != InflightLoads.end())
+        {
+            flight = flightIt->second;
+            isLoader = false;
+        }
+        else
+        {
+            info = RegisteredModels[modelKey];
+            sr_resolve_model_paths(info, paramPath, binPath);
+            syncgap = RealcuganSyncgap;
+            flight = std::make_shared<InflightModelLoad>();
+            InflightLoads[flightKey] = flight;
+            isLoader = true;
+        }
     }
 
-    auto it = SharedModels.find(modelKey);
-    if (it != SharedModels.end() && it->second.model)
+    if (!isLoader)
     {
-        SharedModelsLru.splice(SharedModelsLru.begin(), SharedModelsLru, it->second.lruIt);
-        outModel = it->second.model;
-        return 1;
+        std::unique_lock<std::mutex> waitLock(flight->mtx);
+        flight->cv.wait(waitLock, [&flight]() { return flight->done; });
+        if (flight->status == 1 && flight->model)
+        {
+            outModel = flight->model;
+            return 1;
+        }
+        sr_set_error(flight->err.empty() ? "model load failed" : flight->err.c_str());
+        return flight->status;
     }
 
-    const SrModelInfo& info = RegisteredModels[modelKey];
+    // Loader thread performs filesystem stat and heavy weight/shader initialization
+    // outside g_load_model so cached models and other models can proceed concurrently.
+    int resultStatus = SrError::NotModel;
+    std::string resultErr;
+    std::shared_ptr<const SuperResolution> loadedModel;
+
+    struct FlightFinisher
+    {
+        int modelKey;
+        uint64_t loadEpoch;
+        std::shared_ptr<InflightModelLoad> flight;
+        int& status;
+        std::string& err;
+        std::shared_ptr<const SuperResolution>& model;
+        bool finalized;
+
+        FlightFinisher(
+            int modelKey_,
+            uint64_t loadEpoch_,
+            const std::shared_ptr<InflightModelLoad>& flight_,
+            int& status_,
+            std::string& err_,
+            std::shared_ptr<const SuperResolution>& model_)
+            : modelKey(modelKey_)
+            , loadEpoch(loadEpoch_)
+            , flight(flight_)
+            , status(status_)
+            , err(err_)
+            , model(model_)
+            , finalized(false)
+        {
+        }
+
+        void finalize()
+        {
+            if (finalized)
+                return;
+
+            // Phase A: detach from InflightLoads and attempt cache publication.
+            // Any allocation failure in insert_shared_model is caught so waiters
+            // are ALWAYS notified in Phase B below.
+            {
+                std::lock_guard<std::mutex> gLock(g_load_model);
+                const std::pair<int, uint64_t> fk(modelKey, loadEpoch);
+                auto it = InflightLoads.find(fk);
+                if (it != InflightLoads.end() && it->second == flight)
+                {
+                    InflightLoads.erase(it);
+                }
+
+                if (status == 1 && model)
+                {
+                    if (!sr_is_init_set())
+                    {
+                        model.reset();
+                        status = SrError::NotModel;
+                        err = "sr_vulkan already stop";
+                    }
+                    else if (modelKey < 0 || modelKey >= static_cast<int>(RegisteredModels.size()) || RegisteredModels[modelKey].isRemoved)
+                    {
+                        model.reset();
+                        status = SrError::NotModel;
+                        err = "invalid model index";
+                    }
+                    else if (loadEpoch == g_model_epoch)
+                    {
+#if SR_HAS_EXCEPTIONS
+                        try
+                        {
+                            insert_shared_model(modelKey, model);
+                        }
+                        catch (...)
+                        {
+                            // Keep loaded model usable for this request without leaving
+                            // waiters hung if cache bookkeeping hits OOM.
+                        }
+#else
+                        insert_shared_model(modelKey, model);
+#endif
+                    }
+                }
+            }
+
+            // Phase B: allocation-free completion & wakeup.
+            // Mark finalized only AFTER flight->done is written.
+            {
+                std::lock_guard<std::mutex> fLock(flight->mtx);
+                flight->status = status;
+                flight->err = std::move(err);
+                flight->model = model;
+                flight->done = true;
+                finalized = true;
+            }
+            flight->cv.notify_all();
+        }
+
+        ~FlightFinisher()
+        {
+            if (!finalized)
+            {
+                // Best-effort detach from InflightLoads and guaranteed allocation-free wakeup.
+                {
+                    std::lock_guard<std::mutex> gLock(g_load_model);
+                    const std::pair<int, uint64_t> fk(modelKey, loadEpoch);
+                    auto it = InflightLoads.find(fk);
+                    if (it != InflightLoads.end() && it->second == flight)
+                    {
+                        InflightLoads.erase(it);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> fLock(flight->mtx);
+                    flight->status = (status == 1) ? SrError::NotModel : status;
+                    flight->err.clear();
+                    flight->model.reset();
+                    flight->done = true;
+                    finalized = true;
+                }
+                flight->cv.notify_all();
+            }
+        }
+    } finisher(modelKey, loadEpoch, flight, resultStatus, resultErr, loadedModel);
+
     int threadId = ltp ? ltp->thread_id : -1;
     sr_printf(stdout, "[SR_VULKAN] thread:%d, load model %s (file:%s, dir:%s, engine:%s, scale:%d, noise:%d), index:%d\n",
         threadId, info.name.c_str(), info.fileName.c_str(), info.modelDir.c_str(),
@@ -895,41 +1060,52 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
 #else
         sr_printf(stderr, "[SR_VULKAN] selected engine does not support cpu mode \n");
 #endif
-        sr_set_error("selected engine does not support cpu mode");
-        return SrError::NotSupport;
+        resultErr = "selected engine does not support cpu mode";
+        resultStatus = SrError::NotSupport;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "selected engine does not support cpu mode" : flight->err.c_str());
+        return resultStatus;
     }
-
-    SrPath paramPath;
-    SrPath binPath;
-    sr_resolve_model_paths(info, paramPath, binPath);
 
 #if _WIN32
     struct _stat buffer;
     if (_wstat(paramPath.c_str(), &buffer) != 0)
     {
         sr_printf(stderr, L"[SR_VULKAN] thread:%d, not found path %ls\n", threadId, paramPath.c_str());
-        sr_set_error("model param file not found");
-        return SrError::NotModel;
+        resultErr = "model param file not found";
+        resultStatus = SrError::NotModel;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "model param file not found" : flight->err.c_str());
+        return resultStatus;
     }
     if (_wstat(binPath.c_str(), &buffer) != 0)
     {
         sr_printf(stderr, L"[SR_VULKAN] thread:%d, not found path %ls\n", threadId, binPath.c_str());
-        sr_set_error("model bin file not found");
-        return SrError::NotModel;
+        resultErr = "model bin file not found";
+        resultStatus = SrError::NotModel;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "model bin file not found" : flight->err.c_str());
+        return resultStatus;
     }
 #else
     struct stat buffer;
     if (stat(paramPath.c_str(), &buffer) != 0)
     {
         sr_printf(stderr, "[SR_VULKAN] thread:%d, not found path %s\n", threadId, paramPath.c_str());
-        sr_set_error("model param file not found");
-        return SrError::NotModel;
+        resultErr = "model param file not found";
+        resultStatus = SrError::NotModel;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "model param file not found" : flight->err.c_str());
+        return resultStatus;
     }
     if (stat(binPath.c_str(), &buffer) != 0)
     {
         sr_printf(stderr, "[SR_VULKAN] thread:%d, not found path %s\n", threadId, binPath.c_str());
-        sr_set_error("model bin file not found");
-        return SrError::NotModel;
+        resultErr = "model bin file not found";
+        resultStatus = SrError::NotModel;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "model bin file not found" : flight->err.c_str());
+        return resultStatus;
     }
 #endif
 
@@ -939,18 +1115,23 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
         const ncnn::VulkanDevice* dev = ncnn::get_gpu_device(gpuId);
         if (!dev)
         {
-            sr_set_error("failed to acquire Vulkan GPU device");
-            return SrError::NotModel;
+            resultErr = "failed to acquire Vulkan GPU device";
+            resultStatus = SrError::NotModel;
+            finisher.finalize();
+            sr_set_error(flight->err.empty() ? "failed to acquire Vulkan GPU device" : flight->err.c_str());
+            return resultStatus;
         }
         heap_budget = dev->get_heap_budget();
     }
-    evict_shared_models_for_insert();
 
-    std::unique_ptr<SuperResolution> model = sr_create_engine(info.engine, gpuId, tta, numThreads, info.name.c_str());
+    std::unique_ptr<SuperResolution> model = sr_create_engine(info.engine, gpuId, tta, numThreads, info.name.c_str(), syncgap);
     if (!model)
     {
-        sr_set_error("unsupported model engine");
-        return SrError::NotModel;
+        resultErr = "unsupported model engine";
+        resultStatus = SrError::NotModel;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "unsupported model engine" : flight->err.c_str());
+        return resultStatus;
     }
 
     model->scale = info.scale;
@@ -960,14 +1141,24 @@ int sr_check_init_model(int initModel, LoadThreadParams* ltp, std::shared_ptr<co
 
     if (model->load(paramPath, binPath) != 0)
     {
-        std::string errMsg = sr_diagnose_model_load_error(paramPath, binPath, gpuId != -1);
-        sr_printf(stderr, "[SR_VULKAN] thread:%d, %s\n", threadId, errMsg.c_str());
-        sr_set_error(errMsg.c_str());
-        return SrError::NotModel;
+        resultErr = sr_diagnose_model_load_error(paramPath, binPath, gpuId != -1);
+        sr_printf(stderr, "[SR_VULKAN] thread:%d, %s\n", threadId, resultErr.c_str());
+        resultStatus = SrError::NotModel;
+        finisher.finalize();
+        sr_set_error(flight->err.empty() ? "model load failed" : flight->err.c_str());
+        return resultStatus;
     }
 
-    std::shared_ptr<const SuperResolution> sharedModel(model.release());
-    insert_shared_model(modelKey, sharedModel);
-    outModel = sharedModel;
-    return 1;
+    loadedModel.reset(model.release());
+    resultStatus = 1;
+    finisher.finalize();
+
+    if (resultStatus == 1 && loadedModel)
+    {
+        outModel = loadedModel;
+        return 1;
+    }
+    const std::string& finalErr = flight->err;
+    sr_set_error(finalErr.empty() ? "model load failed" : finalErr.c_str());
+    return resultStatus;
 }

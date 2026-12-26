@@ -67,6 +67,12 @@ static PyObject*
 sr_py_get_model_cache_size(PyObject* self, PyObject* args);
 
 static PyObject*
+sr_py_set_queue_limits(PyObject* self, PyObject* args, PyObject* kwargs);
+
+static PyObject*
+sr_py_get_queue_limits(PyObject* self, PyObject* args);
+
+static PyObject*
 sr_py_clear (PyObject* self, PyObject* args);
 
 static PyObject*
@@ -237,6 +243,24 @@ static PyMethodDef SrMethods[] = {
      "Get the current maximum number of loaded models retained in the shared LRU cache.\n"
      "Returns:\n"
      "    Current LRU cache capacity (default 6; 0 means caching is disabled).\n"},
+    {"setQueueLimits", (PyCFunction)sr_py_set_queue_limits, METH_VARARGS | METH_KEYWORDS,
+     "setQueueLimits(maxTasks=0, maxBytes=0) -> int\n\n"
+     "Configure backpressure limits for in-flight tasks in the asynchronous add()/load2() pipeline.\n"
+     "When a limit is reached, add() fails immediately (non-blocking) with -4 and\n"
+     "getLastError() == 'async queue limit exceeded'.\n"
+     "Args:\n"
+     "    maxTasks: Maximum in-flight tasks across decode/proc/encode/output queues (0 = unlimited, default 0).\n"
+     "    maxBytes: Admission/payload soft budget in bytes (0 = unlimited, default 0). Checked against\n"
+     "        compressed input size on add(), updated to encoded output size after encode (decoded frames\n"
+     "        and VRAM are not included; an admitted task whose output exceeds maxBytes still completes\n"
+     "        while blocking subsequent submits until drained). Pair with maxTasks to bound total memory.\n"
+     "Returns:\n"
+     "    0 on success, -1 on invalid argument.\n"},
+    {"getQueueLimits", (PyCFunction)sr_py_get_queue_limits, METH_NOARGS,
+     "getQueueLimits() -> dict\n\n"
+     "Get current async queue limits and live in-flight backlog counts.\n"
+     "Returns:\n"
+     "    Dict with keys 'maxTasks' (int), 'maxBytes' (int), 'inflightTasks' (int), 'inflightBytes' (int).\n"},
     {"add", (PyCFunction)sr_py_add, METH_VARARGS | METH_KEYWORDS,
      "add(data, modelIndex, backId, scale, format='', tileSize=0, quality=None) -> int\n"
      "add(data, modelIndex, backId, width, height, format='', tileSize=0, quality=None) -> int\n\n"
@@ -254,8 +278,8 @@ static PyMethodDef SrMethods[] = {
      "    quality: Optional per-call output quality (1..100, applies to jpg/webp/avif/jxl; 100 = lossless for webp/avif/jxl).\n"
      "        None (default) uses global/default quality settings.\n"
      "Returns:\n"
-     "    Positive task ID (> 0) on success; -1 if not initialized or invalid scale/format/quality;\n"
-     "    -2 on invalid parameters; -3 on invalid data.\n"},
+     "    Positive task ID (> 0) on success; -1 if not initialized, sync-only mode, or invalid scale/format/quality;\n"
+     "    -2 on invalid parameters; -3 on invalid data/OOM; -4 if async queue limits are exceeded.\n"},
     {"process", (PyCFunction)sr_py_process, METH_VARARGS | METH_KEYWORDS,
      "process(data, modelIndex, scale, format='', tileSize=0, quality=None) -> dict | None\n"
      "process(data, modelIndex, width, height, format='', tileSize=0, quality=None) -> dict | None\n\n"
@@ -416,8 +440,9 @@ static PyMethodDef SrMethods[] = {
      "        'inHeight' (int): Input image height in pixels (0 if decode failed).\n"
      "        'outWidth' (int): Output image width in pixels (0 on task error).\n"
      "        'outHeight' (int): Output image height in pixels (0 on task error).\n"
-     "        'bitDepth' (int): Output bit depth per channel (8 or 16; 0 on task error).\n"
-     "        'modelIndex' (int): Model index passed to add().\n"
+     "        'bitDepth' (int): Encoded output bit depth per channel (8, 12 for AVIF, or 16; 0 on task error).\n"
+     "        'modelIndex' (int): Actual model index executed (resolved target for auto-route presets, else submitted index).\n"
+     "        'requestedModelIndex' (int): Original model index passed to add()/process().\n"
      "        'isAnimated' (bool): True if input image has multiple frames (animated), else False.\n"
      "        'backId' (int): Callback ID passed to add().\n"
      "        'tick' (float): Total processing time in seconds.\n"
@@ -425,11 +450,14 @@ static PyMethodDef SrMethods[] = {
      "        'procTick' (float): Inference stage time in seconds.\n"
      "        'encodeTick' (float): Encode stage time in seconds.\n"
      "        'error' (str): Per-task error message (empty string on success).\n"
-     "        'errorCode' (str): Structured error code ('ok', 'oom', 'device_lost', 'model_error', 'io_error', 'invalid_arg', 'unsupported').\n"
-     "    Or None if not initialized, stopped, or no result is ready in non-blocking mode.\n"},
+     "        'errorCode' (str): Structured error code ('ok', 'oom', 'device_lost', 'model_error', 'io_error', 'invalid_arg', 'unsupported', 'internal_error').\n"
+     "    Or None if not initialized, sync-only mode, stopped, or no result is ready in non-blocking mode.\n"},
     {"getLastError", (PyCFunction)sr_py_get_error, METH_VARARGS,
      "getLastError() -> str\n\n"
-     "Get the last error message recorded by sr_vulkan.\n"
+     "Get the last error message recorded by sr_vulkan (preferring the current thread).\n"
+     "Note: Only updated on failure and may retain a previous error after a subsequent\n"
+     "successful call; consult only when an API call fails, and prefer per-task\n"
+     "'errorCode'/'error' fields on result dicts.\n"
      "Returns:\n"
      "    Error message string (empty string if no error).\n"},
     {"stop", (PyCFunction)sr_py_stop, METH_VARARGS | METH_KEYWORDS,

@@ -69,6 +69,82 @@ static TaskQueue Toproc;
 static TaskQueue Toencode;
 static TaskQueue Tosave;
 
+static std::mutex g_queue_budget_mutex;
+static int g_queue_max_tasks = 0;
+static uint64_t g_queue_max_bytes = 0;
+static size_t g_queue_inflight_tasks = 0;
+static uint64_t g_queue_inflight_bytes = 0;
+
+SrQueueReservation::SrQueueReservation(size_t b) : bytes(b), active(false) {}
+
+SrQueueReservation::~SrQueueReservation()
+{
+    if (!active)
+        return;
+    std::lock_guard<std::mutex> lock(g_queue_budget_mutex);
+    if (g_queue_inflight_tasks > 0)
+        --g_queue_inflight_tasks;
+    if (g_queue_inflight_bytes >= bytes)
+        g_queue_inflight_bytes -= bytes;
+    else
+        g_queue_inflight_bytes = 0;
+}
+
+void SrQueueReservation::update_bytes(size_t newBytes)
+{
+    if (!active)
+        return;
+    std::lock_guard<std::mutex> lock(g_queue_budget_mutex);
+    if (g_queue_inflight_bytes >= bytes)
+        g_queue_inflight_bytes -= bytes;
+    else
+        g_queue_inflight_bytes = 0;
+    bytes = newBytes;
+    g_queue_inflight_bytes += bytes;
+}
+
+static std::shared_ptr<SrQueueReservation> sr_queue_try_reserve(size_t bytes)
+{
+    // Allocate reservation object BEFORE mutating global counters so an allocation
+    // failure (std::bad_alloc) can never leak inflightTasks/inflightBytes.
+    std::shared_ptr<SrQueueReservation> reservation = std::make_shared<SrQueueReservation>(bytes);
+    std::lock_guard<std::mutex> lock(g_queue_budget_mutex);
+    if (g_queue_max_tasks > 0 && g_queue_inflight_tasks >= static_cast<size_t>(g_queue_max_tasks))
+    {
+        return nullptr;
+    }
+    if (g_queue_max_bytes > 0 && (bytes > g_queue_max_bytes || g_queue_inflight_bytes > g_queue_max_bytes - bytes))
+    {
+        return nullptr;
+    }
+    ++g_queue_inflight_tasks;
+    g_queue_inflight_bytes += bytes;
+    reservation->active = true;
+    return reservation;
+}
+
+int sr_set_queue_limits(int maxTasks, uint64_t maxBytes)
+{
+    if (maxTasks < 0)
+    {
+        sr_set_error("maxTasks must be >= 0");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_queue_budget_mutex);
+    g_queue_max_tasks = maxTasks;
+    g_queue_max_bytes = maxBytes;
+    return 0;
+}
+
+void sr_get_queue_limits(SrQueueLimits& out)
+{
+    std::lock_guard<std::mutex> lock(g_queue_budget_mutex);
+    out.maxTasks = g_queue_max_tasks;
+    out.maxBytes = g_queue_max_bytes;
+    out.inflightTasks = static_cast<int>(std::min<size_t>(g_queue_inflight_tasks, static_cast<size_t>(INT_MAX)));
+    out.inflightBytes = g_queue_inflight_bytes;
+}
+
 static std::vector<ncnn::Thread*> ProcThreads;
 static std::vector<ncnn::Thread*> OtherThreads;
 static std::atomic<int> AutoTaskId(1);
@@ -210,10 +286,9 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
         total_out_bytes += frame_out_bytes;
         int toW = static_cast<int>(outW64);
         int toH = static_cast<int>(outH64);
-        ncnn::Mat* outimage = new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, inimage.elempack);
+        std::unique_ptr<ncnn::Mat> outimage(new ncnn::Mat(toW, toH, (size_t)inimage.elemsize, inimage.elempack));
         if (outimage->empty())
         {
-            delete outimage;
             v.clear_out_image();
             v.clear_in_image();
             v.err = "failed to allocate output buffer";
@@ -231,10 +306,13 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
                     thread_id, v.callBack, i + 1, frame, inimage.h, outimage->h, inimage.w, outimage->w);
                 int ret = waifu2x->process(inimage, *outimage, v.tileSize, tta_mode);
+                if (ret == 0 && inimage.elempack == 4 && waifu2x->scale > 1)
+                {
+                    sr_upscale_alpha_seamless(inimage, *outimage, waifu2x->scale);
+                }
                 inimage.release();
                 if (ret != 0)
                 {
-                    delete outimage;
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = sr_format_process_error(ret, gpuId);
@@ -250,7 +328,6 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
                 ncnn::Mat tmpimage(inimage.w * waifu2x->scale, inimage.h * waifu2x->scale, (size_t)inimage.elemsize, inimage.elempack);
                 if (tmpimage.empty())
                 {
-                    delete outimage;
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = "failed to allocate intermediate buffer";
@@ -263,10 +340,13 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
                 sr_printf(stdout, "[SR_VULKAN] start encode thread:%d, imageId :%d, count:%d, frame:%d, h:%d->%d, w:%d->%d \n",
                     thread_id, v.callBack, i + 1, frame, inimage.h, tmpimage.h, inimage.w, tmpimage.w);
                 int ret = waifu2x->process(inimage, tmpimage, v.tileSize, tta_mode);
+                if (ret == 0 && inimage.elempack == 4 && waifu2x->scale > 1)
+                {
+                    sr_upscale_alpha_seamless(inimage, tmpimage, waifu2x->scale);
+                }
                 inimage.release();
                 if (ret != 0)
                 {
-                    delete outimage;
                     v.clear_out_image();
                     v.clear_in_image();
                     v.err = sr_format_process_error(ret, gpuId);
@@ -279,7 +359,8 @@ static bool sr_run_inference(Task& v, const SuperResolution* waifu2x, bool tta_m
                 inimage = tmpimage;
             }
         }
-        v.outImage.push_back(outimage);
+        v.outImage.push_back(outimage.get());
+        outimage.release();
     }
     v.update_proc_ms(start);
     v.clear_in_image();
@@ -292,6 +373,11 @@ static bool sr_resolve_load_and_infer(Task& v, LoadThreadParams* ltp, const char
     if (sr_model_needs_color_detect(v.modelIndex))
     {
         isGrayscale = sr_image_is_grayscale(v);
+    }
+    if (!v.hasRequestedModelIndex)
+    {
+        v.requestedModelIndex = v.modelIndex;
+        v.hasRequestedModelIndex = true;
     }
     int resolvedModelIndex = sr_resolve_model_index(v.modelIndex, v.inHeight, isGrayscale);
     if (resolvedModelIndex != v.modelIndex)
@@ -325,103 +411,183 @@ static bool sr_resolve_load_and_infer(Task& v, LoadThreadParams* ltp, const char
     return sr_run_inference(v, waifu2x.get(), tta, ltp);
 }
 
+static void sr_deliver_to_save_or_fail(Task&& v)
+{
+#if SR_HAS_EXCEPTIONS
+    try
+    {
+        Tosave.put(std::move(v));
+    }
+    catch (...)
+    {
+        // Queue container allocation failed; release all task resources/reservation
+        // and wake any blocked load()/load2() callers without terminating the process.
+        v.clear_all();
+        sr_set_error("out of memory");
+        Tosave.fail_and_broadcast();
+    }
+#else
+    Tosave.put(std::move(v));
+#endif
+}
+
+static void sr_fail_task_on_handoff(Task& v, const char* errMsg, const char* errCode)
+{
+    if (v.fileDate)
+    {
+        free(v.fileDate);
+        v.fileDate = NULL;
+    }
+    if (v.out)
+    {
+        free(v.out);
+        v.out = NULL;
+    }
+    v.outSize = 0;
+    v.clear_in_image();
+    v.clear_out_image();
+    v.inFrame.clear();
+    v.iccProfile.clear();
+    if (v.reservation)
+        v.reservation->update_bytes(0u);
+    v.isSuc = false;
+#if SR_HAS_EXCEPTIONS
+    try
+    {
+        v.err = errMsg;
+        v.err_code = errCode;
+        Tosave.put(std::move(v));
+    }
+    catch (...)
+    {
+        v.clear_all();
+        sr_set_error(errMsg);
+        Tosave.fail_and_broadcast();
+    }
+#else
+    v.err = errMsg;
+    v.err_code = errCode;
+    Tosave.put(std::move(v));
+#endif
+}
+
 static void* sr_decode(void* args)
 {
     (void)args;
     for (;;)
     {
         Task v;
-        Todecode.get(v);
-        if (v.id == -233 || IsExitFlag)
+        if (Todecode.get(v) < 0 || v.id == -233 || IsExitFlag)
         {
             v.clear_all();
             break;
         }
-        if (!sr_is_valid_model_index(v.modelIndex))
+#if SR_HAS_EXCEPTIONS
+        try
         {
+#endif
+            if (!sr_is_valid_model_index(v.modelIndex))
+            {
+                if (v.fileDate)
+                {
+                    free(v.fileDate);
+                    v.fileDate = NULL;
+                }
+                if (v.reservation)
+                    v.reservation->update_bytes(0u);
+                v.err = "invalid model index";
+                v.err_code = "model_error";
+                v.isSuc = false;
+                sr_deliver_to_save_or_fail(std::move(v));
+                continue;
+            }
+            v.first_frame_only = sr_format_is_single_frame(v.save_format);
+            struct timespec start;
+            timespec_get(&start, TIME_UTC);
+            bool isSuc = false;
+#if SR_HAS_EXCEPTIONS
+            try
+            {
+                isSuc = sr_image_load(v);
+            }
+            catch (const std::bad_alloc&)
+            {
+                v.clear_in_image();
+                v.inFrame.clear();
+                v.err = "out of memory";
+                v.err_code = "oom";
+                isSuc = false;
+            }
+            catch (...)
+            {
+                v.clear_in_image();
+                v.inFrame.clear();
+                v.err = "internal decode error";
+                v.err_code = "internal_error";
+                isSuc = false;
+            }
+#else
+            isSuc = sr_image_load(v);
+#endif
+            v.update_decode_ms(start);
             if (v.fileDate)
             {
                 free(v.fileDate);
                 v.fileDate = NULL;
             }
-            v.err = "invalid model index";
-            v.err_code = "model_error";
-            v.isSuc = false;
-            Tosave.put(v);
-            continue;
-        }
-        v.first_frame_only = sr_format_is_single_frame(v.save_format);
-        struct timespec start;
-        timespec_get(&start, TIME_UTC);
-        bool isSuc = false;
-#if SR_HAS_EXCEPTIONS
-        try
-        {
-            isSuc = sr_image_load(v);
-        }
-        catch (const std::bad_alloc&)
-        {
-            v.clear_in_image();
-            v.inFrame.clear();
-            v.err = "out of memory";
-            v.err_code = "oom";
-            isSuc = false;
-        }
-        catch (...)
-        {
-            v.clear_in_image();
-            v.inFrame.clear();
-            v.err = "internal decode error";
-            v.err_code = "internal_error";
-            isSuc = false;
-        }
-#else
-        isSuc = sr_image_load(v);
-#endif
-        v.update_decode_ms(start);
-        if (v.fileDate)
-        {
-            free(v.fileDate);
-            v.fileDate = NULL;
-        }
-        if (isSuc && !v.inImage.empty() && v.inImage.front() && !v.inImage.front()->empty())
-        {
-            v.inWidth = v.inImage.front()->w;
-            v.inHeight = v.inImage.front()->h;
-            sr_trim_frames_for_single_frame_format(v);
-            if (v.modelIndex < 0)
+            if (isSuc && !v.inImage.empty() && v.inImage.front() && !v.inImage.front()->empty())
             {
-                std::string dimErr;
-                if (!sr_compute_target_dims(v.inImage.front()->w, v.inImage.front()->h, v.scale, v.toW, v.toH, dimErr))
+                v.inWidth = v.inImage.front()->w;
+                v.inHeight = v.inImage.front()->h;
+                sr_trim_frames_for_single_frame_format(v);
+                if (v.modelIndex < 0)
                 {
-                    v.clear_in_image();
-                    v.err = dimErr;
-                    v.err_code = "invalid_arg";
-                    v.isSuc = false;
-                    Tosave.put(v);
+                    std::string dimErr;
+                    if (!sr_compute_target_dims(v.inImage.front()->w, v.inImage.front()->h, v.scale, v.toW, v.toH, dimErr))
+                    {
+                        v.clear_in_image();
+                        if (v.reservation)
+                            v.reservation->update_bytes(0u);
+                        v.err = dimErr;
+                        v.err_code = "invalid_arg";
+                        v.isSuc = false;
+                        sr_deliver_to_save_or_fail(std::move(v));
+                    }
+                    else
+                    {
+                        v.outImage = std::move(v.inImage);
+                        v.inImage.clear();
+                        Toencode.put(std::move(v));
+                    }
                 }
                 else
                 {
-                    v.outImage = v.inImage;
-                    v.inImage.clear();
-                    Toencode.put(v);
+                    Toproc.put(std::move(v));
                 }
             }
             else
             {
-                Toproc.put(v);
+                v.clear_in_image();
+                if (v.reservation)
+                    v.reservation->update_bytes(0u);
+                if (v.err.empty())
+                    v.err = "decode picture error";
+                if (v.err_code.empty() || v.err_code == "ok")
+                    v.err_code = "io_error";
+                v.isSuc = false;
+                sr_deliver_to_save_or_fail(std::move(v));
             }
+#if SR_HAS_EXCEPTIONS
         }
-        else
+        catch (const std::bad_alloc&)
         {
-            v.clear_in_image();
-            if (v.err.empty())
-                v.err = "decode picture error";
-            if (v.err_code.empty() || v.err_code == "ok")
-                v.err_code = "io_error";
-            v.isSuc = false;
-            Tosave.put(v);
+            sr_fail_task_on_handoff(v, "out of memory", "oom");
         }
+        catch (...)
+        {
+            sr_fail_task_on_handoff(v, "internal decode error", "internal_error");
+        }
+#endif
     }
     return NULL;
 }
@@ -432,123 +598,155 @@ static void* sr_encode(void* args)
     for (;;)
     {
         Task v;
-        Toencode.get(v);
-        if (v.id == -233 || IsExitFlag)
+        if (Toencode.get(v) < 0 || v.id == -233 || IsExitFlag)
         {
             v.clear_all();
             break;
         }
 
-        struct timespec start;
-        timespec_get(&start, TIME_UTC);
-        bool isSuc = false;
 #if SR_HAS_EXCEPTIONS
         try
         {
+#endif
+            struct timespec start;
+            timespec_get(&start, TIME_UTC);
+            bool isSuc = false;
+#if SR_HAS_EXCEPTIONS
+            try
+            {
+                isSuc = sr_image_save(v);
+            }
+            catch (const std::bad_alloc&)
+            {
+                if (v.out)
+                {
+                    free(v.out);
+                    v.out = NULL;
+                }
+                v.outSize = 0;
+                v.err = "out of memory";
+                v.err_code = "oom";
+                isSuc = false;
+            }
+            catch (...)
+            {
+                if (v.out)
+                {
+                    free(v.out);
+                    v.out = NULL;
+                }
+                v.outSize = 0;
+                v.err = "internal encode error";
+                v.err_code = "internal_error";
+                isSuc = false;
+            }
+#else
             isSuc = sr_image_save(v);
+#endif
+            if (isSuc && !v.outImage.empty() && v.outImage.front())
+            {
+                v.outWidth = v.outImage.front()->w;
+                v.outHeight = v.outImage.front()->h;
+            }
+            v.clear_out_image();
+            v.update_encode_ms(start);
+            v.update_all_ms();
+            sr_printf(stdout, "[SR_VULKAN] end encode imageId :%d, decode:%.2fs, proc:%.2fs, encode:%.2fs, \n",
+                v.callBack, v.decode_tick, v.proc_tick, v.encode_tick);
+
+            if (v.reservation)
+                v.reservation->update_bytes(isSuc ? static_cast<size_t>(std::max(0, v.outSize)) : 0u);
+
+            if (isSuc)
+            {
+                sr_deliver_to_save_or_fail(std::move(v));
+            }
+            else
+            {
+                if (v.err.empty())
+                    v.err = "encode picture error";
+                if (v.err_code.empty() || v.err_code == "ok")
+                    v.err_code = "io_error";
+                v.isSuc = false;
+                sr_deliver_to_save_or_fail(std::move(v));
+            }
+#if SR_HAS_EXCEPTIONS
         }
         catch (const std::bad_alloc&)
         {
-            if (v.out)
-            {
-                free(v.out);
-                v.out = NULL;
-            }
-            v.outSize = 0;
-            v.err = "out of memory";
-            v.err_code = "oom";
-            isSuc = false;
+            sr_fail_task_on_handoff(v, "out of memory", "oom");
         }
         catch (...)
         {
-            if (v.out)
-            {
-                free(v.out);
-                v.out = NULL;
-            }
-            v.outSize = 0;
-            v.err = "internal encode error";
-            v.err_code = "internal_error";
-            isSuc = false;
+            sr_fail_task_on_handoff(v, "internal encode error", "internal_error");
         }
-#else
-        isSuc = sr_image_save(v);
 #endif
-        if (isSuc && !v.outImage.empty() && v.outImage.front())
-        {
-            v.outWidth = v.outImage.front()->w;
-            v.outHeight = v.outImage.front()->h;
-        }
-        v.clear_out_image();
-        v.update_encode_ms(start);
-        v.update_all_ms();
-        sr_printf(stdout, "[SR_VULKAN] end encode imageId :%d, decode:%.2fs, proc:%.2fs, encode:%.2fs, \n",
-            v.callBack, v.decode_tick, v.proc_tick, v.encode_tick);
-
-        if (isSuc)
-        {
-            Tosave.put(v);
-        }
-        else
-        {
-            if (v.err.empty())
-                v.err = "encode picture error";
-            if (v.err_code.empty() || v.err_code == "ok")
-                v.err_code = "io_error";
-            v.isSuc = false;
-            Tosave.put(v);
-        }
     }
     return NULL;
 }
 
 static void* sr_proc(void* args)
 {
-    LoadThreadParams* ltp = (LoadThreadParams*)args;
+    std::unique_ptr<LoadThreadParams> ltp(static_cast<LoadThreadParams*>(args));
     for (;;)
     {
         Task v;
-        Toproc.get(v);
-        if (v.id == -233 || IsExitFlag)
+        if (Toproc.get(v) < 0 || v.id == -233 || IsExitFlag)
         {
             v.clear_all();
             break;
         }
-        bool inferOk = false;
 #if SR_HAS_EXCEPTIONS
         try
         {
-            inferOk = sr_resolve_load_and_infer(v, ltp, "async");
+#endif
+            bool inferOk = false;
+#if SR_HAS_EXCEPTIONS
+            try
+            {
+                inferOk = sr_resolve_load_and_infer(v, ltp.get(), "async");
+            }
+            catch (const std::bad_alloc&)
+            {
+                v.clear_out_image();
+                v.clear_in_image();
+                v.err = "out of memory";
+                v.err_code = "oom";
+                v.isSuc = false;
+                inferOk = false;
+            }
+            catch (...)
+            {
+                v.clear_out_image();
+                v.clear_in_image();
+                v.err = "internal inference error";
+                v.err_code = "internal_error";
+                v.isSuc = false;
+                inferOk = false;
+            }
+#else
+            inferOk = sr_resolve_load_and_infer(v, ltp.get(), "async");
+#endif
+            if (!inferOk)
+            {
+                if (v.reservation)
+                    v.reservation->update_bytes(0u);
+                sr_deliver_to_save_or_fail(std::move(v));
+                continue;
+            }
+            Toencode.put(std::move(v));
+#if SR_HAS_EXCEPTIONS
         }
         catch (const std::bad_alloc&)
         {
-            v.clear_out_image();
-            v.clear_in_image();
-            v.err = "out of memory";
-            v.err_code = "oom";
-            v.isSuc = false;
-            inferOk = false;
+            sr_fail_task_on_handoff(v, "out of memory", "oom");
         }
         catch (...)
         {
-            v.clear_out_image();
-            v.clear_in_image();
-            v.err = "internal inference error";
-            v.err_code = "internal_error";
-            v.isSuc = false;
-            inferOk = false;
+            sr_fail_task_on_handoff(v, "internal inference error", "internal_error");
         }
-#else
-        inferOk = sr_resolve_load_and_infer(v, ltp, "async");
 #endif
-        if (!inferOk)
-        {
-            Tosave.put(v);
-            continue;
-        }
-        Toencode.put(v);
     }
-    delete ltp;
     return NULL;
 }
 
@@ -562,6 +760,10 @@ void sr_pipeline_clear_queues()
 
 void sr_pipeline_start(int decodeJobs, int procJobs, int encodeJobs)
 {
+    Todecode.reset_fatal();
+    Toproc.reset_fatal();
+    Toencode.reset_fatal();
+    Tosave.reset_fatal();
     ProcThreads.resize(procJobs);
     for (int j = 0; j < decodeJobs; j++)
     {
@@ -638,6 +840,11 @@ int sr_getData2(SrTaskResult& result, unsigned int timeout)
         sr_set_error("sr_vulkan not init");
         return -1;
     }
+    if (sr_is_sync_only_mode())
+    {
+        sr_set_error("async queue threads disabled");
+        return -1;
+    }
     Task v;
 
     int qrc = Tosave.get(v, timeout);
@@ -647,7 +854,7 @@ int sr_getData2(SrTaskResult& result, unsigned int timeout)
     }
     if (qrc < 0 || v.id == 0 || v.id == -233)
     {
-        sr_set_error("sr_vulkan already stop");
+        sr_set_error(Tosave.has_fatal_error() ? "out of memory" : "sr_vulkan already stop");
         return -1;
     }
     sr_fill_task_result(v, result, false);
@@ -676,25 +883,34 @@ int sr_getData(void*& out, unsigned long& outSize, double& tick, int& callBack, 
 
 int sr_addData(const unsigned char* data, unsigned int size, int callBack, int modelIndex, const char* format, unsigned long toW, unsigned long toH, float scale, int tileSize, int qualityOverride)
 {
+    struct RawDataGuard
+    {
+        void* ptr;
+        explicit RawDataGuard(void* p) : ptr(p) {}
+        ~RawDataGuard()
+        {
+            if (ptr)
+            {
+                free(ptr);
+                ptr = NULL;
+            }
+        }
+        void release() { ptr = NULL; }
+    } dataGuard((void*)data);
+
     SrLifecycleCallGuard guard(true);
     if (!guard.acquired)
     {
-        if (data)
-            free((void*)data);
         sr_set_error("sr_vulkan not init");
         return -1;
     }
     if (sr_is_sync_only_mode())
     {
-        if (data)
-            free((void*)data);
         sr_set_error("async queue threads disabled");
         return -1;
     }
     if (!sr_is_valid_quality_override(qualityOverride))
     {
-        if (data)
-            free((void*)data);
         sr_set_error("quality must be in range 1..100");
         return -1;
     }
@@ -710,6 +926,8 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     v.fileSize = size;
     v.callBack = callBack;
     v.modelIndex = modelIndex;
+    v.requestedModelIndex = modelIndex;
+    v.hasRequestedModelIndex = true;
     v.toH = toH;
     v.toW = toW;
     v.scale = scale;
@@ -719,11 +937,7 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     v.auto_transfom = sr_get_global_auto_transform();
     if ((toH <= 0 || toW <= 0) && (!std::isfinite(scale) || scale <= 0.0f))
     {
-        if (v.fileDate)
-        {
-            free(v.fileDate);
-            v.fileDate = NULL;
-        }
+        v.fileDate = NULL;
         sr_set_error("invalid scale params");
         return -1;
     }
@@ -733,16 +947,32 @@ int sr_addData(const unsigned char* data, unsigned int size, int callBack, int m
     sr_ascii_tolower(v.save_format);
     if (sr_is_valid_save_format(v.save_format))
     {
-        Todecode.put(v);
-        return v.id;
+        std::shared_ptr<SrQueueReservation> reservation = sr_queue_try_reserve(static_cast<size_t>(size));
+        if (!reservation)
+        {
+            v.fileDate = NULL;
+            sr_set_error("async queue limit exceeded");
+            return -4;
+        }
+        v.reservation = std::move(reservation);
+        int taskId = v.id;
+        Todecode.put(std::move(v));
+        dataGuard.release();
+        return taskId;
     }
 
-    if (v.fileDate)
+    v.fileDate = NULL;
+    if (sr_format_is_known_unsupported_save(v.save_format))
     {
-        free(v.fileDate);
-        v.fileDate = NULL;
+        std::string errMsg = (v.save_format == "avif")
+            ? "avif encoding is not enabled"
+            : (v.save_format + " encoding is not supported");
+        sr_set_error(errMsg.c_str());
     }
-    sr_set_error("invalid picture format");
+    else
+    {
+        sr_set_error("invalid picture format");
+    }
     return -1;
 }
 

@@ -23,6 +23,8 @@ public:
     {
         gpu_cache.clear();
         cpu_cache.clear();
+        gpu_global_cache.clear();
+        cpu_global_cache.clear();
     }
 
     std::string make_key(int yi, int xi, int ti, const std::string& name) const
@@ -30,29 +32,88 @@ public:
         return std::to_string(yi) + "-" + std::to_string(xi) + "-" + std::to_string(ti) + "-" + name;
     }
 
-    void load(int yi, int xi, int ti, const std::string& name, ncnn::VkMat& feat)
+    bool load(int yi, int xi, int ti, const std::string& name, ncnn::VkMat& feat) const
     {
-        feat = gpu_cache[make_key(yi, xi, ti, name)];
+        std::map<std::string, ncnn::VkMat>::const_iterator it = gpu_cache.find(make_key(yi, xi, ti, name));
+        if (it != gpu_cache.end() && !it->second.empty())
+        {
+            feat = it->second;
+            return true;
+        }
+        std::map<std::string, ncnn::VkMat>::const_iterator git = gpu_global_cache.find(name);
+        if (git != gpu_global_cache.end() && !git->second.empty())
+        {
+            feat = git->second;
+            return true;
+        }
+        feat.release();
+        return false;
     }
 
-    void save(int yi, int xi, int ti, const std::string& name, ncnn::VkMat& feat)
+    void save(int yi, int xi, int ti, const std::string& name, const ncnn::VkMat& feat)
     {
         gpu_cache[make_key(yi, xi, ti, name)] = feat;
     }
 
-    void load(int yi, int xi, int ti, const std::string& name, ncnn::Mat& feat)
+    void save_global(const std::string& name, const ncnn::VkMat& feat)
     {
-        feat = cpu_cache[make_key(yi, xi, ti, name)];
+        erase_tiles_for_name(gpu_cache, name);
+        gpu_global_cache[name] = feat;
     }
 
-    void save(int yi, int xi, int ti, const std::string& name, ncnn::Mat& feat)
+    bool load(int yi, int xi, int ti, const std::string& name, ncnn::Mat& feat) const
+    {
+        std::map<std::string, ncnn::Mat>::const_iterator it = cpu_cache.find(make_key(yi, xi, ti, name));
+        if (it != cpu_cache.end() && !it->second.empty())
+        {
+            feat = it->second;
+            return true;
+        }
+        std::map<std::string, ncnn::Mat>::const_iterator git = cpu_global_cache.find(name);
+        if (git != cpu_global_cache.end() && !git->second.empty())
+        {
+            feat = git->second;
+            return true;
+        }
+        feat.release();
+        return false;
+    }
+
+    void save(int yi, int xi, int ti, const std::string& name, const ncnn::Mat& feat)
     {
         cpu_cache[make_key(yi, xi, ti, name)] = feat;
+    }
+
+    void save_global(const std::string& name, const ncnn::Mat& feat)
+    {
+        erase_tiles_for_name(cpu_cache, name);
+        cpu_global_cache[name] = feat;
+    }
+
+private:
+    template <typename T>
+    static void erase_tiles_for_name(std::map<std::string, T>& table, const std::string& name)
+    {
+        const std::string suffix = "-" + name;
+        for (typename std::map<std::string, T>::iterator it = table.begin(); it != table.end(); )
+        {
+            if (it->first.size() >= suffix.size() &&
+                it->first.compare(it->first.size() - suffix.size(), suffix.size(), suffix) == 0)
+            {
+                it = table.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
     }
 
 public:
     std::map<std::string, ncnn::VkMat> gpu_cache;
     std::map<std::string, ncnn::Mat> cpu_cache;
+    std::map<std::string, ncnn::VkMat> gpu_global_cache;
+    std::map<std::string, ncnn::Mat> cpu_global_cache;
 };
 
 RealCUGAN::RealCUGAN(int gpuid, bool _tta_mode, int num_threads, const char* name)
@@ -1909,7 +1970,8 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, ti, names[i], feat);
+                        if (!cache.load(yi, xi, ti, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -1990,7 +2052,8 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -2212,7 +2275,8 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, ti, names[i], feat);
+                        if (!cache.load(yi, xi, ti, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -2385,7 +2449,8 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -2563,7 +2628,8 @@ int RealCUGAN::process_se_sync_gap(const ncnn::Mat& inimage, const std::vector<s
                         for (int ti = 0; ti < 8; ti++)
                         {
                             ncnn::VkMat feat;
-                            cache.load(yi, xi, ti, names[i], feat);
+                            if (!cache.load(yi, xi, ti, names[i], feat))
+                                return SR_PROC_ERR_GENERIC;
 
                             feats[i].push_back(feat);
                         }
@@ -2571,7 +2637,8 @@ int RealCUGAN::process_se_sync_gap(const ncnn::Mat& inimage, const std::vector<s
                     else
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         feats[i].push_back(feat);
                     }
@@ -2652,27 +2719,9 @@ int RealCUGAN::process_se_sync_gap(const ncnn::Mat& inimage, const std::vector<s
     if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
 
-    for (int yi = 0; yi < ytiles; yi++)
+    for (size_t i = 0; i < names.size(); i++)
     {
-        for (int xi = 0; xi < xtiles; xi++)
-        {
-            {
-                for (size_t i = 0; i < names.size(); i++)
-                {
-                    if (tta_mode)
-                    {
-                        for (int ti = 0; ti < 8; ti++)
-                        {
-                            cache.save(yi, xi, ti, names[i], avgfeats[i]);
-                        }
-                    }
-                    else
-                    {
-                        cache.save(yi, xi, 0, names[i], avgfeats[i]);
-                    }
-                }
-            }
-        }
+        cache.save_global(names[i], avgfeats[i]);
     }
 
     return 0;
@@ -2870,7 +2919,8 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, ti, names[i], feat);
+                        if (!cache.load(yi, xi, ti, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -2951,7 +3001,8 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -3007,7 +3058,8 @@ int RealCUGAN::process_se_very_rough_sync_gap(const ncnn::Mat& inimage, const st
                         for (int ti = 0; ti < 8; ti++)
                         {
                             ncnn::VkMat feat;
-                            cache.load(yi, xi, ti, names[i], feat);
+                            if (!cache.load(yi, xi, ti, names[i], feat))
+                                return SR_PROC_ERR_GENERIC;
 
                             feats[i].push_back(feat);
                         }
@@ -3015,7 +3067,8 @@ int RealCUGAN::process_se_very_rough_sync_gap(const ncnn::Mat& inimage, const st
                     else
                     {
                         ncnn::VkMat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         feats[i].push_back(feat);
                     }
@@ -3098,43 +3151,9 @@ int RealCUGAN::process_se_very_rough_sync_gap(const ncnn::Mat& inimage, const st
     if (cmd.reset() != 0) return sr_classify_vk_error(vkdev, SR_PROC_ERR_VK_SUBMIT);
 
 
-    for (int yi = 0; yi + 2 < ytiles; yi += 3)
+    for (size_t i = 0; i < names.size(); i++)
     {
-        for (int xi = 0; xi + 2 < xtiles; xi += 3)
-        {
-            {
-                for (size_t i = 0; i < names.size(); i++)
-                {
-                    if (tta_mode)
-                    {
-                        for (int ti = 0; ti < 8; ti++)
-                        {
-                            cache.save(yi, xi, ti, names[i], avgfeats[i]);
-                            cache.save(yi, xi + 1, ti, names[i], avgfeats[i]);
-                            cache.save(yi, xi + 2, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 1, xi, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 1, xi + 1, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 1, xi + 2, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 2, xi, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 2, xi + 1, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 2, xi + 2, ti, names[i], avgfeats[i]);
-                        }
-                    }
-                    else
-                    {
-                        cache.save(yi, xi, 0, names[i], avgfeats[i]);
-                        cache.save(yi, xi + 1, 0, names[i], avgfeats[i]);
-                        cache.save(yi, xi + 2, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 1, xi, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 1, xi + 1, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 1, xi + 2, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 2, xi, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 2, xi + 1, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 2, xi + 2, 0, names[i], avgfeats[i]);
-                    }
-                }
-            }
-        }
+        cache.save_global(names[i], avgfeats[i]);
     }
 
     return 0;
@@ -3329,7 +3348,8 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, ti, names[i], feat);
+                        if (!cache.load(yi, xi, ti, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -3390,7 +3410,8 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -3599,7 +3620,8 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, ti, names[i], feat);
+                        if (!cache.load(yi, xi, ti, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -3782,7 +3804,8 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -3942,7 +3965,8 @@ int RealCUGAN::process_cpu_se_sync_gap(const ncnn::Mat& inimage, const std::vect
                         for (int ti = 0; ti < 8; ti++)
                         {
                             ncnn::Mat feat;
-                            cache.load(yi, xi, ti, names[i], feat);
+                            if (!cache.load(yi, xi, ti, names[i], feat))
+                                return SR_PROC_ERR_GENERIC;
 
                             feats[i].push_back(feat);
                         }
@@ -3950,7 +3974,8 @@ int RealCUGAN::process_cpu_se_sync_gap(const ncnn::Mat& inimage, const std::vect
                     else
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         feats[i].push_back(feat);
                     }
@@ -3992,27 +4017,9 @@ int RealCUGAN::process_cpu_se_sync_gap(const ncnn::Mat& inimage, const std::vect
         }
     }
 
-    for (int yi = 0; yi < ytiles; yi++)
+    for (size_t i = 0; i < names.size(); i++)
     {
-        for (int xi = 0; xi < xtiles; xi++)
-        {
-            {
-                for (size_t i = 0; i < names.size(); i++)
-                {
-                    if (tta_mode)
-                    {
-                        for (int ti = 0; ti < 8; ti++)
-                        {
-                            cache.save(yi, xi, ti, names[i], avgfeats[i]);
-                        }
-                    }
-                    else
-                    {
-                        cache.save(yi, xi, 0, names[i], avgfeats[i]);
-                    }
-                }
-            }
-        }
+        cache.save_global(names[i], avgfeats[i]);
     }
 
     return 0;
@@ -4206,7 +4213,8 @@ int RealCUGAN::process_cpu_se_very_rough_stage0(const ncnn::Mat& inimage, const 
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, ti, names[i], feat);
+                        if (!cache.load(yi, xi, ti, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -4267,7 +4275,8 @@ int RealCUGAN::process_cpu_se_very_rough_stage0(const ncnn::Mat& inimage, const 
                     for (size_t i = 0; i < names.size(); i++)
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         ex.input(names[i].c_str(), feat);
                     }
@@ -4316,7 +4325,8 @@ int RealCUGAN::process_cpu_se_very_rough_sync_gap(const ncnn::Mat& inimage, cons
                         for (int ti = 0; ti < 8; ti++)
                         {
                             ncnn::Mat feat;
-                            cache.load(yi, xi, ti, names[i], feat);
+                            if (!cache.load(yi, xi, ti, names[i], feat))
+                                return SR_PROC_ERR_GENERIC;
 
                             feats[i].push_back(feat);
                         }
@@ -4324,7 +4334,8 @@ int RealCUGAN::process_cpu_se_very_rough_sync_gap(const ncnn::Mat& inimage, cons
                     else
                     {
                         ncnn::Mat feat;
-                        cache.load(yi, xi, 0, names[i], feat);
+                        if (!cache.load(yi, xi, 0, names[i], feat))
+                            return SR_PROC_ERR_GENERIC;
 
                         feats[i].push_back(feat);
                     }
@@ -4368,43 +4379,9 @@ int RealCUGAN::process_cpu_se_very_rough_sync_gap(const ncnn::Mat& inimage, cons
         }
     }
 
-    for (int yi = 0; yi + 2 < ytiles; yi += 3)
+    for (size_t i = 0; i < names.size(); i++)
     {
-        for (int xi = 0; xi + 2 < xtiles; xi += 3)
-        {
-            {
-                for (size_t i = 0; i < names.size(); i++)
-                {
-                    if (tta_mode)
-                    {
-                        for (int ti = 0; ti < 8; ti++)
-                        {
-                            cache.save(yi, xi, ti, names[i], avgfeats[i]);
-                            cache.save(yi, xi + 1, ti, names[i], avgfeats[i]);
-                            cache.save(yi, xi + 2, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 1, xi, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 1, xi + 1, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 1, xi + 2, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 2, xi, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 2, xi + 1, ti, names[i], avgfeats[i]);
-                            cache.save(yi + 2, xi + 2, ti, names[i], avgfeats[i]);
-                        }
-                    }
-                    else
-                    {
-                        cache.save(yi, xi, 0, names[i], avgfeats[i]);
-                        cache.save(yi, xi + 1, 0, names[i], avgfeats[i]);
-                        cache.save(yi, xi + 2, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 1, xi, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 1, xi + 1, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 1, xi + 2, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 2, xi, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 2, xi + 1, 0, names[i], avgfeats[i]);
-                        cache.save(yi + 2, xi + 2, 0, names[i], avgfeats[i]);
-                    }
-                }
-            }
-        }
+        cache.save_global(names[i], avgfeats[i]);
     }
 
     return 0;

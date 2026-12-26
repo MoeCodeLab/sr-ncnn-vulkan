@@ -725,6 +725,7 @@ int sr_convert_slices(const unsigned char* data, unsigned int size, const std::v
             result.outHeight = probeRes.height;
             result.bitDepth = probeRes.bitDepth;
             result.modelIndex = -1;
+            result.requestedModelIndex = -1;
             result.isAnimated = probeRes.isAnimated;
             result.callBack = 0;
             result.isSuc = true;

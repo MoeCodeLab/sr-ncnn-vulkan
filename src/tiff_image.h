@@ -737,6 +737,10 @@ static inline bool tiff_save(Task& v)
         uint16_t extra = EXTRASAMPLE_UNASSALPHA;
         TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, static_cast<uint16_t>(1), &extra);
     }
+    if (!v.iccProfile.empty() && v.iccProfile.size() <= static_cast<size_t>(UINT32_MAX))
+    {
+        TIFFSetField(tif, TIFFTAG_ICCPROFILE, static_cast<uint32_t>(v.iccProfile.size()), v.iccProfile.data());
+    }
 
     if (TIFFIsCODECConfigured(COMPRESSION_ADOBE_DEFLATE))
     {

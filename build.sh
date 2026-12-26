@@ -1,3 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 LIB_NAME=sr-vulkan
 TAG_NAME='v3.3.0'
 PACKAGE_PREFIX=${LIB_NAME}-${TAG_NAME}
@@ -15,6 +18,7 @@ command -v nasm >/dev/null 2>&1 || command -v yasm >/dev/null 2>&1 || { echo "Er
 # fi
 # export VULKAN_SDK=`pwd`/1.2.198.1/x86_64
 mkdir -p build && cd build
+rm -f sr_vulkan.so
 
 # Python x86_64
 # if [ ! -n "$PYTHON_BIN" ]; then
@@ -46,10 +50,11 @@ cmake --build . -j
 # cp libsr_vulkan.so sr_vulkan.so
 strip -x sr_vulkan.so
 
-# Package
-cd $oldPath
+# Package into a fresh staging directory (excluding local test results and caches)
+cd "$oldPath"
+rm -rf "$PACKAGENAME"
 mkdir -p "$PACKAGENAME/sr_vulkan"
 cp README.md LICENSE "$PACKAGENAME"
 cp sr_vulkan/*.py sr_vulkan/*.pyi sr_vulkan/py.typed "$PACKAGENAME/sr_vulkan/"
 cp build/sr_vulkan.so "$PACKAGENAME/sr_vulkan/"
-cp -r test "$PACKAGENAME"
+tar --exclude='results' --exclude='sr-tmp' --exclude='__pycache__' --exclude='*.pyc' -cf - test | tar -xf - -C "$PACKAGENAME"

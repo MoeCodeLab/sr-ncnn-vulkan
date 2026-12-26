@@ -21,7 +21,7 @@
 - **多种调用方式**：
   - **同步超分**：`process()` 单图直出、`processRaw()` 原始 RGB/RGBA 像素零编解码直出
   - **异步流水线**：`add()` + `load2()` 多线程并发批量处理
-  - **视频超分**：`upscale_video()` 基于 FFmpeg 原始流双管道同步超分，自动适配 8-bit 与 10-bit SDR/HDR 视频并无损拷贝音轨/字幕
+  - **视频超分**：`upscale_video()` 基于 FFmpeg 原始流双管道同步超分，自动适配 8-bit 与 10-bit SDR/HDR 视频；默认无损拷贝音轨，MKV 等容器直接拷贝字幕流，MP4/MOV/M4V 等容器自动将文本字幕转码为 `mov_text`（位图字幕等不兼容格式会导致 FFmpeg 封装失败，可传 `copy_subtitles=False` 跳过）
   - **免初始化纯 CPU 编解码**：无需 `init()` / `initSet()` 即可使用 `probe()` 探测头信息、`decodeRaw()` 解码裸像素（支持 `bgra` 直出 Qt `QImage`）、`AnimDecoder` 流式逐帧解码动图、`convert()` 格式互转与缩放，以及 `convertSlices()` 无 GIL 图像切片重排
 
 ---

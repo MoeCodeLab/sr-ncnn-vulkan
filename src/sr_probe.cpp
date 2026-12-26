@@ -515,6 +515,10 @@ int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOver
     const size_t len = static_cast<size_t>(size);
     bool matched_sig = false;
 
+    const bool auto_transform = (autoTransformOverride < 0)
+        ? sr_get_global_auto_transform()
+        : (autoTransformOverride != 0);
+
     bool ok = probe_webp(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)
         ok = probe_png_or_apng(bytes, len, result, matched_sig);
@@ -525,7 +529,7 @@ int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOver
     if (!ok && !matched_sig)
         ok = probe_avif(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)
-        ok = probe_heif(bytes, len, result, matched_sig);
+        ok = probe_heif(bytes, len, result, matched_sig, auto_transform);
     if (!ok && !matched_sig)
         ok = probe_tiff(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)
@@ -557,9 +561,6 @@ int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOver
         return 1;
     }
 
-    const bool auto_transform = (autoTransformOverride < 0)
-        ? sr_get_global_auto_transform()
-        : (autoTransformOverride != 0);
     const bool swap_wh = auto_transform && (result.orientation >= 5 && result.orientation <= 8);
     result.width = swap_wh ? result.origHeight : result.origWidth;
     result.height = swap_wh ? result.origWidth : result.origHeight;

@@ -38,7 +38,7 @@ python -B integration/run_tests.py --suite all --jobs 8 --timeout 600
 
 ## codec纯CPU编解码套件
 
-`--suite codec` 在不调用 `init/initSet/stop` 的独立子进程中验证 `sr-vulkan 3.3.0` 的全部纯 CPU 编解码扩展（共 11 项）：无 Vulkan 硬依赖与 `3.3.0` 版本检查、8 格式零像素解码 `probe()` 与 `loopCount` 归一化、`decodeRaw()` 5 种 `pixelFormat`/缩放/动图首帧/防炸弹上限、`convert()` 统一 `errorCode`（`ok`/`invalid_arg`/`unsupported`/`io_error`/`oom`）与 AVIF 8/12-bit/AVIS 编解码、JPEG DCT 降采样与 Display P3→sRGB 广色域转换、`libavif` 官方样本集回归、`AnimDecoder` 全后端与 `reset()`/`setTargetSize()`/`close()` 生命周期、截断 APNG 与并发 `__init__` 健壮性、静态/动态 GIF 编码（含透明度防残影与 `loopCount`）、`convertSlices()` 双轴切片重排与全局甜点/单次 `quality` 覆盖，以及 8 线程并发压测与 GIL 释放心跳检测。
+`--suite codec` 在不调用 `init/initSet/stop` 的独立子进程中验证 `sr-vulkan 3.3.0` 的全部纯 CPU 编解码扩展（共 12 项；请使用与已编译扩展 ABI 匹配的 Python 解释器运行）：无 Vulkan 硬依赖与 `3.3.0` 版本检查、8 格式零像素解码 `probe()` 与 `loopCount` 归一化、`decodeRaw()` 5 种 `pixelFormat`/缩放/动图首帧/防炸弹上限、`convert()` 统一 `errorCode`（`ok`/`invalid_arg`/`unsupported`/`io_error`/`oom`/`internal_error`）与 AVIF 8/12-bit/AVIS 编解码、JPEG DCT 降采样与 Display P3→sRGB 广色域转换、`libavif` 官方样本集回归、`AnimDecoder` 全后端与 `reset()`/`setTargetSize()`/`close()` 生命周期、截断 APNG 与并发 `__init__` 健壮性、静态/动态 GIF 编码（含透明度防残影与 `loopCount`）、`convertSlices()` 双轴切片重排与全局甜点/单次 `quality` 覆盖、扩展格式读写与只读守卫（`codec_extended_formats`：TIFF/JP2/J2K/ICO/TGA/CUR/PNM/PSD/HEIF），以及 8 线程并发压测与 GIL 释放心跳检测。
 
 ## convert格式互转
 

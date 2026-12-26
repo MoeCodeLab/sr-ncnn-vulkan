@@ -276,6 +276,44 @@ sr_py_get_model_cache_size(PyObject* self, PyObject* args)
 }
 
 static PyObject*
+sr_py_set_queue_limits(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    (void)self;
+    int maxTasks = 0;
+    long long maxBytes = 0;
+    char* kwarg_names[] = { (char*)"maxTasks", (char*)"maxBytes", NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|iL", kwarg_names, &maxTasks, &maxBytes))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        return PyLong_FromLong(-1);
+    }
+    if (maxTasks < 0 || maxBytes < 0)
+    {
+        sr_set_error("queue limits must be >= 0");
+        return PyLong_FromLong(-1);
+    }
+    int sts = sr_set_queue_limits(maxTasks, static_cast<uint64_t>(maxBytes));
+    return PyLong_FromLong(sts);
+}
+
+static PyObject*
+sr_py_get_queue_limits(PyObject* self, PyObject* args)
+{
+    (void)self;
+    (void)args;
+    SrQueueLimits limits;
+    sr_get_queue_limits(limits);
+    return Py_BuildValue(
+        "{s:i,s:K,s:i,s:K}",
+        "maxTasks", limits.maxTasks,
+        "maxBytes", static_cast<unsigned long long>(limits.maxBytes),
+        "inflightTasks", limits.inflightTasks,
+        "inflightBytes", static_cast<unsigned long long>(limits.inflightBytes)
+    );
+}
+
+static PyObject*
 sr_py_clear(PyObject* self, PyObject* args)
 {
     (void)self;
@@ -737,7 +775,7 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
     if (include_channels)
     {
         dict = Py_BuildValue(
-            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s,s:s}",
+            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s,s:s}",
             "data", (char*)result.out, (Py_ssize_t)result.outSize,
             "format", result.format.c_str(),
             "inFormat", result.inFormat.c_str(),
@@ -748,6 +786,7 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
             "bitDepth", result.bitDepth,
             "channels", result.channels,
             "modelIndex", result.modelIndex,
+            "requestedModelIndex", result.requestedModelIndex,
             "isAnimated", result.isAnimated ? Py_True : Py_False,
             "backId", result.callBack,
             "tick", result.tick,
@@ -761,7 +800,7 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
     else
     {
         dict = Py_BuildValue(
-            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s,s:s}",
+            "{s:y#,s:s,s:s,s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:O,s:i,s:d,s:d,s:d,s:d,s:s,s:s}",
             "data", (char*)result.out, (Py_ssize_t)result.outSize,
             "format", result.format.c_str(),
             "inFormat", result.inFormat.c_str(),
@@ -771,6 +810,7 @@ sr_build_task_result_dict(const SrTaskResult& result, bool include_channels)
             "outHeight", result.outHeight,
             "bitDepth", result.bitDepth,
             "modelIndex", result.modelIndex,
+            "requestedModelIndex", result.requestedModelIndex,
             "isAnimated", result.isAnimated ? Py_True : Py_False,
             "backId", result.callBack,
             "tick", result.tick,
@@ -1249,7 +1289,9 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
     }
     else
     {
-        PyObject* seq = PySequence_Fast(slicesObj, "slices must be an int or sequence of ints");
+        // PySequence_Tuple produces an immutable tuple snapshot (thread-safe on free-threaded CPython
+        // even when slicesObj is a shared mutable list).
+        PyObject* seq = PySequence_Tuple(slicesObj);
         if (!seq)
         {
             PyBuffer_Release(&view);
@@ -1257,15 +1299,14 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
             sr_set_error("invalid slices");
             Py_RETURN_NONE;
         }
-        const Py_ssize_t len = PySequence_Fast_GET_SIZE(seq);
-        if (len <= 0 || static_cast<uint64_t>(len) > SR_MAX_DECODE_DIM)
+        const Py_ssize_t len = PyTuple_GET_SIZE(seq);
+        if (len < 0 || static_cast<uint64_t>(len) > SR_MAX_DECODE_DIM)
         {
             Py_DECREF(seq);
             PyBuffer_Release(&view);
             sr_set_error("invalid slices");
             Py_RETURN_NONE;
         }
-        PyObject** items = PySequence_Fast_ITEMS(seq);
 #if SR_HAS_EXCEPTIONS
         try
         {
@@ -1283,7 +1324,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
 #endif
         for (Py_ssize_t i = 0; i < len; ++i)
         {
-            PyObject* item = items[i];
+            PyObject* item = PyTuple_GET_ITEM(seq, i);
             if (PyBool_Check(item) || !PyLong_Check(item))
             {
                 Py_DECREF(seq);

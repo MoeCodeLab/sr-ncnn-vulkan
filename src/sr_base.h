@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 // ncnn
 #include "net.h"
@@ -155,6 +157,150 @@ static inline void sr_to_pixels_16(const ncnn::Mat& m, uint16_t* dst, int channe
 static inline void sr_to_pixels_16(const ncnn::Mat& m, uint16_t* dst, int channels, float rgb_bias, float alpha_bias)
 {
     sr_to_pixels_16(m, dst, channels, static_cast<size_t>(m.w) * static_cast<size_t>(channels), rgb_bias, alpha_bias);
+}
+
+static inline void sr_cubic_weights(float fx, float* coeffs)
+{
+    const float A = -0.75f;
+    const float fx0 = fx + 1.f;
+    const float fx1 = fx;
+    const float fx2 = 1.f - fx;
+    coeffs[0] = A * fx0 * fx0 * fx0 - 5.f * A * fx0 * fx0 + 8.f * A * fx0 - 4.f * A;
+    coeffs[1] = (A + 2.f) * fx1 * fx1 * fx1 - (A + 3.f) * fx1 * fx1 + 1.f;
+    coeffs[2] = (A + 2.f) * fx2 * fx2 * fx2 - (A + 3.f) * fx2 * fx2 + 1.f;
+    coeffs[3] = 1.f - coeffs[0] - coeffs[1] - coeffs[2];
+}
+
+// Seamless full-frame bicubic Alpha upscaling (matches ncnn Interp resize_type=3, align_corner=0).
+// Operates in O(outw) scratch memory directly on interleaved RGBA8/RGBA16 buffers so Alpha is
+// 100% invariant to tileSize across CPU/GPU, Normal/TTA, and all four SR engines.
+static inline void sr_upscale_alpha_seamless(const ncnn::Mat& inimage, ncnn::Mat& outimage, int scale)
+{
+    if (inimage.empty() || outimage.empty() || !inimage.data || !outimage.data)
+        return;
+    if (inimage.elempack != 4 || outimage.elempack != 4 || scale <= 1)
+        return;
+    const int w = inimage.w;
+    const int h = inimage.h;
+    const int outw = outimage.w;
+    const int outh = outimage.h;
+    if (w <= 0 || h <= 0 || outw != w * scale || outh != h * scale)
+        return;
+
+    const bool is16 = sr_is_16bit_mat(inimage);
+    if (is16 != sr_is_16bit_mat(outimage))
+        return;
+
+    const double invScaleX = static_cast<double>(w) / static_cast<double>(outw);
+    const double invScaleY = static_cast<double>(h) / static_cast<double>(outh);
+
+    std::vector<int> xidx(static_cast<size_t>(outw) * 4u);
+    std::vector<float> xw(static_cast<size_t>(outw) * 4u);
+    for (int dx = 0; dx < outw; ++dx)
+    {
+        const float fxAll = static_cast<float>((dx + 0.5) * invScaleX - 0.5);
+        const int sx = static_cast<int>(std::floor(fxAll));
+        const float fx = fxAll - static_cast<float>(sx);
+        sr_cubic_weights(fx, &xw[static_cast<size_t>(dx) * 4u]);
+        for (int k = 0; k < 4; ++k)
+        {
+            int ix = sx + k - 1;
+            if (ix < 0) ix = 0;
+            else if (ix >= w) ix = w - 1;
+            xidx[static_cast<size_t>(dx) * 4u + static_cast<size_t>(k)] = ix;
+        }
+    }
+
+    if (is16)
+    {
+        const uint16_t* src = static_cast<const uint16_t*>(inimage.data);
+        uint16_t* dst = static_cast<uint16_t*>(outimage.data);
+        const size_t srcStride = static_cast<size_t>(w) * 4u;
+        const size_t dstStride = static_cast<size_t>(outw) * 4u;
+
+        #pragma omp parallel for schedule(static) if(outh >= 64)
+        for (int dy = 0; dy < outh; ++dy)
+        {
+            const float fyAll = static_cast<float>((dy + 0.5) * invScaleY - 0.5);
+            const int sy = static_cast<int>(std::floor(fyAll));
+            const float fy = fyAll - static_cast<float>(sy);
+            float wy[4];
+            sr_cubic_weights(fy, wy);
+            const uint16_t* rows[4];
+            for (int k = 0; k < 4; ++k)
+            {
+                int iy = sy + k - 1;
+                if (iy < 0) iy = 0;
+                else if (iy >= h) iy = h - 1;
+                rows[k] = src + static_cast<size_t>(iy) * srcStride;
+            }
+            uint16_t* outRow = dst + static_cast<size_t>(dy) * dstStride;
+            for (int dx = 0; dx < outw; ++dx)
+            {
+                const int* ix = &xidx[static_cast<size_t>(dx) * 4u];
+                const float* wx = &xw[static_cast<size_t>(dx) * 4u];
+                float acc = 0.f;
+                for (int ky = 0; ky < 4; ++ky)
+                {
+                    const uint16_t* r = rows[ky];
+                    const float hval =
+                        static_cast<float>(r[static_cast<size_t>(ix[0]) * 4u + 3u]) * wx[0] +
+                        static_cast<float>(r[static_cast<size_t>(ix[1]) * 4u + 3u]) * wx[1] +
+                        static_cast<float>(r[static_cast<size_t>(ix[2]) * 4u + 3u]) * wx[2] +
+                        static_cast<float>(r[static_cast<size_t>(ix[3]) * 4u + 3u]) * wx[3];
+                    acc += hval * wy[ky];
+                }
+                if (!(acc > 0.f)) acc = 0.f;
+                else if (acc > 65535.f) acc = 65535.f;
+                outRow[static_cast<size_t>(dx) * 4u + 3u] = static_cast<uint16_t>(acc + 0.5f);
+            }
+        }
+    }
+    else
+    {
+        const unsigned char* src = static_cast<const unsigned char*>(inimage.data);
+        unsigned char* dst = static_cast<unsigned char*>(outimage.data);
+        const size_t srcStride = static_cast<size_t>(w) * 4u;
+        const size_t dstStride = static_cast<size_t>(outw) * 4u;
+
+        #pragma omp parallel for schedule(static) if(outh >= 64)
+        for (int dy = 0; dy < outh; ++dy)
+        {
+            const float fyAll = static_cast<float>((dy + 0.5) * invScaleY - 0.5);
+            const int sy = static_cast<int>(std::floor(fyAll));
+            const float fy = fyAll - static_cast<float>(sy);
+            float wy[4];
+            sr_cubic_weights(fy, wy);
+            const unsigned char* rows[4];
+            for (int k = 0; k < 4; ++k)
+            {
+                int iy = sy + k - 1;
+                if (iy < 0) iy = 0;
+                else if (iy >= h) iy = h - 1;
+                rows[k] = src + static_cast<size_t>(iy) * srcStride;
+            }
+            unsigned char* outRow = dst + static_cast<size_t>(dy) * dstStride;
+            for (int dx = 0; dx < outw; ++dx)
+            {
+                const int* ix = &xidx[static_cast<size_t>(dx) * 4u];
+                const float* wx = &xw[static_cast<size_t>(dx) * 4u];
+                float acc = 0.f;
+                for (int ky = 0; ky < 4; ++ky)
+                {
+                    const unsigned char* r = rows[ky];
+                    const float hval =
+                        static_cast<float>(r[static_cast<size_t>(ix[0]) * 4u + 3u]) * wx[0] +
+                        static_cast<float>(r[static_cast<size_t>(ix[1]) * 4u + 3u]) * wx[1] +
+                        static_cast<float>(r[static_cast<size_t>(ix[2]) * 4u + 3u]) * wx[2] +
+                        static_cast<float>(r[static_cast<size_t>(ix[3]) * 4u + 3u]) * wx[3];
+                    acc += hval * wy[ky];
+                }
+                if (!(acc > 0.f)) acc = 0.f;
+                else if (acc > 255.f) acc = 255.f;
+                outRow[static_cast<size_t>(dx) * 4u + 3u] = static_cast<unsigned char>(acc + 0.5f);
+            }
+        }
+    }
 }
 
 enum class SrEngine

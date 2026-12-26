@@ -21,7 +21,7 @@ A cross-platform Python C extension for image/video super-resolution and multi-f
 - **Flexible Execution Modes**:
   - **Synchronous SR**: `process()` for single-image calls; `processRaw()` for zero-codec raw RGB/RGBA pixel buffers
   - **Asynchronous Pipeline**: `add()` + `load2()` multi-threaded queues for high-throughput batch workloads
-  - **Video Super-Resolution**: `upscale_video()` via dual FFmpeg raw pipes, supporting 8-bit and 10-bit SDR/HDR video with lossless audio/subtitle stream copy
+  - **Video Super-Resolution**: `upscale_video()` via dual FFmpeg raw pipes, supporting 8-bit and 10-bit SDR/HDR video; losslessly stream-copies audio, stream-copies subtitles for containers like MKV, and transcodes text subtitles to `mov_text` for MP4/MOV/M4V outputs (incompatible bitmap subtitles such as PGS/VobSub will fail muxing unless `copy_subtitles=False`)
   - **Standalone Pure-CPU Codec**: Without calling `init()` / `initSet()`, use `probe()` for header inspection, `decodeRaw()` for raw pixels (including `bgra` for Qt `QImage`), `AnimDecoder` for streaming frame-by-frame animation playback, `convert()` for format conversion & resizing, and `convertSlices()` for GIL-free image slice rearrangement
 
 ---

@@ -214,6 +214,25 @@ static inline bool sr_check_decode_dims(uint64_t w, uint64_t h, std::string& err
     return true;
 }
 
+struct SrQueueLimits
+{
+    int maxTasks = 0;
+    uint64_t maxBytes = 0;
+    int inflightTasks = 0;
+    uint64_t inflightBytes = 0;
+};
+
+struct SrQueueReservation
+{
+    size_t bytes = 0;
+    bool active = false;
+    explicit SrQueueReservation(size_t b);
+    ~SrQueueReservation();
+    void update_bytes(size_t newBytes);
+    SrQueueReservation(const SrQueueReservation&) = delete;
+    SrQueueReservation& operator=(const SrQueueReservation&) = delete;
+};
+
 class Task
 {
 public:
@@ -230,6 +249,8 @@ public:
 
     int callBack = 0;
     int modelIndex = 0;
+    int requestedModelIndex = 0;
+    bool hasRequestedModelIndex = false;
     int inWidth = 0;
     int inHeight = 0;
     int outWidth = 0;
@@ -269,6 +290,7 @@ public:
     void* out = 0;
     int outSize = 0;
     int allOutSize = 0;
+    std::shared_ptr<SrQueueReservation> reservation;
 
     void update_decode_ms(struct timespec& start) {
         struct timespec end;
@@ -327,6 +349,7 @@ public:
         this->clear_in_image();
         this->clear_out_image();
         this->iccProfile.clear();
+        this->reservation.reset();
     }
 };
 
@@ -339,91 +362,69 @@ public:
 
     void put(const Task& v)
     {
-        lock.lock();
+        {
+            ScopedLock guard(lock);
+            tasks.push(v);
+        }
+        condition.signal();
+    }
 
-        tasks.push(v);
-
-        lock.unlock();
-
+    void put(Task&& v)
+    {
+        {
+            ScopedLock guard(lock);
+            tasks.push(std::move(v));
+        }
         condition.signal();
     }
 
     // Returns 1 if a task was popped, 0 if non-blocking and empty, -1 if stopped.
     int get(Task& v, int timeout = 0)
     {
-        lock.lock();
-        if (timeout == 0)
+        bool signalAfter = false;
         {
-            while (tasks.size() == 0 && !IsExitFlag)
+            ScopedLock guard(lock);
+            if (timeout == 0)
             {
-                condition.wait(lock); 
+                while (tasks.size() == 0 && !IsExitFlag && !fatalError)
+                {
+                    condition.wait(lock);
+                }
+            }
+            else
+            {
+                if (IsExitFlag || fatalError)
+                {
+                    return -1;
+                }
+                if (tasks.size() == 0)
+                {
+                    signalAfter = true;
+                }
+            }
+            if (!signalAfter)
+            {
+                if (IsExitFlag || (tasks.size() == 0 && fatalError))
+                {
+                    return -1;
+                }
+                v = std::move(tasks.front());
+                tasks.pop();
             }
         }
-        else {
-            if (IsExitFlag)
-            {
-                lock.unlock();
-                return -1;
-            }
-            if (tasks.size() == 0)
-            {
-                lock.unlock();
-                condition.signal();
-                return 0;
-            }
-        }
-        if(IsExitFlag)
-        {
-            lock.unlock();
-            return -1;
-        }
-
-        v = tasks.front();
-        tasks.pop();
-        lock.unlock();
         condition.signal();
-        return 1;
+        return signalAfter ? 0 : 1;
     }
 
     void clear()
     {
-        lock.lock();
-
-        while (!tasks.empty())
         {
-
-            Task v = tasks.front();
-            tasks.pop();
-            if (v.fileDate) free(v.fileDate);
-            v.fileDate = NULL;
-            if (v.out) free(v.out);
-            v.out = NULL;
-            v.clear_in_image();
-            v.clear_out_image();
-        }
-
-        lock.unlock();
-
-        condition.signal();
-    }
-
-    void remove(std::set<int>& taskIds)
-    {
-        lock.lock();
-        std::set<int>::iterator ite1 = taskIds.begin();
-        std::set<int>::iterator ite2 = taskIds.end();
-        std::queue<Task> newData;
-        while (!tasks.empty())
-        {
-            Task v = tasks.front();
-            tasks.pop();
-            ite1 = taskIds.find(v.callBack);
-            if (ite1 == ite2)
+            ScopedLock guard(lock);
+            fatalError = false;
+            while (!tasks.empty())
             {
-                newData.push(v);
-            }
-            else
-            {
+                Task v = std::move(tasks.front());
+                tasks.pop();
                 if (v.fileDate) free(v.fileDate);
                 v.fileDate = NULL;
                 if (v.out) free(v.out);
@@ -432,21 +433,78 @@ public:
                 v.clear_out_image();
             }
         }
-        tasks = newData;
-        lock.unlock();
         condition.signal();
     }
-    
-    void broadcast() {
-        lock.lock();
+
+    void remove(std::set<int>& taskIds)
+    {
+        {
+            ScopedLock guard(lock);
+            std::set<int>::iterator ite2 = taskIds.end();
+            std::queue<Task> newData;
+            while (!tasks.empty())
+            {
+                Task v = std::move(tasks.front());
+                tasks.pop();
+                std::set<int>::iterator ite1 = taskIds.find(v.callBack);
+                if (ite1 == ite2)
+                {
+                    newData.push(std::move(v));
+                }
+                else
+                {
+                    if (v.fileDate) free(v.fileDate);
+                    v.fileDate = NULL;
+                    if (v.out) free(v.out);
+                    v.out = NULL;
+                    v.clear_in_image();
+                    v.clear_out_image();
+                }
+            }
+            tasks.swap(newData);
+        }
+        condition.signal();
+    }
+
+    void broadcast()
+    {
+        ScopedLock guard(lock);
         condition.broadcast();
-        lock.unlock();
+    }
+
+    void fail_and_broadcast()
+    {
+        ScopedLock guard(lock);
+        fatalError = true;
+        condition.broadcast();
+    }
+
+    void reset_fatal()
+    {
+        ScopedLock guard(lock);
+        fatalError = false;
+    }
+
+    bool has_fatal_error()
+    {
+        ScopedLock guard(lock);
+        return fatalError;
     }
 
 private:
+    struct ScopedLock
+    {
+        ncnn::Mutex& m;
+        explicit ScopedLock(ncnn::Mutex& mutex) : m(mutex) { m.lock(); }
+        ~ScopedLock() { m.unlock(); }
+        ScopedLock(const ScopedLock&) = delete;
+        ScopedLock& operator=(const ScopedLock&) = delete;
+    };
+
     ncnn::Mutex lock;
     ncnn::ConditionVariable condition;
     std::queue<Task> tasks;
+    bool fatalError = false;
 };
 
 
@@ -473,6 +531,7 @@ struct SrTaskResult
     int bitDepth = 0;
     int channels = 0;
     int modelIndex = 0;
+    int requestedModelIndex = 0;
     bool isAnimated = false;
     int callBack = 0;
     double tick = 0;
@@ -557,6 +616,8 @@ int sr_set_auto_transform(bool);
 int sr_set_realcugan_syncgap(int);
 int sr_set_model_cache_size(int);
 int sr_get_model_cache_size();
+int sr_set_queue_limits(int maxTasks, uint64_t maxBytes);
+void sr_get_queue_limits(SrQueueLimits& out);
 int sr_printf(void* p, const char* fmt, ...);
 int sr_printf(void* p, const wchar_t* fmt, ...);
 int sr_remove_wait(std::set<int>&);

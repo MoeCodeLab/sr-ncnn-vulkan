@@ -1,7 +1,9 @@
 """One-call file-to-file image super-resolution helper powered by ``sr_vulkan.process``."""
 
+import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Optional, Union
 
 if sys.version_info >= (3, 8):
@@ -48,10 +50,61 @@ _EXT_TO_FORMAT = {
 }
 
 
+_READ_ONLY_EXTENSIONS = frozenset({
+    ".heic",
+    ".heif",
+    ".cur",
+    ".pnm",
+    ".pbm",
+    ".pgm",
+    ".ppm",
+    ".psd",
+})
+
+
 def _infer_format(output_path: Path, explicit_format: Optional[str]) -> str:
     if explicit_format is not None:
         return explicit_format
-    return _EXT_TO_FORMAT.get(output_path.suffix.lower(), "")
+    suffix = output_path.suffix.lower()
+    if not suffix:
+        return ""
+    fmt = _EXT_TO_FORMAT.get(suffix)
+    if fmt is not None:
+        return fmt
+    if suffix in _READ_ONLY_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported output image format for read-only extension '{output_path.suffix}'; "
+            "use a writable output extension or pass format=... explicitly."
+        )
+    raise ValueError(
+        f"Unsupported output image extension '{output_path.suffix}'; "
+        "use a supported output extension or pass format=... explicitly."
+    )
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    parent = target.parent if target.parent and str(target.parent) not in ("", ".") else Path(".")
+    if parent != Path("."):
+        parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(parent),
+            prefix=f".{target.stem}.",
+            suffix=f".tmp{target.suffix}",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+        os.replace(str(tmp_path), str(target))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 _SOFTWARE_GPU_MARKERS = ("LLVM", "MICROSOFT BASIC RENDER DRIVER", "SWIFTSHADER")
@@ -85,7 +138,9 @@ def _ensure_initialized(
 ) -> None:
     status = sr_mod.init()
     if model_path is not None:
-        sr_mod.setModelPath(str(model_path))
+        path_rc = sr_mod.setModelPath(str(model_path))
+        if path_rc != 0:
+            raise RuntimeError(f"sr_vulkan setModelPath failed: {sr_mod.getLastError()}")
 
     gpu_infos = sr_mod.getGpuInfo()
     if gpu_id is None:
@@ -135,7 +190,12 @@ def upscale_image(
         width: Optional exact target output width in pixels (must be paired with ``height``).
         height: Optional exact target output height in pixels (must be paired with ``width``).
         format: Optional explicit export format (``"jpg"``, ``"jpeg"``, ``"png"``, ``"bmp"``,
-            ``"webp"``, ``"apng"``, ``"jxl"``, ``"avif"``, ``"gif"``, or ``""``). Defaults to inferring from ``output_path``.
+            ``"webp"``, ``"apng"``, ``"jxl"``, ``"avif"``, ``"gif"``, ``"tiff"``, ``"tif"``,
+            ``"jp2"``, ``"j2k"``, ``"ico"``, ``"tga"``, or ``""`` to preserve input format).
+            When omitted (``None``), inferred from ``output_path``'s extension (no extension
+            preserves the input format; unknown or read-only extensions such as ``.heic``
+            raise ``ValueError`` before processing). An explicit ``format`` takes precedence
+            over the extension.
         tile_size: Optional SR tile size (0 = auto).
         quality: Optional per-call output quality (1..100 for jpg/webp/avif/jxl/gif;
             None uses global/default quality settings).
@@ -155,23 +215,26 @@ def upscale_image(
     if quality is not None and (isinstance(quality, bool) or not isinstance(quality, int) or not (1 <= quality <= 100)):
         raise ValueError("quality must be an int in range 1..100")
 
-    if sr_module is None:
-        from . import sr_vulkan as sr_module
-
     in_file = Path(input_path)
     out_file = Path(output_path)
+    out_fmt = _infer_format(out_file, format)
     if not in_file.is_file():
         raise FileNotFoundError(f"Input image not found: {in_file}")
+
+    if sr_module is None:
+        from . import _require_native_module
+        sr_module = _require_native_module()
 
     if auto_init:
         _ensure_initialized(sr_module, model_path=model_path, gpu_id=gpu_id, cpu_num=cpu_num)
     elif model_path is not None:
-        sr_module.setModelPath(str(model_path))
+        path_rc = sr_module.setModelPath(str(model_path))
+        if path_rc != 0:
+            raise RuntimeError(f"sr_vulkan setModelPath failed: {sr_module.getLastError()}")
 
     if model_index is None:
         model_index = getattr(sr_module, "MODEL_WAIFU2X_CUNET_UP2X_DENOISE3X")
 
-    out_fmt = _infer_format(out_file, format)
     data = in_file.read_bytes()
 
     extra_kwargs = {"quality": int(quality)} if quality is not None else {}
@@ -200,9 +263,7 @@ def upscale_image(
         err = (res.get("error") if isinstance(res, dict) else "") or sr_module.getLastError()
         raise RuntimeError(f"upscale_image failed: {err}")
 
-    if out_file.parent and str(out_file.parent) not in ("", "."):
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_bytes(res["data"])
+    _atomic_write_bytes(out_file, res["data"])
 
     return ImageUpscaleResult(
         outputPath=str(out_file),
