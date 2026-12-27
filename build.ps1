@@ -43,7 +43,7 @@ if(! $Env:PYTHON_BIN)
 $PYTHON_DIR=$Env:PYTHON_BIN.Replace("python.exe", "")
 $V=(&$Env:PYTHON_BIN -c "import sys;print(f'{sys.version_info.major}{sys.version_info.minor}')" 2>&1)
 
-$PYTHON_LIBRARIES="$($PYTHON_DIR + '\libs\python3.lib;' + $PYTHON_DIR + "\libs\python" + $V + ".lib")"
+$PYTHON_LIBRARIES="$($PYTHON_DIR + '\libs\python3.lib')"
 $PYTHON_INCLUDE_DIRS="$($PYTHON_DIR + '\include')"
 
 echo $PYTHON_DIR
@@ -62,6 +62,7 @@ cmake `
       -DNCNN_VULKAN=ON `
       -DNCNN_BUILD_TOOLS=OFF `
       -DNCNN_BUILD_EXAMPLES=OFF `
+      -DSR_USE_LIMITED_API=ON `
       -DUSE_FIND_PYTHON=OFF `
       -DPython3_INCLUDE_DIRS="$PYTHON_INCLUDE_DIRS" `
       -DPYTHON_LIBRARY="$PYTHON_LIBRARIES" `
@@ -115,5 +116,31 @@ Get-ChildItem -Path $testRoot -Recurse -File | ForEach-Object {
         New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
     }
     Copy-Item -Force -Path $_.FullName -Destination $targetFile
+}
+
+# Directly build a cp38-abi3 wheel into dist/ via setup2.py (set BUILD_WHEEL=OFF to skip)
+$buildWheel = if ($Env:BUILD_WHEEL) { $Env:BUILD_WHEEL } else { "ON" }
+$platName = if ($Env:PLAT_NAME) { $Env:PLAT_NAME } else { "win_amd64" }
+if ($buildWheel -ne "OFF") {
+    $savedDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sr_vulkan_pkg_" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $savedDir | Out-Null
+    $pkgPyd = Join-Path $oldPath "sr_vulkan\sr_vulkan.pyd"
+    $pkgSo  = Join-Path $oldPath "sr_vulkan\sr_vulkan.so"
+    try {
+        if (Test-Path $pkgPyd) { Move-Item -Force $pkgPyd (Join-Path $savedDir "sr_vulkan.pyd") }
+        if (Test-Path $pkgSo)  { Move-Item -Force $pkgSo  (Join-Path $savedDir "sr_vulkan.so") }
+        Copy-Item -Force (Join-Path $oldPath "build_win\Release\sr_vulkan.pyd") $pkgPyd
+        Write-Host "Packaging cp38-abi3 wheel (plat-name=$platName)..."
+        & $Env:PYTHON_BIN -B setup2.py bdist_wheel --plat-name="$platName"
+        if ($LASTEXITCODE -ne 0) {
+            throw "setup2.py bdist_wheel failed with exit code $LASTEXITCODE"
+        }
+        Get-ChildItem (Join-Path $oldPath "dist\*$platName*.whl") | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $pkgPyd
+        if (Test-Path (Join-Path $savedDir "sr_vulkan.pyd")) { Move-Item -Force (Join-Path $savedDir "sr_vulkan.pyd") $pkgPyd }
+        if (Test-Path (Join-Path $savedDir "sr_vulkan.so"))  { Move-Item -Force (Join-Path $savedDir "sr_vulkan.so")  $pkgSo }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $savedDir
+    }
 }
 

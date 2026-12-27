@@ -538,7 +538,8 @@ pip install wheel
 python setup.py bdist_wheel
 ```
 
-Platform helper scripts are also provided:
+Platform helper scripts are also provided (all default to building and packaging a `cp38-abi3` wheel into `dist/`):
 - Windows: `build.ps1`
-- Linux: `build.sh`
-- macOS: `build_mac.sh`
+- Linux (`x86_64` / `aarch64`, defaults to `clang`/`clang++`): `build_linux.sh`
+- macOS (Universal2): `build_mac.sh`
+- Android (`arm64-v8a`, etc.): `build_android.ps1` (Windows host) / `build_android.sh` (Linux / WSL / macOS host)

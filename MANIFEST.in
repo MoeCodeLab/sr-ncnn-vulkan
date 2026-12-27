@@ -1,6 +1,6 @@
 
 # Include project metadata and build scripts
-include *.md LICENSE pyproject.toml build.ps1 build.sh build_mac.sh
+include *.md LICENSE pyproject.toml build.ps1 build_linux.sh build_mac.sh build_android.ps1 build_android.sh
 
 # Package Python sources, typing stubs, and marker (precompiled binaries are packaged via setup2.py)
 recursive-include sr_vulkan *.py *.pyi

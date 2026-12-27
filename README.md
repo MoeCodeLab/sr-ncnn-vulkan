@@ -538,7 +538,8 @@ pip install wheel
 python setup.py bdist_wheel
 ```
 
-仓库同时提供各平台辅助编译脚本：
+仓库同时提供各平台辅助编译脚本（均默认编译并直接打包 `cp38-abi3` wheel 至 `dist/`）：
 - Windows：`build.ps1`
-- Linux：`build.sh`
-- macOS：`build_mac.sh`
+- Linux（`x86_64` / `aarch64`，默认 `clang`/`clang++`）：`build_linux.sh`
+- macOS（Universal2）：`build_mac.sh`
+- Android（`arm64-v8a` 等）：`build_android.ps1`（Windows 宿主机）/ `build_android.sh`（Linux / WSL / macOS 宿主机）

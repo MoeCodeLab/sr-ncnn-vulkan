@@ -33,7 +33,17 @@
 #include "realesrgan.h"
 #include "realsr.h"
 #include <time.h>
-#include <sys/timeb.h>
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 29)
+#ifndef TIME_UTC
+#define TIME_UTC 1
+#endif
+static inline int timespec_get(struct timespec* ts, int base)
+{
+    if (base == TIME_UTC && clock_gettime(CLOCK_REALTIME, ts) == 0)
+        return base;
+    return 0;
+}
+#endif
 #include <sys/stat.h>
 #include <atomic>
 #include <thread>

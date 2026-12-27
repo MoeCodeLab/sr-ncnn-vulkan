@@ -1,4 +1,4 @@
-import setuptools, sys, os
+import setuptools, sys, os, shutil
 from setuptools import Extension
 from setuptools.command.build_ext import build_ext
 import platform
@@ -22,8 +22,8 @@ Plat = sys.platform
 print(Plat)
 
 class CMakeExtension(Extension):
-    def __init__(self, name):
-        super().__init__(name, sources=[])
+    def __init__(self, name, py_limited_api=True):
+        super().__init__(name, sources=[], py_limited_api=py_limited_api)
         
         
 class BuildExt(build_ext):
@@ -79,10 +79,19 @@ class BuildExt(build_ext):
                 "-DVulkan_INCLUDE_DIR={}".format(os.path.abspath("VulkanSDK/Include")),
             ]
         else:
+            machine = platform.machine().lower()
+            if machine in ("aarch64", "arm64"):
+                vulkan_lib = os.path.abspath("VulkanSDK/linux/libvulkan.aarch64.so")
+            else:
+                vulkan_lib = os.path.abspath("VulkanSDK/linux/libvulkan.so")
+            if not os.environ.get("CC") and not os.environ.get("CXX"):
+                if shutil.which("clang") and shutil.which("clang++"):
+                    cmake_args += [
+                        "-DCMAKE_C_COMPILER=clang",
+                        "-DCMAKE_CXX_COMPILER=clang++",
+                    ]
             cmake_args += [
-                "-DCMAKE_C_COMPILER=clang",
-                "-DCMAKE_CXX_COMPILER=clang++",
-                "-DVulkan_LIBRARY={}".format(os.path.abspath("VulkanSDK/linux/libvulkan.so")),
+                "-DVulkan_LIBRARY={}".format(vulkan_lib),
                 "-DVulkan_INCLUDE_DIR={}".format(os.path.abspath("VulkanSDK/Include")),
             ]
             
@@ -133,6 +142,7 @@ setuptools.setup(
     },
     cmdclass={"build_ext": BuildExt},
     ext_modules=[extModule],
+    options={"bdist_wheel": {"py_limited_api": "cp38"}},
 )
 
 # python setup.py sdist

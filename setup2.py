@@ -1,4 +1,26 @@
-import setuptools, sys, os
+import setuptools, sys, os, shutil, glob
+from setuptools.dist import Distribution
+try:
+    from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
+except ImportError:
+    from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+
+
+class BinaryDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
+
+
+class Abi3BdistWheel(_bdist_wheel):
+    def run(self):
+        # Clear stale build/lib* staging dirs so binaries from another platform never leak in.
+        for stale in glob.glob(os.path.join("build", "lib*")):
+            shutil.rmtree(stale, ignore_errors=True)
+        super().run()
+
+    def get_tag(self):
+        _, _, plat_name = super().get_tag()
+        return "cp38", "abi3", plat_name
 
 this_directory = os.path.abspath(os.path.dirname(__file__))
 readme_path = os.path.join(this_directory, "README.md")
@@ -49,8 +71,11 @@ setuptools.setup(
     package_data={
         "sr_vulkan": ["*.pyd", "*.so", "*.pyi", "py.typed", "*.bin", "*.param"],
     },
+    distclass=BinaryDistribution,
+    cmdclass={"bdist_wheel": Abi3BdistWheel},
 )
-# NOTE: sr_vulkan does not use Py_LIMITED_API (abi3); package one wheel per CPython minor version:
-# python setup2.py bdist_wheel --plat-name=win-amd64 --python-tag=cp311 --abi-tag=cp311
-# python3 setup2.py bdist_wheel --plat-name=manylinux_2_31_aarch64 --python-tag=cp311 --abi-tag=cp311
-# python3 setup2.py bdist_wheel --plat-name=macosx_10_9_universal2 --python-tag=cp311 --abi-tag=cp311
+# NOTE: sr_vulkan builds with Py_LIMITED_API=0x03080000 (cp38-abi3) by default, so one wheel works on Python 3.8+:
+# python setup2.py bdist_wheel --plat-name=win_amd64
+# python3 setup2.py bdist_wheel --plat-name=manylinux_2_35_aarch64
+# python3 setup2.py bdist_wheel --plat-name=android_24_arm64_v8a
+# python3 setup2.py bdist_wheel --plat-name=macosx_10_9_universal2

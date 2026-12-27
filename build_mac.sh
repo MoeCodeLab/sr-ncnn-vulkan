@@ -1,8 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build sr_vulkan Universal2 (x86_64 + arm64) for macOS with CPython Stable ABI
+# (cp38-abi3) and automatically package a wheel into dist/.
+#
+# Optional environment variables:
+#   PYTHON_BIN=python3               (Python executable used for packaging wheel)
+#   SR_USE_LIMITED_API=ON|OFF        (defaults to ON -> cp38-abi3)
+#   SR_ENABLE_AVIF_ENCODE=ON|OFF     (defaults to ON)
+#   BUILD_WHEEL=ON|OFF               (defaults to ON -> builds dist/sr_vulkan-*-cp38-abi3-*.whl)
+#   PLAT_NAME=...                    (defaults to macosx_10_9_universal2)
+#   JOBS=...                         (defaults to sysctl -n hw.ncpu)
+
 # export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 LIB_NAME=sr-vulkan
 TAG_NAME='v3.3.0'
 PACKAGE_PREFIX=${LIB_NAME}-${TAG_NAME}
 PACKAGENAME=${PACKAGE_PREFIX}-macos
+
+SR_USE_LIMITED_API="${SR_USE_LIMITED_API:-ON}"
+SR_ENABLE_AVIF_ENCODE="${SR_ENABLE_AVIF_ENCODE:-ON}"
+BUILD_WHEEL="${BUILD_WHEEL:-ON}"
+PLAT_NAME="${PLAT_NAME:-macosx_10_9_universal2}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 command -v perl >/dev/null 2>&1 || { echo "Error: perl is required to build libaom" >&2; exit 1; }
 command -v nasm >/dev/null 2>&1 || command -v yasm >/dev/null 2>&1 || { echo "Error: nasm or yasm is required to build x86_64 libaom (brew install nasm)" >&2; exit 1; }
@@ -77,6 +98,8 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DNCNN_VULKAN=ON \
       -DNCNN_BUILD_TOOLS=OFF \
       -DNCNN_BUILD_EXAMPLES=OFF \
+      -DSR_USE_LIMITED_API="$SR_USE_LIMITED_API" \
+      -DSR_ENABLE_AVIF_ENCODE="$SR_ENABLE_AVIF_ENCODE" \
       -DUSE_STATIC_MOLTENVK=ON \
       -DCMAKE_OSX_ARCHITECTURES="x86_64" \
       -DCMAKE_SYSTEM_PROCESSOR="x86_64" \
@@ -92,7 +115,7 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_VERBOSE_MAKEFILE=ON \
       ../src
 
-cmake --build . -j4
+cmake --build . -j"$JOBS"
 strip -x sr_vulkan.so
 cd ..
 
@@ -102,6 +125,8 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DNCNN_VULKAN=ON \
       -DNCNN_BUILD_TOOLS=OFF \
       -DNCNN_BUILD_EXAMPLES=OFF \
+      -DSR_USE_LIMITED_API="$SR_USE_LIMITED_API" \
+      -DSR_ENABLE_AVIF_ENCODE="$SR_ENABLE_AVIF_ENCODE" \
       -DUSE_STATIC_MOLTENVK=ON \
       -DCMAKE_OSX_ARCHITECTURES="arm64" \
       -DCMAKE_SYSTEM_PROCESSOR="arm64" \
@@ -116,13 +141,52 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_SKIP_BUILD_RPATH=TRUE \
       -DVulkan_LIBRARY=$VULKAN_SDK/../MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a \
       ../src
-cmake --build . -j4
+cmake --build . -j"$JOBS"
 strip -x sr_vulkan.so
 
 # Package
-cd $oldPath
+cd "$oldPath"
+rm -rf "$PACKAGENAME"
 mkdir -p "$PACKAGENAME/sr_vulkan"
 cp README.md LICENSE "$PACKAGENAME"
 cp sr_vulkan/*.py sr_vulkan/*.pyi sr_vulkan/py.typed "$PACKAGENAME/sr_vulkan/"
 lipo -create build/sr_vulkan.so build_arm64/sr_vulkan.so -o "$PACKAGENAME/sr_vulkan/sr_vulkan.so"
+echo "Staged output: $PACKAGENAME/sr_vulkan/sr_vulkan.so"
+
+# Directly build a cp38-abi3 Universal2 wheel into dist/ via setup2.py
+if [ "$BUILD_WHEEL" = "ON" ]; then
+    if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+        echo "Error: '$PYTHON_BIN' not found; set PYTHON_BIN or BUILD_WHEEL=OFF." >&2
+        exit 1
+    fi
+    if ! "$PYTHON_BIN" -c "import setuptools" >/dev/null 2>&1; then
+        echo "Error: setuptools is required to build the wheel (run: $PYTHON_BIN -m pip install setuptools wheel)." >&2
+        exit 1
+    fi
+
+    SAVED_DIR="$(mktemp -d)"
+    restore_bins() {
+        rm -f "$oldPath/sr_vulkan/sr_vulkan.so"
+        if [ -f "$SAVED_DIR/sr_vulkan.pyd" ]; then
+            mv -f "$SAVED_DIR/sr_vulkan.pyd" "$oldPath/sr_vulkan/sr_vulkan.pyd"
+        fi
+        if [ -f "$SAVED_DIR/sr_vulkan.so" ]; then
+            mv -f "$SAVED_DIR/sr_vulkan.so" "$oldPath/sr_vulkan/sr_vulkan.so"
+        fi
+        rm -rf "$SAVED_DIR"
+    }
+    trap restore_bins EXIT
+
+    if [ -f "$oldPath/sr_vulkan/sr_vulkan.pyd" ]; then
+        mv -f "$oldPath/sr_vulkan/sr_vulkan.pyd" "$SAVED_DIR/sr_vulkan.pyd"
+    fi
+    if [ -f "$oldPath/sr_vulkan/sr_vulkan.so" ]; then
+        mv -f "$oldPath/sr_vulkan/sr_vulkan.so" "$SAVED_DIR/sr_vulkan.so"
+    fi
+
+    cp "$PACKAGENAME/sr_vulkan/sr_vulkan.so" "$oldPath/sr_vulkan/sr_vulkan.so"
+    echo "Packaging cp38-abi3 wheel (plat-name=$PLAT_NAME)..."
+    "$PYTHON_BIN" -B setup2.py bdist_wheel --plat-name="$PLAT_NAME"
+    ls -lh "$oldPath"/dist/*"$PLAT_NAME"*.whl
+fi
 

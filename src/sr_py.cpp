@@ -4,6 +4,71 @@
 #include <cstring>
 #include <new>
 
+// Stable-ABI (Py_LIMITED_API >= 0x03080000) bytes-like buffer view helper.
+// Zero-copy for immutable `bytes`; for other buffer-protocol objects (bytearray,
+// memoryview, numpy.ndarray, QByteArray, etc.), validates via PyMemoryView_FromObject
+// and materializes an immutable `bytes` snapshot so the pointer stays safe across
+// PyEval_SaveThread() / GIL release.
+struct SrPyBytesView
+{
+    const void* buf = nullptr;
+    Py_ssize_t len = 0;
+    PyObject* owner = nullptr;
+
+    bool acquire(PyObject* obj)
+    {
+        release();
+        if (!obj)
+            return false;
+        if (PyBytes_Check(obj))
+        {
+            char* ptr = nullptr;
+            Py_ssize_t n = 0;
+            if (PyBytes_AsStringAndSize(obj, &ptr, &n) < 0)
+                return false;
+            Py_INCREF(obj);
+            owner = obj;
+            buf = ptr;
+            len = n;
+            return true;
+        }
+        PyObject* mv = PyMemoryView_FromObject(obj);
+        if (!mv)
+            return false;
+        PyObject* bytesObj = PyObject_CallMethod(mv, "tobytes", NULL);
+        Py_DECREF(mv);
+        if (!bytesObj)
+            return false;
+        char* ptr = nullptr;
+        Py_ssize_t n = 0;
+        if (PyBytes_AsStringAndSize(bytesObj, &ptr, &n) < 0)
+        {
+            Py_DECREF(bytesObj);
+            return false;
+        }
+        owner = bytesObj;
+        buf = ptr;
+        len = n;
+        return true;
+    }
+
+    void release()
+    {
+        if (owner)
+        {
+            Py_DECREF(owner);
+            owner = nullptr;
+        }
+        buf = nullptr;
+        len = 0;
+    }
+
+    ~SrPyBytesView()
+    {
+        release();
+    }
+};
+
 PyMODINIT_FUNC
 PyInit_sr_vulkan(void)
 {
@@ -84,15 +149,22 @@ sr_py_init_package_path(bool as_default)
         return sts;
     }
 #else
-    const char* path = PyUnicode_AsUTF8(rel);
+    PyObject* utf8 = PyUnicode_AsUTF8String(rel);
+    Py_DECREF(rel);
+    if (!utf8)
+    {
+        PyErr_Clear();
+        return -1;
+    }
+    const char* path = PyBytes_AsString(utf8);
     if (!path)
     {
-        Py_DECREF(rel);
+        Py_DECREF(utf8);
         PyErr_Clear();
         return -1;
     }
     std::string pathCopy(path);
-    Py_DECREF(rel);
+    Py_DECREF(utf8);
     PyThreadState* save = PyEval_SaveThread();
     sts = as_default ? sr_init_default_path(pathCopy.c_str()) : sr_init_path(pathCopy.c_str());
     PyEval_RestoreThread(save);
@@ -425,7 +497,7 @@ sr_py_get_model_list(PyObject* self, PyObject* args)
                 Py_DECREF(pyList);
                 return NULL;
             }
-            PyList_SET_ITEM(pyTargets, static_cast<Py_ssize_t>(t), s);
+            PyList_SetItem(pyTargets, static_cast<Py_ssize_t>(t), s);
         }
 
         PyObject* dict = Py_BuildValue(
@@ -448,7 +520,7 @@ sr_py_get_model_list(PyObject* self, PyObject* args)
             Py_DECREF(pyList);
             return NULL;
         }
-        PyList_SET_ITEM(pyList, static_cast<Py_ssize_t>(i), dict);
+        PyList_SetItem(pyList, static_cast<Py_ssize_t>(i), dict);
     }
     return pyList;
 }
@@ -654,8 +726,8 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
         sr_set_error("sr_vulkan not init");
         return PyLong_FromLong(-1);
     }
-    Py_buffer view;
-    memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     int sts = 1;
     int callBack = 0;
     int modelIndex = 0;
@@ -667,10 +739,10 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
     PyObject* qualityObj = Py_None;
 
     char* kwarg_names[] = { (char*)"data",(char*)"modelIndex",(char*)"backId",(char*)"scale", (char*)"format", (char *)"tileSize", (char*)"quality", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iif|siO", kwarg_names, &view, &modelIndex, &callBack, &scale, &format, &tileSize, &qualityObj))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oiif|siO", kwarg_names, &dataObj, &modelIndex, &callBack, &scale, &format, &tileSize, &qualityObj))
     {
         PyErr_Clear();
-        memset(&view, 0, sizeof(view));
+        dataObj = NULL;
         modelIndex = 0;
         callBack = 0;
         scale = 0.0f;
@@ -680,7 +752,7 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
         tileSize = 0;
         qualityObj = Py_None;
         char* kwarg_names2[] = { (char*)"data",(char*)"modelIndex",(char*)"backId", (char*)"width", (char*)"height",(char*)"format", (char*)"tileSize", (char*)"quality", NULL};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iiii|siO", kwarg_names2, &view, &modelIndex, &callBack, &width, &high, &format, &tileSize, &qualityObj))
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oiiii|siO", kwarg_names2, &dataObj, &modelIndex, &callBack, &width, &high, &format, &tileSize, &qualityObj))
         {
             PyErr_Clear();
             sr_set_error("invalid params");
@@ -689,17 +761,24 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
         scale = 0.0f;
     }
 
+    if (!view.acquire(dataObj))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        return PyLong_FromLong(-2);
+    }
+
     int qualityOverride = -1;
     if (!sr_parse_optional_quality(qualityObj, qualityOverride))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid quality");
         return PyLong_FromLong(-2);
     }
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid data");
         return PyLong_FromLong(-3);
     }
@@ -708,13 +787,13 @@ sr_py_add(PyObject* self, PyObject* args, PyObject* kwargs)
     unsigned char* data = (unsigned char*)malloc(dataSize);
     if (!data)
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("out of memory");
         return PyLong_FromLong(-3);
     }
     memcpy(data, view.buf, dataSize);
     std::string fmtCopy(format ? format : "");
-    PyBuffer_Release(&view);
+    view.release();
 
     PyThreadState* save;
     save = PyEval_SaveThread();
@@ -884,8 +963,8 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
         Py_RETURN_NONE;
     }
 
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     int modelIndex = 0;
     const char* format = NULL;
     int width = 0;
@@ -895,10 +974,10 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
     PyObject* qualityObj = Py_None;
 
     char* kwarg_names[] = { (char*)"data", (char*)"modelIndex", (char*)"scale", (char*)"format", (char*)"tileSize", (char*)"quality", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*if|siO", kwarg_names, &view, &modelIndex, &scale, &format, &tileSize, &qualityObj))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oif|siO", kwarg_names, &dataObj, &modelIndex, &scale, &format, &tileSize, &qualityObj))
     {
         PyErr_Clear();
-        memset(&view, 0, sizeof(view));
+        dataObj = NULL;
         modelIndex = 0;
         scale = 0.0f;
         width = 0;
@@ -907,7 +986,7 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
         tileSize = 0;
         qualityObj = Py_None;
         char* kwarg_names2[] = { (char*)"data", (char*)"modelIndex", (char*)"width", (char*)"height", (char*)"format", (char*)"tileSize", (char*)"quality", NULL };
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iii|siO", kwarg_names2, &view, &modelIndex, &width, &height, &format, &tileSize, &qualityObj))
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oiii|siO", kwarg_names2, &dataObj, &modelIndex, &width, &height, &format, &tileSize, &qualityObj))
         {
             PyErr_Clear();
             sr_set_error("invalid params");
@@ -916,17 +995,24 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
         scale = 0.0f;
     }
 
+    if (!view.acquire(dataObj))
+    {
+        PyErr_Clear();
+        sr_set_error("invalid params");
+        Py_RETURN_NONE;
+    }
+
     int qualityOverride = -1;
     if (!sr_parse_optional_quality(qualityObj, qualityOverride))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid quality");
         Py_RETURN_NONE;
     }
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid data");
         Py_RETURN_NONE;
     }
@@ -983,7 +1069,7 @@ sr_py_process(PyObject* self, PyObject* args, PyObject* kwargs)
     );
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     if (sts <= 0)
     {
@@ -1005,8 +1091,8 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
         Py_RETURN_NONE;
     }
 
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -1022,8 +1108,9 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
         (char*)"modelIndex", (char*)"scale", (char*)"outWidth", (char*)"outHeight",
         (char*)"bitDepth", (char*)"tileSize", NULL
     };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*iiii|fiiii", kwarg_names,
-        &view, &width, &height, &channels, &modelIndex, &scale, &outWidth, &outHeight, &bitDepth, &tileSize))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oiiii|fiiii", kwarg_names,
+        &dataObj, &width, &height, &channels, &modelIndex, &scale, &outWidth, &outHeight, &bitDepth, &tileSize)
+        || !view.acquire(dataObj))
     {
         PyErr_Clear();
         sr_set_error("invalid params");
@@ -1032,7 +1119,7 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 
     if (!view.buf || view.len <= 0)
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid data");
         Py_RETURN_NONE;
     }
@@ -1093,7 +1180,7 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
     );
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     if (sts <= 0)
     {
@@ -1109,8 +1196,8 @@ sr_py_process_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 static PyObject*
 sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
 {
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     const char* format = "";
     int width = 0;
     int height = 0;
@@ -1118,7 +1205,8 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
     PyObject* qualityObj = Py_None;
 
     char* kwarg_names[] = { (char*)"data", (char*)"format", (char*)"width", (char*)"height", (char*)"autoTransform", (char*)"quality", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|ziiOO", kwarg_names, &view, &format, &width, &height, &autoTransformObj, &qualityObj))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|ziiOO", kwarg_names, &dataObj, &format, &width, &height, &autoTransformObj, &qualityObj)
+        || !view.acquire(dataObj))
     {
         PyErr_Clear();
         sr_set_error("invalid params");
@@ -1131,7 +1219,7 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
         int truth = PyObject_IsTrue(autoTransformObj);
         if (truth < 0)
         {
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_Clear();
             sr_set_error("invalid autoTransform");
             Py_RETURN_NONE;
@@ -1142,14 +1230,14 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
     int qualityOverride = -1;
     if (!sr_parse_optional_quality(qualityObj, qualityOverride))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid quality");
         Py_RETURN_NONE;
     }
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid data");
         Py_RETURN_NONE;
     }
@@ -1198,7 +1286,7 @@ sr_py_convert(PyObject* self, PyObject* args, PyObject* kwargs)
     );
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     if (sts <= 0)
     {
@@ -1215,8 +1303,8 @@ static PyObject*
 sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     (void)self;
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     PyObject* slicesObj = NULL;
     const char* format = "";
     int width = 0;
@@ -1226,7 +1314,8 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
     PyObject* qualityObj = Py_None;
 
     char* kwarg_names[] = { (char*)"data", (char*)"slices", (char*)"format", (char*)"width", (char*)"height", (char*)"autoTransform", (char*)"axis", (char*)"quality", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*O|ziiOzO", kwarg_names, &view, &slicesObj, &format, &width, &height, &autoTransformObj, &axis, &qualityObj))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|ziiOzO", kwarg_names, &dataObj, &slicesObj, &format, &width, &height, &autoTransformObj, &axis, &qualityObj)
+        || !view.acquire(dataObj))
     {
         PyErr_Clear();
         sr_set_error("invalid params");
@@ -1235,7 +1324,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid data");
         Py_RETURN_NONE;
     }
@@ -1250,7 +1339,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
         int truth = PyObject_IsTrue(autoTransformObj);
         if (truth < 0)
         {
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_Clear();
             sr_set_error("invalid autoTransform");
             Py_RETURN_NONE;
@@ -1261,7 +1350,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
     int qualityOverride = -1;
     if (!sr_parse_optional_quality(qualityObj, qualityOverride))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid quality");
         Py_RETURN_NONE;
     }
@@ -1270,7 +1359,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
     int reverseNum = 0;
     if (!slicesObj || PyBool_Check(slicesObj) || PyUnicode_Check(slicesObj) || PyBytes_Check(slicesObj) || PyByteArray_Check(slicesObj))
     {
-        PyBuffer_Release(&view);
+        view.release();
         sr_set_error("invalid slices");
         Py_RETURN_NONE;
     }
@@ -1280,7 +1369,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
         long long val = PyLong_AsLongLongAndOverflow(slicesObj, &overflow);
         if (PyErr_Occurred() || overflow != 0 || val < INT_MIN || val > INT_MAX)
         {
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_Clear();
             sr_set_error("invalid slices");
             Py_RETURN_NONE;
@@ -1294,16 +1383,16 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
         PyObject* seq = PySequence_Tuple(slicesObj);
         if (!seq)
         {
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_Clear();
             sr_set_error("invalid slices");
             Py_RETURN_NONE;
         }
-        const Py_ssize_t len = PyTuple_GET_SIZE(seq);
+        const Py_ssize_t len = PyTuple_Size(seq);
         if (len < 0 || static_cast<uint64_t>(len) > SR_MAX_DECODE_DIM)
         {
             Py_DECREF(seq);
-            PyBuffer_Release(&view);
+            view.release();
             sr_set_error("invalid slices");
             Py_RETURN_NONE;
         }
@@ -1315,7 +1404,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
         catch (const std::bad_alloc&)
         {
             Py_DECREF(seq);
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_NoMemory();
             return NULL;
         }
@@ -1324,11 +1413,11 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
 #endif
         for (Py_ssize_t i = 0; i < len; ++i)
         {
-            PyObject* item = PyTuple_GET_ITEM(seq, i);
+            PyObject* item = PyTuple_GetItem(seq, i);
             if (PyBool_Check(item) || !PyLong_Check(item))
             {
                 Py_DECREF(seq);
-                PyBuffer_Release(&view);
+                view.release();
                 sr_set_error("invalid slices");
                 Py_RETURN_NONE;
             }
@@ -1337,7 +1426,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
             if (PyErr_Occurred() || overflow != 0 || val < INT_MIN || val > INT_MAX)
             {
                 Py_DECREF(seq);
-                PyBuffer_Release(&view);
+                view.release();
                 PyErr_Clear();
                 sr_set_error("invalid slices");
                 Py_RETURN_NONE;
@@ -1397,7 +1486,7 @@ sr_py_convert_slices(PyObject* self, PyObject* args, PyObject* kwargs)
     );
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     if (sts <= 0)
     {
@@ -1414,8 +1503,8 @@ static PyObject*
 sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     (void)self;
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     int maxEdge = 0;
     PyObject* autoTransformObj = Py_None;
     int maxWidth = 0;
@@ -1428,8 +1517,9 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
         (char*)"maxWidth", (char*)"maxHeight", (char*)"pixelFormat",
         (char*)"bitDepth", NULL
     };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iOiisi", kwarg_names,
-        &view, &maxEdge, &autoTransformObj, &maxWidth, &maxHeight, &pixelFormat, &bitDepth))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|iOiisi", kwarg_names,
+        &dataObj, &maxEdge, &autoTransformObj, &maxWidth, &maxHeight, &pixelFormat, &bitDepth)
+        || !view.acquire(dataObj))
     {
         PyErr_Clear();
         SrDecodeRawResult errRes;
@@ -1445,7 +1535,7 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
         int truth = PyObject_IsTrue(autoTransformObj);
         if (truth < 0)
         {
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_Clear();
             SrDecodeRawResult errRes;
             errRes.err = "invalid autoTransform";
@@ -1458,7 +1548,7 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
-        PyBuffer_Release(&view);
+        view.release();
         SrDecodeRawResult errRes;
         errRes.err = "invalid data";
         errRes.errorCode = "invalid_arg";
@@ -1509,7 +1599,7 @@ sr_py_decode_raw(PyObject* self, PyObject* args, PyObject* kwargs)
     );
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     PyObject* dict = sr_build_decode_raw_dict(result);
     if (result.data) free(result.data);
@@ -1520,12 +1610,13 @@ static PyObject*
 sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     (void)self;
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     PyObject* autoTransformObj = Py_None;
 
     char* kwarg_names[] = { (char*)"data", (char*)"autoTransform", NULL };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|O", kwarg_names, &view, &autoTransformObj))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|O", kwarg_names, &dataObj, &autoTransformObj)
+        || !view.acquire(dataObj))
     {
         PyErr_Clear();
         SrProbeResult errRes;
@@ -1541,7 +1632,7 @@ sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
         int truth = PyObject_IsTrue(autoTransformObj);
         if (truth < 0)
         {
-            PyBuffer_Release(&view);
+            view.release();
             PyErr_Clear();
             SrProbeResult errRes;
             errRes.err = "invalid autoTransform";
@@ -1554,7 +1645,7 @@ sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
 
     if (!view.buf || view.len <= 0 || static_cast<size_t>(view.len) > static_cast<size_t>(INT_MAX))
     {
-        PyBuffer_Release(&view);
+        view.release();
         SrProbeResult errRes;
         errRes.err = "invalid data";
         errRes.errorCode = "invalid_arg";
@@ -1595,7 +1686,7 @@ sr_py_probe(PyObject* self, PyObject* args, PyObject* kwargs)
     );
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     return sr_build_probe_dict(result);
 }
@@ -1905,7 +1996,8 @@ sr_anim_py_new(PyTypeObject* type, PyObject* args, PyObject* kwargs)
 {
     (void)args;
     (void)kwargs;
-    PySrAnimDecoderObject* self = reinterpret_cast<PySrAnimDecoderObject*>(type->tp_alloc(type, 0));
+    allocfunc alloc_fn = reinterpret_cast<allocfunc>(PyType_GetSlot(type, Py_tp_alloc));
+    PySrAnimDecoderObject* self = reinterpret_cast<PySrAnimDecoderObject*>(alloc_fn(type, 0));
     if (!self)
         return NULL;
     // Allocate impl once in tp_new and destroy only in tp_dealloc so self->impl pointer is
@@ -1930,7 +2022,11 @@ sr_anim_py_dealloc(PySrAnimDecoderObject* self)
         delete impl;
         PyEval_RestoreThread(save);
     }
-    Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(self);
+    freefunc free_fn = reinterpret_cast<freefunc>(PyType_GetSlot(tp, Py_tp_free));
+    free_fn(reinterpret_cast<PyObject*>(self));
+    // Heap types created via PyType_FromSpec increment the type refcount in tp_alloc (Python 3.8+).
+    Py_DECREF(tp);
 }
 
 static int
@@ -1942,8 +2038,8 @@ sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
         return -1;
     }
 
-    Py_buffer view;
-    std::memset(&view, 0, sizeof(view));
+    SrPyBytesView view;
+    PyObject* dataObj = NULL;
     int maxEdge = 0;
     int maxWidth = 0;
     int maxHeight = 0;
@@ -1954,8 +2050,9 @@ sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
         (char*)"data", (char*)"maxEdge", (char*)"maxWidth", (char*)"maxHeight",
         (char*)"autoTransform", (char*)"pixelFormat", NULL
     };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*|iiiOs", kwarg_names,
-        &view, &maxEdge, &maxWidth, &maxHeight, &autoTransformObj, &pixelFormat))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|iiiOs", kwarg_names,
+        &dataObj, &maxEdge, &maxWidth, &maxHeight, &autoTransformObj, &pixelFormat)
+        || !view.acquire(dataObj))
     {
         return -1;
     }
@@ -1966,7 +2063,7 @@ sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
         int truth = PyObject_IsTrue(autoTransformObj);
         if (truth < 0)
         {
-            PyBuffer_Release(&view);
+            view.release();
             return -1;
         }
         autoTransformOverride = truth ? 1 : 0;
@@ -1995,7 +2092,7 @@ sr_anim_py_init(PySrAnimDecoderObject* self, PyObject* args, PyObject* kwargs)
     self->impl->init(rawPtr, rawLen, maxEdge, maxWidth, maxHeight, autoTransformOverride, pixelFormat);
 #endif
     PyEval_RestoreThread(save);
-    PyBuffer_Release(&view);
+    view.release();
 
     if (oom)
     {
@@ -2088,7 +2185,7 @@ sr_anim_py_next_frame(PySrAnimDecoderObject* self, PyObject* args)
         pyBytes = PyBytes_FromStringAndSize(NULL, static_cast<Py_ssize_t>(hintBytes));
         if (!pyBytes)
             return NULL;
-        pyBuf = reinterpret_cast<uint8_t*>(PyBytes_AS_STRING(pyBytes));
+        pyBuf = reinterpret_cast<uint8_t*>(PyBytes_AsString(pyBytes));
     }
 
     // Stage 2 (GIL released -> mtx_ acquired inside nextFrameInto -> mtx_ released).
@@ -2268,43 +2365,20 @@ static PyMethodDef sr_anim_py_methods[] = {
     {NULL, NULL, 0, NULL}
 };
 
-PyTypeObject SrAnimDecoderType = {
-    PyVarObject_HEAD_INIT(NULL, 0)
-    "sr_vulkan.AnimDecoder",                    /* tp_name */
-    sizeof(PySrAnimDecoderObject),              /* tp_basicsize */
-    0,                                          /* tp_itemsize */
-    (destructor)sr_anim_py_dealloc,             /* tp_dealloc */
-    0,                                          /* tp_vectorcall_offset */
-    0,                                          /* tp_getattr */
-    0,                                          /* tp_setattr */
-    0,                                          /* tp_as_async */
-    0,                                          /* tp_repr */
-    0,                                          /* tp_as_number */
-    0,                                          /* tp_as_sequence */
-    0,                                          /* tp_as_mapping */
-    0,                                          /* tp_hash */
-    0,                                          /* tp_call */
-    0,                                          /* tp_str */
-    0,                                          /* tp_getattro */
-    0,                                          /* tp_setattro */
-    0,                                          /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT,                         /* tp_flags */
-    "Streaming frame-by-frame animated image decoder (GIF/WebP/APNG/JXL/AVIF & static images).", /* tp_doc */
-    0,                                          /* tp_traverse */
-    0,                                          /* tp_clear */
-    0,                                          /* tp_richcompare */
-    0,                                          /* tp_weaklistoffset */
-    0,                                          /* tp_iter */
-    0,                                          /* tp_iternext */
-    sr_anim_py_methods,                         /* tp_methods */
-    0,                                          /* tp_members */
-    sr_anim_py_getset,                          /* tp_getset */
-    0,                                          /* tp_base */
-    0,                                          /* tp_dict */
-    0,                                          /* tp_descr_get */
-    0,                                          /* tp_descr_set */
-    0,                                          /* tp_dictoffset */
-    (initproc)sr_anim_py_init,                  /* tp_init */
-    0,                                          /* tp_alloc */
-    sr_anim_py_new,                             /* tp_new */
+static PyType_Slot sr_anim_py_slots[] = {
+    {Py_tp_doc, (void*)"Streaming frame-by-frame animated image decoder (GIF/WebP/APNG/JXL/AVIF & static images)."},
+    {Py_tp_new, (void*)sr_anim_py_new},
+    {Py_tp_init, (void*)sr_anim_py_init},
+    {Py_tp_dealloc, (void*)sr_anim_py_dealloc},
+    {Py_tp_methods, sr_anim_py_methods},
+    {Py_tp_getset, sr_anim_py_getset},
+    {0, NULL}
+};
+
+PyType_Spec SrAnimDecoderSpec = {
+    "sr_vulkan.AnimDecoder",
+    sizeof(PySrAnimDecoderObject),
+    0,
+    Py_TPFLAGS_DEFAULT,
+    sr_anim_py_slots
 };

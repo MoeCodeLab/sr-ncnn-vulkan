@@ -2,6 +2,9 @@
 #define SR_PY_H
 
 #define PY_SSIZE_T_CLEAN
+#if defined(SR_USE_LIMITED_API) && !defined(Py_LIMITED_API)
+#define Py_LIMITED_API 0x03080000
+#endif
 #include <Python.h>
 #include <mutex>
 #include "sr_main.h"
@@ -540,15 +543,15 @@ static PyMethodDef SrMethods[] = {
     {NULL, NULL, 0, NULL}        /* Sentinel */
 };
 
-extern PyTypeObject SrAnimDecoderType;
+extern PyType_Spec SrAnimDecoderSpec;
 
 static int sr_vulkan_exec(PyObject *m) {
-    if (PyType_Ready(&SrAnimDecoderType) < 0) {
+    PyObject* animDecoderType = PyType_FromSpec(&SrAnimDecoderSpec);
+    if (!animDecoderType) {
         return -1;
     }
-    Py_INCREF(&SrAnimDecoderType);
-    if (PyModule_AddObject(m, "AnimDecoder", reinterpret_cast<PyObject*>(&SrAnimDecoderType)) < 0) {
-        Py_DECREF(&SrAnimDecoderType);
+    if (PyModule_AddObject(m, "AnimDecoder", animDecoderType) < 0) {
+        Py_DECREF(animDecoderType);
         return -1;
     }
 
@@ -597,8 +600,8 @@ static int sr_vulkan_exec(PyObject *m) {
 
 static struct PyModuleDef_Slot Slots[] = {
     {Py_mod_exec, (void*)sr_vulkan_exec},
-#ifdef Py_MOD_GIL_NOT_USED
-    // Python 3.13+ freethreading support
+#if !defined(Py_LIMITED_API) && defined(Py_mod_gil) && defined(Py_MOD_GIL_NOT_USED)
+    // Python 3.13+ freethreading support (not supported under Py_LIMITED_API)
     {Py_mod_gil, (void*)Py_MOD_GIL_NOT_USED},
 #endif
     {0, NULL}

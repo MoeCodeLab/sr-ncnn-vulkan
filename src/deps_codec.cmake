@@ -71,8 +71,77 @@ endif()
 
 if(MSVC)
     set(DEPS_PIC_CMAKE_ARGS -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+elseif(ANDROID OR CMAKE_TOOLCHAIN_FILE)
+    # Avoid setting CMAKE_C_FLAGS / CMAKE_CXX_FLAGS on the command line when using a
+    # toolchain file (such as Android NDK's android.toolchain.cmake), as doing so
+    # suppresses the toolchain's CMAKE_C_FLAGS_INIT / CMAKE_CXX_FLAGS_INIT.
+    set(DEPS_PIC_CMAKE_ARGS -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
 else()
     set(DEPS_PIC_CMAKE_ARGS -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_FLAGS=-fPIC -DCMAKE_C_FLAGS=-fPIC)
+endif()
+
+set(_SR_DEPS_TOOLCHAIN_CMAKE_ARGS)
+if(CMAKE_TOOLCHAIN_FILE)
+    list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
+else()
+    if(CMAKE_C_COMPILER)
+        list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
+    endif()
+    if(CMAKE_CXX_COMPILER)
+        list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+    endif()
+    if(CMAKE_CROSSCOMPILING OR APPLE)
+        if(CMAKE_ASM_COMPILER)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_ASM_COMPILER=${CMAKE_ASM_COMPILER})
+        endif()
+        if(CMAKE_AR)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_AR=${CMAKE_AR})
+        endif()
+        if(CMAKE_RANLIB)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_RANLIB=${CMAKE_RANLIB})
+        endif()
+        if(CMAKE_SYSTEM_NAME)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME})
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR})
+        endif()
+        if(CMAKE_SYSROOT)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_SYSROOT=${CMAKE_SYSROOT})
+        endif()
+        if(CMAKE_C_COMPILER_TARGET)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_C_COMPILER_TARGET=${CMAKE_C_COMPILER_TARGET})
+        endif()
+        if(CMAKE_CXX_COMPILER_TARGET)
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_CXX_COMPILER_TARGET=${CMAKE_CXX_COMPILER_TARGET})
+        endif()
+    endif()
+endif()
+if(CMAKE_MAKE_PROGRAM)
+    list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM})
+endif()
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES})
+endif()
+if(ANDROID)
+    foreach(_sr_android_var IN ITEMS
+        ANDROID_ABI
+        ANDROID_PLATFORM
+        ANDROID_NATIVE_API_LEVEL
+        ANDROID_STL
+        ANDROID_NDK
+        ANDROID_TOOLCHAIN
+        ANDROID_ARM_NEON
+        ANDROID_USE_LEGACY_TOOLCHAIN_FILE
+        CMAKE_ANDROID_ARCH_ABI
+        CMAKE_ANDROID_API
+        CMAKE_ANDROID_NDK
+        CMAKE_ANDROID_STL_TYPE
+    )
+        if(DEFINED ${_sr_android_var} AND NOT "${${_sr_android_var}}" STREQUAL "")
+            list(APPEND _SR_DEPS_TOOLCHAIN_CMAKE_ARGS -D${_sr_android_var}=${${_sr_android_var}})
+        endif()
+    endforeach()
 endif()
 
 if(NOT USE_SYSTEM_JPEG)
@@ -88,13 +157,11 @@ if(NOT USE_SYSTEM_JPEG)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libjpeg-turbo"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=include
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DENABLE_SHARED=OFF
             -DENABLE_STATIC=ON
             -DWITH_TURBOJPEG=OFF
@@ -131,13 +198,11 @@ if(NOT USE_SYSTEM_ZLIB)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib-ng"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=include
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DBUILD_SHARED_LIBS=OFF
             -DWITH_GZFILEOP=OFF
             -DZLIB_COMPAT=ON
@@ -176,24 +241,28 @@ if(NOT USE_SYSTEM_PNG)
 
     include(ExternalProject)
 
+    set(_SR_PNG_EXTRA_ARGS)
+    if(DEFINED PNG_ARM_NEON AND NOT "${PNG_ARM_NEON}" STREQUAL "")
+        list(APPEND _SR_PNG_EXTRA_ARGS -DPNG_ARM_NEON=${PNG_ARM_NEON})
+    endif()
+
     if(USE_SYSTEM_ZLIB)
         ExternalProject_Add(deps-libpng
             SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libpng"
             BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libpng"
             INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
             CMAKE_ARGS
-                -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-                -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+                ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
                 -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
                 -DCMAKE_INSTALL_INCLUDEDIR=include
                 -DCMAKE_INSTALL_LIBDIR=lib
                 -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-                -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
                 -DPNG_SHARED=OFF
                 -DPNG_STATIC=ON
                 -DPNG_TESTS=OFF
                 -DPNG_TOOLS=OFF
                 -DPNG_HARDWARE_OPTIMIZATIONS=ON
+                ${_SR_PNG_EXTRA_ARGS}
                 -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
                 -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
                 ${DEPS_PIC_CMAKE_ARGS}
@@ -201,24 +270,31 @@ if(NOT USE_SYSTEM_PNG)
             INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         )
     else()
+        if(WIN32)
+            set(_SR_PNG_ZLIB_LIB "<INSTALL_DIR>/lib/zlibstatic.lib")
+        else()
+            set(_SR_PNG_ZLIB_LIB "<INSTALL_DIR>/lib/libz.a")
+        endif()
+
         ExternalProject_Add(deps-libpng
             SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libpng"
             BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libpng"
             INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
             CMAKE_ARGS
-                -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-                -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+                ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
                 -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
                 -DCMAKE_INSTALL_INCLUDEDIR=include
                 -DCMAKE_INSTALL_LIBDIR=lib
                 -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-                -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
                 -DPNG_SHARED=OFF
                 -DPNG_STATIC=ON
                 -DPNG_TESTS=OFF
                 -DPNG_TOOLS=OFF
                 -DPNG_HARDWARE_OPTIMIZATIONS=ON
+                ${_SR_PNG_EXTRA_ARGS}
                 -DZLIB_ROOT=<INSTALL_DIR>
+                -DZLIB_INCLUDE_DIR=<INSTALL_DIR>/include
+                -DZLIB_LIBRARY=${_SR_PNG_ZLIB_LIB}
                 -DZLIB_USE_STATIC_LIBS=TRUE
                 -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW
                 -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
@@ -254,13 +330,11 @@ if(NOT USE_SYSTEM_WEBP)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libwebp"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=include
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
             -DBUILD_SHARED_LIBS=OFF
             -DWEBP_ENABLE_SIMD=ON
             -DWEBP_BUILD_ANIM_UTILS=OFF
@@ -288,6 +362,8 @@ if(NOT USE_SYSTEM_WEBP)
     target_link_directories(sr-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/lib")
     if(WIN32)
         set(WebP_LIBRARIES libwebp libwebpdecoder libwebpdemux libwebpmux libsharpyuv)
+    elseif(ANDROID)
+        set(WebP_LIBRARIES webp webpdecoder webpdemux webpmux sharpyuv cpufeatures-webp)
     else()
         set(WebP_LIBRARIES webp webpdecoder webpdemux webpmux sharpyuv)
     endif()
@@ -305,15 +381,11 @@ if(NOT USE_SYSTEM_JXL)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libjxl"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=include
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
-            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
-            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF 
             -DJPEGXL_ENABLE_TOOLS=OFF
@@ -384,6 +456,7 @@ if(NOT USE_SYSTEM_AVIF)
             "C:/Program Files (x86)/Git/usr/bin"
             "C:/Strawberry/perl/bin"
             "C:/Perl64/bin"
+        NO_CMAKE_FIND_ROOT_PATH
     )
     if(NOT SR_PERL_EXECUTABLE)
         message(FATAL_ERROR "Perl is required to build libaom. Install Perl or Git for Windows.")
@@ -403,6 +476,25 @@ if(NOT USE_SYSTEM_AVIF)
             list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=x86_64)
             set(_SR_NEED_X86_ASM TRUE)
         endif()
+    elseif(ANDROID)
+        if(CMAKE_C_COMPILER)
+            list(APPEND _SR_AOM_EXTRA_ARGS -DCMAKE_ASM_COMPILER=${CMAKE_C_COMPILER})
+        endif()
+        if(ANDROID_ABI STREQUAL "arm64-v8a")
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=arm64)
+        elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=armv7)
+        elseif(ANDROID_ABI STREQUAL "x86_64")
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=x86_64)
+            set(_SR_NEED_X86_ASM TRUE)
+        elseif(ANDROID_ABI STREQUAL "x86")
+            list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=x86)
+            set(_SR_NEED_X86_ASM TRUE)
+        endif()
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=arm64)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^armv7")
+        list(APPEND _SR_AOM_EXTRA_ARGS -DAOM_TARGET_CPU=armv7)
     elseif(WIN32 OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
         set(_SR_NEED_X86_ASM TRUE)
     endif()
@@ -410,12 +502,14 @@ if(NOT USE_SYSTEM_AVIF)
     if(_SR_NEED_X86_ASM)
         find_program(SR_NASM_EXECUTABLE NAMES nasm
             HINTS "C:/NASM" "C:/Program Files/NASM" "/opt/homebrew/bin" "/usr/local/bin"
+            NO_CMAKE_FIND_ROOT_PATH
         )
         if(SR_NASM_EXECUTABLE)
             list(APPEND _SR_AOM_EXTRA_ARGS -DENABLE_NASM=ON -DCMAKE_ASM_NASM_COMPILER=${SR_NASM_EXECUTABLE})
         else()
             find_program(SR_YASM_EXECUTABLE NAMES yasm
                 HINTS "/opt/homebrew/bin" "/usr/local/bin"
+                NO_CMAKE_FIND_ROOT_PATH
             )
             if(SR_YASM_EXECUTABLE)
                 list(APPEND _SR_AOM_EXTRA_ARGS -DCMAKE_ASM_NASM_COMPILER=${SR_YASM_EXECUTABLE})
@@ -440,15 +534,11 @@ if(NOT USE_SYSTEM_AVIF)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/aom"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=${_SR_DEPS_INCDIR}
             -DCMAKE_INSTALL_LIBDIR=${_SR_DEPS_LIBDIR}
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
-            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
-            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -DENABLE_DOCS=0
             -DENABLE_EXAMPLES=0
@@ -490,16 +580,12 @@ if(NOT USE_SYSTEM_AVIF)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libavif"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=${_SR_DEPS_INCDIR}
             -DCMAKE_INSTALL_LIBDIR=${_SR_DEPS_LIBDIR}
             -DCMAKE_PREFIX_PATH=<INSTALL_DIR>
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
-            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
-            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -DAVIF_CODEC_AOM=SYSTEM
             -DAVIF_CODEC_AOM_DECODE=ON
@@ -585,16 +671,12 @@ if(NOT USE_SYSTEM_TIFF)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libtiff"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=include
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_PREFIX_PATH=<INSTALL_DIR>
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
-            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
-            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -Dtiff-static=ON
             -Dtiff-tools=OFF
@@ -657,15 +739,11 @@ if(NOT USE_SYSTEM_OPENJPEG)
         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/openjpeg"
         INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/deps-install"
         CMAKE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            ${_SR_DEPS_TOOLCHAIN_CMAKE_ARGS}
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DCMAKE_INSTALL_INCLUDEDIR=include
             -DCMAKE_INSTALL_LIBDIR=lib
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
-            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
-            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
             -DBUILD_SHARED_LIBS=OFF
             -DBUILD_STATIC_LIBS=ON
             -DBUILD_CODEC=OFF

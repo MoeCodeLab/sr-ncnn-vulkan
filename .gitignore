@@ -1,4 +1,6 @@
 build/
+build_aarch64/
+build_android_*/
 build_win/
 dist/
 waifu2x_vulkan.egg-info/
