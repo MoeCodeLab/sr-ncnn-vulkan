@@ -5,12 +5,12 @@
 
 .EXAMPLE
     # Point directly to a python-for-android / buildozer python3 build directory (auto-detects Include, pyconfig.h, libpython3.x.so):
-    .\build_android.ps1 -AndroidNdk "C:\Android\Sdk\ndk\26.1.10909125" `
+    .\build_python_android.ps1 -AndroidNdk "C:\Android\Sdk\ndk\26.1.10909125" `
         -PythonPrefix "D:\path\to\.buildozer\android\platform\build-arm64-v8a\build\other_builds\python3\arm64-v8a__ndk_target_24\python3"
 
 .EXAMPLE
     # Or pass explicit header directories (semicolon-separated if Python.h and pyconfig.h are in different folders) and libpython:
-    .\build_android.ps1 -AndroidNdk "C:\Android\Sdk\ndk\26.1.10909125" `
+    .\build_python_android.ps1 -AndroidNdk "C:\Android\Sdk\ndk\26.1.10909125" `
         -PythonIncludeDir "D:\android-py311\include\python3.11" `
         -PythonLibrary "D:\android-py311\lib\libpython3.11.so"
 #>
@@ -238,7 +238,7 @@ if (Test-Path $stageDir) {
     Remove-Item -Recurse -Force $stageDir
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "sr_vulkan") | Out-Null
-Copy-Item -Force -Path "README.md", "LICENSE" -Destination $stageDir
+Copy-Item -Force -Path "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" -Destination $stageDir
 Copy-Item -Force -Path "sr_vulkan\*.py", "sr_vulkan\*.pyi", "sr_vulkan\py.typed" -Destination (Join-Path $stageDir "sr_vulkan")
 Copy-Item -Force -Path (Join-Path $buildDir "sr_vulkan.so") -Destination (Join-Path $stageDir "sr_vulkan\sr_vulkan.so")
 

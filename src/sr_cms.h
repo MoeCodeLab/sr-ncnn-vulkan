@@ -1,6 +1,15 @@
 #ifndef SR_CMS_H
 #define SR_CMS_H
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include "common_image.h"
+
+#ifdef SR_ENABLE_CODEC_JXL
+
 #ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
 #endif
@@ -9,13 +18,6 @@
 #endif
 #include <jxl/cms.h>
 #include <jxl/color_encoding.h>
-
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstring>
-#include <vector>
-#include "common_image.h"
 
 // Compact sRGB v2 ICC profile (456 bytes, CC0 Public Domain, from libjxl Compact-ICC-Profiles sRGB-v2-micro.icc)
 static const uint8_t kSrSrgbMicroIcc[456] = {
@@ -257,8 +259,74 @@ private:
     size_t chunkCap_ = kChunkPixels;
 };
 
+#else
+
+#include <skcms.h>
+
+// Standalone skcms keeps wide-gamut previews available in Standard builds.
+class SrIccToSrgbConverter
+{
+public:
+    SrIccToSrgbConverter() = default;
+    SrIccToSrgbConverter(const SrIccToSrgbConverter&) = delete;
+    SrIccToSrgbConverter& operator=(const SrIccToSrgbConverter&) = delete;
+
+    void reset()
+    {
+        active_ = false;
+        profile_ = {};
+        iccStorage_.clear();
+    }
+
+    bool isActive() const { return active_; }
+
+    bool init(const uint8_t* data, size_t size, size_t = 0)
+    {
+        reset();
+        if (!sr_is_valid_rgb_icc(data, size))
+            return false;
+        // Parsed tags point into the input buffer for the lifetime of the decoder.
+        iccStorage_.assign(data, data + size);
+        active_ = skcms_Parse(iccStorage_.data(), size, &profile_) &&
+                  !skcms_ApproximatelyEqualProfiles(&profile_, skcms_sRGB_profile());
+        return active_;
+    }
+
+    bool convertInPlace(uint8_t* pixels, int width, int height, int channels, bool bgr = false) const
+    {
+        const auto format = channels == 4
+            ? (bgr ? skcms_PixelFormat_BGRA_8888 : skcms_PixelFormat_RGBA_8888)
+            : (bgr ? skcms_PixelFormat_BGR_888 : skcms_PixelFormat_RGB_888);
+        return transform(pixels, width, height, channels, format);
+    }
+
+    bool convertInPlaceU16(uint16_t* pixels, int width, int height, int channels, bool bgr = false) const
+    {
+        const auto format = channels == 4
+            ? (bgr ? skcms_PixelFormat_BGRA_16161616LE : skcms_PixelFormat_RGBA_16161616LE)
+            : (bgr ? skcms_PixelFormat_BGR_161616LE : skcms_PixelFormat_RGB_161616LE);
+        return transform(pixels, width, height, channels, format);
+    }
+
+private:
+    bool transform(void* pixels, int width, int height, int channels, skcms_PixelFormat format) const
+    {
+        if (!active_ || !pixels || width <= 0 || height <= 0 || (channels != 3 && channels != 4))
+            return false;
+        return skcms_Transform(pixels, format, skcms_AlphaFormat_Unpremul, &profile_,
+                               pixels, format, skcms_AlphaFormat_Unpremul, skcms_sRGB_profile(),
+                               static_cast<size_t>(width) * height);
+    }
+
+    bool active_ = false;
+    skcms_ICCProfile profile_ = {};
+    std::vector<uint8_t> iccStorage_;
+};
+
+#endif // SR_ENABLE_CODEC_JXL
+
 // In-place convert 8-bit RGB/RGBA (or BGR/BGRA) pixels from an embedded wide-gamut RGB ICC profile
-// into sRGB using libjxl's built-in skcms backend (JxlGetDefaultCms).
+// into sRGB.
 static inline bool sr_convert_icc_to_srgb_u8(uint8_t* pixels, int width, int height, int channels,
                                              const uint8_t* iccData, size_t iccSize, bool isBgr = false)
 {
@@ -272,7 +340,7 @@ static inline bool sr_convert_icc_to_srgb_u8(uint8_t* pixels, int width, int hei
 }
 
 // In-place convert 16-bit RGB/RGBA (or BGR/BGRA) pixels from an embedded wide-gamut RGB ICC profile
-// into sRGB using libjxl's built-in skcms backend (JxlGetDefaultCms).
+// into sRGB.
 static inline bool sr_convert_icc_to_srgb_u16(uint16_t* pixels, int width, int height, int channels,
                                               const uint8_t* iccData, size_t iccSize, bool isBgr = false)
 {

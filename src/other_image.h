@@ -21,11 +21,19 @@
 #include "apng_image.h"
 #include "png_image.h"
 #include "jpeg_image.h"
+#ifdef SR_ENABLE_CODEC_JXL
 #include "jxl_image.h"
+#endif
+#ifdef SR_ENABLE_CODEC_AVIF
 #include "avif_image.h"
+#endif
 #include "heif_image.h"
+#ifdef SR_ENABLE_CODEC_TIFF
 #include "tiff_image.h"
+#endif
+#ifdef SR_ENABLE_CODEC_OPENJPEG
 #include "jp2_image.h"
+#endif
 #include "ico_image.h"
 #include "pnm_psd_tga_image.h"
 #include "gif_image.h"
@@ -255,12 +263,14 @@ bool to_save(Task &v)
             return false;
         return apng_save(v);
     }
+#ifdef SR_ENABLE_CODEC_JXL
     else if (!v.save_format.compare("jxl"))
     {
         if (!check_to_resize(v))
             return false;
         return jxl_save(v);
     }
+#endif
     else if (!v.save_format.compare("gif"))
     {
         if (!check_to_resize(v))
@@ -269,7 +279,7 @@ bool to_save(Task &v)
             return false;
         return gif_save(v);
     }
-#ifdef SR_ENABLE_AVIF_ENCODE
+#if defined(SR_ENABLE_CODEC_AVIF) && defined(SR_ENABLE_AVIF_ENCODE)
     else if (!v.save_format.compare("avif"))
     {
         if (!check_to_resize(v))
@@ -277,12 +287,15 @@ bool to_save(Task &v)
         return save_avif(v);
     }
 #endif
+#ifdef SR_ENABLE_CODEC_TIFF
     else if (!v.save_format.compare("tiff") || !v.save_format.compare("tif"))
     {
         if (!check_to_resize(v))
             return false;
         return tiff_save(v);
     }
+#endif
+#ifdef SR_ENABLE_CODEC_OPENJPEG
     else if (!v.save_format.compare("jp2"))
     {
         if (!check_to_resize(v))
@@ -295,6 +308,7 @@ bool to_save(Task &v)
             return false;
         return jp2_save(v, true);
     }
+#endif
     else if (!v.save_format.compare("ico"))
     {
         if (!check_to_resize(v))
@@ -669,26 +683,34 @@ bool to_load(Task& v)
     {
         isSuc = load_png(v);
     }
+#ifdef SR_ENABLE_CODEC_JXL
     if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_jxl(v);
     }
+#endif
+#ifdef SR_ENABLE_CODEC_AVIF
     if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_avif(v);
     }
+#endif
     if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_heif(v);
     }
+#ifdef SR_ENABLE_CODEC_TIFF
     if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_tiff(v);
     }
+#endif
+#ifdef SR_ENABLE_CODEC_OPENJPEG
     if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_jp2(v);
     }
+#endif
     if (!isSuc && v.err_code != "oom" && v.err_code != "unsupported")
     {
         isSuc = load_ico(v);

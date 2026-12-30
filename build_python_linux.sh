@@ -125,7 +125,7 @@ fi
 cd "$oldPath"
 rm -rf "$PACKAGENAME"
 mkdir -p "$PACKAGENAME/sr_vulkan"
-cp README.md LICENSE "$PACKAGENAME"
+cp README.md LICENSE THIRD_PARTY_NOTICES.md "$PACKAGENAME"
 cp sr_vulkan/*.py sr_vulkan/*.pyi sr_vulkan/py.typed "$PACKAGENAME/sr_vulkan/"
 cp "$BUILD_DIR/sr_vulkan.so" "$PACKAGENAME/sr_vulkan/"
 tar --exclude='results' --exclude='sr-tmp' --exclude='__pycache__' --exclude='*.pyc' -cf - test | tar -xf - -C "$PACKAGENAME"

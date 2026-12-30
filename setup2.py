@@ -38,8 +38,9 @@ print(Plat)
 setuptools.setup(
     name="sr-vulkan",
     version=Version,
-    author="mengnitj",
-    license="MIT",
+    author="tonquer, mengnitj",
+    license="BSD-3-Clause",
+    license_files=["LICENSE", "THIRD_PARTY_NOTICES.md"],
     author_email="mengnitj@gmail.com",
     description="Cross-platform Python super-resolution library powered by ncnn & Vulkan (Waifu2x, Real-CUGAN, RealSR, Real-ESRGAN) with 16-bit image, multi-format codec, and video support.",
     long_description=long_description,
@@ -59,7 +60,7 @@ setuptools.setup(
         "Programming Language :: Python :: 3.14",
         "Programming Language :: Python :: 3.15",
         "Programming Language :: Python :: 3.16",
-        "License :: OSI Approved :: MIT License",
+        "License :: OSI Approved :: BSD License",
     ],
     entry_points={
         "pyinstaller40": [

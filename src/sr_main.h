@@ -24,10 +24,6 @@
 #include "cpu.h"
 #include "gpu.h"
 #include "platform.h"
-#if _WIN32
-    #include <comutil.h> 
-    #pragma comment(lib, "comsuppw.lib")
-#endif
 #include "waifu2x.h"
 #include "realcugan.h"
 #include "realesrgan.h"

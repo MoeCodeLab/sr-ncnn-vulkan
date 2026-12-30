@@ -148,7 +148,7 @@ strip -x sr_vulkan.so
 cd "$oldPath"
 rm -rf "$PACKAGENAME"
 mkdir -p "$PACKAGENAME/sr_vulkan"
-cp README.md LICENSE "$PACKAGENAME"
+cp README.md LICENSE THIRD_PARTY_NOTICES.md "$PACKAGENAME"
 cp sr_vulkan/*.py sr_vulkan/*.pyi sr_vulkan/py.typed "$PACKAGENAME/sr_vulkan/"
 lipo -create build/sr_vulkan.so build_arm64/sr_vulkan.so -o "$PACKAGENAME/sr_vulkan/sr_vulkan.so"
 echo "Staged output: $PACKAGENAME/sr_vulkan/sr_vulkan.so"

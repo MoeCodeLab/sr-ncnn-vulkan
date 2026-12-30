@@ -1,17 +1,25 @@
 #include "sr_probe.h"
 #include "sr_internal.h"
 #include "common_image.h"
+#ifdef SR_ENABLE_CODEC_AVIF
 #include "avif_image.h"
+#endif
 #include "heif_image.h"
+#ifdef SR_ENABLE_CODEC_TIFF
 #include "tiff_image.h"
+#endif
+#ifdef SR_ENABLE_CODEC_OPENJPEG
 #include "jp2_image.h"
+#endif
 #include "ico_image.h"
 #include "pnm_psd_tga_image.h"
 
+#ifdef SR_ENABLE_CODEC_JXL
 #ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
 #endif
 #include <jxl/decode.h>
+#endif
 #include <jpeglib.h>
 #include "webp/demux.h"
 #include "spng.h"
@@ -262,6 +270,7 @@ static bool probe_jpeg(const uint8_t* data, size_t size, SrProbeResult& out, boo
     return true;
 }
 
+#ifdef SR_ENABLE_CODEC_JXL
 static bool probe_jxl(const uint8_t* data, size_t size, SrProbeResult& out, bool& matched_sig)
 {
     JxlSignature sig = JxlSignatureCheck(data, size);
@@ -365,6 +374,7 @@ static bool probe_jxl(const uint8_t* data, size_t size, SrProbeResult& out, bool
     out.orientation = (info.orientation >= 1 && info.orientation <= 8) ? static_cast<int>(info.orientation) : 1;
     return true;
 }
+#endif // SR_ENABLE_CODEC_JXL
 
 static bool probe_gif(const uint8_t* data, size_t size, SrProbeResult& out, bool& matched_sig)
 {
@@ -524,16 +534,24 @@ int sr_probe(const unsigned char* data, unsigned int size, int autoTransformOver
         ok = probe_png_or_apng(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)
         ok = probe_jpeg(bytes, len, result, matched_sig);
+#ifdef SR_ENABLE_CODEC_JXL
     if (!ok && !matched_sig)
         ok = probe_jxl(bytes, len, result, matched_sig);
+#endif
+#ifdef SR_ENABLE_CODEC_AVIF
     if (!ok && !matched_sig)
         ok = probe_avif(bytes, len, result, matched_sig);
+#endif
     if (!ok && !matched_sig)
         ok = probe_heif(bytes, len, result, matched_sig, auto_transform);
+#ifdef SR_ENABLE_CODEC_TIFF
     if (!ok && !matched_sig)
         ok = probe_tiff(bytes, len, result, matched_sig);
+#endif
+#ifdef SR_ENABLE_CODEC_OPENJPEG
     if (!ok && !matched_sig)
         ok = probe_jp2(bytes, len, result, matched_sig);
+#endif
     if (!ok && !matched_sig)
         ok = probe_gif(bytes, len, result, matched_sig);
     if (!ok && !matched_sig)

@@ -1,0 +1,37 @@
+# Run with `dart run ffigen --config ffigen.yaml` from packages/sr_vulkan_flutter/
+name: SrVulkanBindings
+description: >-
+  Auto-generated dart:ffi bindings for include/sr_vulkan_c.h.
+output: 'lib/src/bindings_generated.dart'
+headers:
+  entry-points:
+    - '../../include/sr_vulkan_c.h'
+  include-directives:
+    - '../../include/sr_vulkan_c.h'
+compiler-opts:
+  - '-DSR_CAPI_STATIC=1'
+functions:
+  include:
+    - 'sr_c_.*'
+structs:
+  include:
+    - 'sr_.*'
+enums:
+  include:
+    - 'sr_status_t'
+    - 'sr_lifecycle_state_t'
+    - 'sr_engine_t'
+    - 'sr_feature_flags_t'
+    - 'sr_anim_frame_status_t'
+macros:
+  include:
+    - 'SR_ABI_VERSION'
+preamble: |
+  // ignore_for_file: always_specify_types
+  // ignore_for_file: camel_case_types
+  // ignore_for_file: non_constant_identifier_names
+  // ignore_for_file: constant_identifier_names
+  // ignore_for_file: unused_field
+comments:
+  style: any
+  length: full

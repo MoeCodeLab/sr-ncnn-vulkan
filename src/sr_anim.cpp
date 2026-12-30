@@ -3,9 +3,12 @@
 #include "sr_internal.h"
 #include "sr_probe.h"
 #include "common_image.h"
+#ifdef SR_ENABLE_CODEC_AVIF
 #include "avif_image.h"
+#endif
 #include "sr_cms.h"
 
+#ifdef SR_ENABLE_CODEC_JXL
 #ifndef JXL_STATIC_DEFINE
 #define JXL_STATIC_DEFINE
 #endif
@@ -18,6 +21,7 @@
 #include <jxl/decode.h>
 #include <jxl/cms.h>
 #include <jxl/thread_parallel_runner.h>
+#endif
 #include "webp/demux.h"
 #include <png.h>
 #include <setjmp.h>
@@ -344,6 +348,7 @@ private:
 // ---------------------------------------------------------------------------
 // 2. AVIF Animated Backend
 // ---------------------------------------------------------------------------
+#ifdef SR_ENABLE_CODEC_AVIF
 class AvifAnimBackend : public IAnimBackend
 {
 public:
@@ -600,10 +605,12 @@ private:
     bool eof_ = false;
     std::vector<uint8_t> fullBuf_;
 };
+#endif // SR_ENABLE_CODEC_AVIF
 
 // ---------------------------------------------------------------------------
 // 3. JXL Animated Backend
 // ---------------------------------------------------------------------------
+#ifdef SR_ENABLE_CODEC_JXL
 class JxlAnimBackend : public IAnimBackend
 {
 public:
@@ -862,6 +869,7 @@ private:
     bool isAnim_ = false;
     bool eof_ = false;
 };
+#endif // SR_ENABLE_CODEC_JXL
 
 // ---------------------------------------------------------------------------
 // 4. GIF Streaming Backend (stb_image stbi__gif_load_next + on-demand two_back)
@@ -1827,10 +1835,14 @@ void SrAnimDecoder::init(const uint8_t* data, size_t size,
     {
         if (pr.format == "webp")
             backend_.reset(new WebpAnimBackend());
+#ifdef SR_ENABLE_CODEC_AVIF
         else if (pr.format == "avif")
             backend_.reset(new AvifAnimBackend());
+#endif
+#ifdef SR_ENABLE_CODEC_JXL
         else if (pr.format == "jxl")
             backend_.reset(new JxlAnimBackend());
+#endif
         else if (pr.format == "gif")
             backend_.reset(new GifAnimBackend());
         else if (pr.format == "apng")

@@ -1,0 +1,45 @@
+group 'com.sr_vulkan.sr_vulkan_flutter'
+version '3.3.0'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.3.0'
+    }
+}
+
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.sr_vulkan.sr_vulkan_flutter'
+    compileSdk 35
+
+    defaultConfig {
+        // Android Vulkan compute requires API 24+.
+        minSdk 24
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+    }
+
+    // By default, packages prebuilt libsr_vulkan_c.so placed under:
+    //   android/src/main/jniLibs/<abi>/libsr_vulkan_c.so
+    // built via `build_capi_android.sh` or `build_capi_android.ps1 -CopyToFlutter`.
+    //
+    // To compile directly from C++ source via Gradle instead, uncomment below:
+    // externalNativeBuild {
+    //     cmake {
+    //         path '../../../src/CMakeLists.txt'
+    //         version '3.22.1'
+    //     }
+    // }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}

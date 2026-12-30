@@ -13,11 +13,18 @@ bool sr_is_valid_save_format(const std::string& fmt)
 {
     return fmt.empty() || !fmt.compare("jpg") || !fmt.compare("jpeg") ||
         !fmt.compare("png") || !fmt.compare("webp") ||
-        !fmt.compare("bmp") || !fmt.compare("apng") || !fmt.compare("jxl") ||
-        !fmt.compare("gif") || !fmt.compare("tiff") || !fmt.compare("tif") ||
-        !fmt.compare("jp2") || !fmt.compare("j2k") ||
-        !fmt.compare("ico") || !fmt.compare("tga")
-#ifdef SR_ENABLE_AVIF_ENCODE
+        !fmt.compare("bmp") || !fmt.compare("apng") ||
+        !fmt.compare("gif") || !fmt.compare("ico") || !fmt.compare("tga")
+#ifdef SR_ENABLE_CODEC_JXL
+        || !fmt.compare("jxl")
+#endif
+#ifdef SR_ENABLE_CODEC_TIFF
+        || !fmt.compare("tiff") || !fmt.compare("tif")
+#endif
+#ifdef SR_ENABLE_CODEC_OPENJPEG
+        || !fmt.compare("jp2") || !fmt.compare("j2k")
+#endif
+#if defined(SR_ENABLE_CODEC_AVIF) && defined(SR_ENABLE_AVIF_ENCODE)
         || !fmt.compare("avif")
 #endif
         ;
@@ -329,8 +336,20 @@ bool sr_image_is_grayscale(const Task& v)
 
 bool sr_format_is_known_unsupported_save(const std::string& fmt)
 {
-#ifndef SR_ENABLE_AVIF_ENCODE
+#if !defined(SR_ENABLE_CODEC_AVIF) || !defined(SR_ENABLE_AVIF_ENCODE)
     if (!fmt.compare("avif"))
+        return true;
+#endif
+#ifndef SR_ENABLE_CODEC_JXL
+    if (!fmt.compare("jxl"))
+        return true;
+#endif
+#ifndef SR_ENABLE_CODEC_TIFF
+    if (!fmt.compare("tiff") || !fmt.compare("tif"))
+        return true;
+#endif
+#ifndef SR_ENABLE_CODEC_OPENJPEG
+    if (!fmt.compare("jp2") || !fmt.compare("j2k"))
         return true;
 #endif
     return !fmt.compare("heic") || !fmt.compare("heif") ||

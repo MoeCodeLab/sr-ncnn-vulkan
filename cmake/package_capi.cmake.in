@@ -1,0 +1,60 @@
+# Run with cmake -DPLATFORM=<os-arch> [-DMERGED_LIBRARY=<path>] -P ...
+# The platform scripts call this once per profile, after any slice merging.
+cmake_minimum_required(VERSION 3.15)
+get_filename_component(root "@CMAKE_CURRENT_SOURCE_DIR@/.." ABSOLUTE)
+set(profile "@_SR_CODEC_PROFILE_UPPER@")
+string(TOLOWER "${profile}" variant)
+if(NOT PLATFORM MATCHES "^[a-zA-Z0-9_-]+$")
+    message(FATAL_ERROR "PLATFORM must identify the target OS and architecture")
+endif()
+foreach(enabled IN ITEMS "@SR_ENABLE_CODEC_JXL@" "@SR_ENABLE_CODEC_AVIF@" "@SR_ENABLE_AVIF_ENCODE@"
+                         "@SR_ENABLE_CODEC_TIFF@" "@SR_ENABLE_CODEC_OPENJPEG@")
+    if((profile STREQUAL "FULL" AND NOT enabled) OR (profile STREQUAL "STANDARD" AND enabled))
+        message(FATAL_ERROR "Codec settings do not match ${profile}. Use a fresh build directory.")
+    endif()
+endforeach()
+
+set(shared "@SR_CAPI_SHARED@")
+if(NOT shared AND NOT PLATFORM STREQUAL "ios")
+    string(APPEND PLATFORM "-static")
+endif()
+set(name "sr-vulkan-@PROJECT_VERSION@-${PLATFORM}-${variant}")
+set(sdk "${CMAKE_CURRENT_LIST_DIR}/sdk/${name}")
+set(dist "${root}/dist/capi")
+file(MAKE_DIRECTORY "${sdk}" "${dist}")
+
+if(DEFINED MERGED_LIBRARY)
+    # macOS and iOS have already joined the individual architecture slices.
+    if(PLATFORM STREQUAL "ios")
+        file(COPY "${MERGED_LIBRARY}" DESTINATION "${sdk}")
+        set(contents sr_vulkan_c.xcframework)
+    else()
+        file(COPY "${MERGED_LIBRARY}" DESTINATION "${sdk}/lib")
+        set(contents lib)
+    endif()
+    file(COPY "${root}/include/sr_vulkan_c.h" "${root}/include/sr_vulkan.hpp"
+              "${root}/include/sr_vulkan_models.h" DESTINATION "${sdk}/include")
+    file(COPY "${root}/LICENSE" "${root}/THIRD_PARTY_NOTICES.md" DESTINATION "${sdk}/share/doc/sr-vulkan")
+else()
+    execute_process(COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_CURRENT_LIST_DIR}"
+                    --prefix "${sdk}" --config Release --component sr_sdk RESULT_VARIABLE status)
+    if(NOT status EQUAL 0)
+        message(FATAL_ERROR "SDK install failed for ${name}")
+    endif()
+    set(contents "@CMAKE_INSTALL_LIBDIR@")
+    if(EXISTS "${sdk}/@CMAKE_INSTALL_BINDIR@")
+        list(APPEND contents "@CMAKE_INSTALL_BINDIR@")
+    endif()
+endif()
+
+configure_file("${root}/src/libjxl/third_party/skcms/LICENSE"
+               "${sdk}/share/doc/sr-vulkan/LICENSE-skcms" COPYONLY)
+file(WRITE "${sdk}/profile.txt" "sr-vulkan @PROJECT_VERSION@\nSR_CODEC_PROFILE=${profile}\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${dist}/${name}.zip.tmp" --format=zip
+                include ${contents} share profile.txt
+                WORKING_DIRECTORY "${sdk}" RESULT_VARIABLE status)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "ZIP creation failed for ${name}")
+endif()
+file(RENAME "${dist}/${name}.zip.tmp" "${dist}/${name}.zip")
+message(STATUS "Packaged ${dist}/${name}.zip")

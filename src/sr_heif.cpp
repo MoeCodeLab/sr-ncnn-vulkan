@@ -1,6 +1,37 @@
 #include "heif_image.h"
 #include "common_image.h"
 
+#ifndef SR_ENABLE_HEIF_PLUGIN
+
+bool sr_register_heif_library(const char*, std::string& err)
+{
+    err = "HEIF dynamic plugin support is disabled in this build";
+    return false;
+}
+
+bool sr_has_heif_plugin()
+{
+    return false;
+}
+
+std::string sr_get_heif_version()
+{
+    return std::string();
+}
+
+bool probe_heif(const uint8_t*, size_t, SrProbeResult&, bool& matched_sig, bool)
+{
+    matched_sig = false;
+    return false;
+}
+
+bool load_heif(Task&)
+{
+    return false;
+}
+
+#else // SR_ENABLE_HEIF_PLUGIN
+
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
@@ -15,6 +46,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #endif
 
 namespace {
@@ -263,13 +297,23 @@ static bool sr_heif_snapshot_api(SrHeifApi& outApi)
 
 #if defined(_WIN32)
     static const char* kCandidates[] = { "heif.dll", "libheif.dll" };
+#elif defined(__APPLE__) && TARGET_OS_IOS
+    // Both signed frameworks are embedded in the host app at build time.
+    static const char* kCandidates[] = {
+        "@executable_path/Frameworks/heif.framework/heif",
+        "@rpath/heif.framework/heif"
+    };
 #elif defined(__APPLE__)
     static const char* kCandidates[] = {
+        "@loader_path/libheif.1.dylib",
+        "@executable_path/../Frameworks/libheif.1.dylib",
         "libheif.1.dylib",
         "libheif.dylib",
         "/opt/homebrew/lib/libheif.1.dylib",
         "/usr/local/lib/libheif.1.dylib"
     };
+#elif defined(__ANDROID__)
+    static const char* kCandidates[] = { "libheif.so" };
 #else
     static const char* kCandidates[] = { "libheif.so.1", "libheif.so" };
 #endif
@@ -767,3 +811,5 @@ bool load_heif(Task& v)
         v.save_format = "png";
     return true;
 }
+
+#endif // SR_ENABLE_HEIF_PLUGIN
